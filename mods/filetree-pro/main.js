@@ -177,6 +177,40 @@ function splitName(raw) {
   return { segs };
 }
 
+// Deletes a file or a folder. Recoverable by default: on Windows it goes to the
+// Recycle Bin and on macOS to the Trash, so a mis-aimed Delete is not the end of
+// the file. Only Linux falls back to a plain unlink, since a trash CLI is not
+// something to depend on.
+//
+// A symlink is unlinked, never followed: removing a link must not take the folder
+// it points at with it. `dir` comes from the tree, which stats the entry already.
+async function removePath(abs, on, dir, link) {
+  if (windows(on)) {
+    // FileSystem.DeleteFile / DeleteDirectory with SendToRecycleBin. A param block
+    // takes the path as a literal string (no -Path globbing), and -ErrorAction Stop
+    // makes a failure set the exit code: a .NET call alone would report success.
+    const call = dir && !link ? "DeleteDirectory" : "DeleteFile";
+    const r = await exec("powershell", ["-NoProfile", "-Command",
+      `& { param($p) $ErrorActionPreference='Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::${call}($p,'OnlyErrorDialogs','SendToRecycleBin') } ${psQuote(abs)}`]);
+    if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot delete this");
+    return;
+  }
+  if (on) {
+    // A folder on another machine: no trash to rely on, so it is gone for good.
+    const r = await exec("rm", ["-rf", "--", abs], { on });
+    if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot delete this");
+    return;
+  }
+  if (window()?.platform === "macos") {
+    // `open -a Trash` is not a thing; osascript is the documented way to move to Trash.
+    const r = await exec("osascript", ["-e", `tell application "Finder" to delete POSIX file ${JSON.stringify(abs)}`]);
+    if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot move this to the Trash");
+    return;
+  }
+  const r = await exec("rm", [dir && !link ? "-rf" : "-f", "--", abs]);
+  if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot delete this");
+}
+
 async function listDir(path, on) {
   if (windows(on)) {
     const r = await exec("powershell", ["-NoProfile", "-Command", `& { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First ${PER_FOLDER + 1} | ForEach-Object { $rp = [bool]($_.Attributes -band [IO.FileAttributes]::ReparsePoint); @{ name=$_.Name; dir=($_.PSIsContainer -and -not $rp); link=$rp; size=$(if ($_.PSIsContainer) {0} else {$_.Length}); mtime=[DateTimeOffset]::new($_.LastWriteTimeUtc).ToUnixTimeMilliseconds() } }) | ConvertTo-Json -Compress } ${psQuote(path)}`]);
@@ -307,6 +341,8 @@ export default class FileTree extends View {
     if (this.menu) return;
     this.dialog = props()?.dialog ?? null;
     if (this.dialog) return this.initDialog(cx);
+    this.confirm = props()?.confirm ?? null;
+    if (this.confirm) return this.initConfirm(cx);
     this.handle = cx.focus_handle();
     this.scroll = VirtualListScrollHandle.new();
     this.config = { ...DEFAULTS };
@@ -321,7 +357,7 @@ export default class FileTree extends View {
     this.saved = new Map(); this.flashes = new Map(); this.bashStarts = new Map(); this.recent = [];
     this.sizes = new Map(); this.sizing = new Set(); this.visible = [];
     this.chip = null; this.branchFlash = null; this.width = 320; this.query = ""; this.hits = null; this.searchSeq = 0;
-    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0;
+    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0;
     this.input = InputState.new({ placeholder: "Filter files" });
     this.input.on("change", (_e, cx) => this.search(this.input.value(), cx));
     this.input.on("submit", (_e, cx) => this.jump(cx));
@@ -836,10 +872,39 @@ export default class FileTree extends View {
     });
   }
 
-  openMenu(rel, dir) {
+  openMenu(rel, dir, link) {
     const abs = join(this.root, rel);
-    const rows = (m.dir ? 3 : 5) + (m.local ? 1 : 0) + 2;
-    openOverlay({ mod: MOD, kind: "popup", width: 210, height: rows * 28 + 10, props: { menu: { root: this.root, rel, abs, dir, local: !this.on, on: this.on } } });
+    const local = !this.on;
+    const rows = (dir ? 3 : 5) + (local ? 1 : 0) + 3;
+    openOverlay({ mod: MOD, kind: "popup", width: 210, height: rows * 28 + 10, props: { menu: { root: this.root, rel, abs, dir, link: Boolean(link), local, on: this.on } } });
+  }
+
+  // Asks before deleting. A file open in the editor can be deleted too; its preview
+  // is closed first so the panel does not sit on a path that is gone.
+  deleteThing(rel, dir, link) {
+    if (!this.root || !rel) return;
+    openOverlay({
+      mod: MOD, kind: "dialog", width: 400, height: 200,
+      props: { confirm: { root: this.root, rel, dir: Boolean(dir), link: Boolean(link), on: this.on } },
+    });
+  }
+
+  // Drops a deleted path from what the tree holds in memory, so the row goes at once
+  // instead of waiting for the next refresh. A folder takes its whole subtree, and an
+  // open preview of it is closed first.
+  forget(rel, cx) {
+    const under = (p) => p === rel || p.startsWith(rel + "/");
+    this.entries.forEach((list, dir) => {
+      if (under(dir)) this.entries.delete(dir);
+      else if (list.some((e) => under(dir ? `${dir}/${e.name}` : e.name))) {
+        this.entries.set(dir, list.filter((e) => !under(dir ? `${dir}/${e.name}` : e.name)));
+      }
+    });
+    for (const d of [...this.folders]) if (under(d)) this.folders.delete(d);
+    for (const d of [...this.sizes.keys()]) if (under(d)) this.sizes.delete(d);
+    if (this.file && under(this.file)) this.closePreview();
+    if (this.cursor && under(this.cursor)) this.cursor = dirOf(rel);
+    this.refresh(cx);
   }
 
   // Opens the New file / New folder dialog. A folder in the tree puts the new thing
@@ -938,6 +1003,9 @@ export default class FileTree extends View {
       // and the panel goes back to the tree to show the result. newThing refuses them
       // when there are unsaved edits.
       else if (k === "n") this.newThing(shift ? "folder" : "file", cx);
+      // Deleting the file being read is a real thing to want; the confirm dialog is
+      // the guard, so it does not need the tree on screen.
+      else if (k === "d") this.deleteThing(this.file, false, false);
       else if (k === "o" && !this.on) openExternal(join(this.root, this.file)).catch(() => {});
       else if (k === "e" && this.base !== null) this.edit(cx);
       else if (k === "r" && this.base !== null) this.show(this.file, cx);
@@ -955,6 +1023,7 @@ export default class FileTree extends View {
     else if (k === "escape") { if (this.query) this.clearSearch(cx); else this.cursor = ""; }
     else if (/^[1-9]$/.test(k) && VIEWS[Number(k) - 1]) this.setView(VIEWS[Number(k) - 1][0], cx);
     else if (k === "n") { this.newThing(shift ? "folder" : "file", cx); cx.stop_propagation(); return; }
+    else if (k === "d") { if (cur) this.deleteThing(cur.rel, cur.e.dir, cur.e.link); cx.stop_propagation(); return; }
     else if (!cur) return;
     else if (cur.flat && (k === "right" || k === "l")) this.revealInTree(cur.rel, cx);
     else if (cur.flat && (k === "left" || k === "h")) return;
@@ -1152,6 +1221,62 @@ export default class FileTree extends View {
         .child(button("ft-new-ok", d.kind === "folder" ? "Create folder" : "Create file", true, (cx) => this.create(cx))));
   }
 
+  // ── delete ───────────────────────────────────────────────────────────────────────────
+  // A confirm dialog is a second copy of this mod, like the New file one: it takes
+  // { root, rel, dir, link, on } and does one thing. Esc cancels; Enter confirms.
+  initConfirm(cx) {
+    const p = props().confirm;
+    this.cfd = { root: p.root ?? "", rel: p.rel ?? "", dir: Boolean(p.dir), link: Boolean(p.link), on: p.on ?? null };
+    this.cfdHandle = cx.focus_handle();
+    this.cfdHandle.focus();
+    this.cfdError = null;
+    this.cfdBusy = false;
+  }
+
+  // Deletes the confirmed path, then tells the panel to drop it from the tree.
+  remove(cx) {
+    if (this.cfdBusy) return;
+    const d = this.cfd, abs = join(d.root, d.rel);
+    this.cfdBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+        await removePath(abs, d.on, d.dir, d.link);
+        closeOverlay(props().overlay);
+        notify({ title: d.dir ? "Folder deleted" : "File deleted", body: d.rel, level: "info", timeout: 1800 });
+        setShared(`${NAME}.deleted`, { root: d.root, rel: d.rel, n: Date.now() });
+      } catch (e) {
+        this.cfdBusy = false;
+        this.cfdError = String(e?.message ?? e);
+        cx.notify();
+      }
+    });
+  }
+
+  renderConfirm(cx) {
+    const t = theme(), R = frameLook().radius, d = this.cfd;
+    const button = (id, text, primary, act) => h_flex().id(id).h(32).px(14).items_center().rounded(8).border_1()
+      .border_color(primary ? t.ansi1 : t.input).bg(primary ? t.ansi1 : t.raised)
+      .text_color(primary ? t.background : t.foreground).text_size(12.5).font_medium().cursor_pointer()
+      .hover((s) => s.opacity(0.88)).on_click(act).child(text);
+    const what = d.dir ? "folder" : "file";
+    const where = d.on ? "It will be removed for good: this folder is on another machine." : "It goes to the Recycle Bin, so it can be restored.";
+    return v_flex().id("ft-del").size_full().min_h(0).p(18).gap(0).rounded(R).bg(t.popover).text_color(t.foreground)
+      .track_focus(this.cfdHandle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") { closeOverlay(props().overlay); cx.stop_propagation(); }
+        else if (e.key === "enter") { this.remove(cx); cx.stop_propagation(); }
+      })
+      .child(h_flex().items_center().pb(14)
+        .child(div().flex_1().text_size(15).font_semibold().child(`Delete this ${what}?`))
+        .child(div().text_size(11).text_color(t.dim).child("Esc")))
+      .child(div().pb(4).text_size(12.5).text_color(t.foreground).child(d.rel))
+      .child(div().pb(14).text_size(11.5).text_color(t.dim).child(where))
+      .child(div().when(Boolean(this.cfdError), (el) => el.pb(10).text_size(11.5).text_color(t.ansi1).child(this.cfdError)))
+      .child(h_flex().gap(8).justify_end()
+        .child(button("ft-del-cancel", "Cancel", false, () => closeOverlay(props().overlay)))
+        .child(button("ft-del-ok", `Delete ${what}`, true, (cx) => this.remove(cx))));
+  }
+
   renderMenu(cx) {
     const t = theme(), m = this.menu, R = frameLook().radius;
     const close = () => closeOverlay(props().overlay);
@@ -1166,12 +1291,14 @@ export default class FileTree extends View {
     items.push(item("m-rel", "Copy relative path", (cx) => copy(cx, m.rel)));
     items.push(item("m-abs", "Copy absolute path", (cx) => copy(cx, m.abs)));
     items.push(item("m-send", "Send to agent", (cx) => sendToAgent(cx, m.abs)));
+    items.push(item("m-delete", "Delete…", () => openOverlay({ mod: MOD, kind: "dialog", width: 400, height: 200, props: { confirm: { root: m.root, rel: m.rel, dir: m.dir, link: m.link, on: m.on } } })));
     return v_flex().id("ft-menu").size_full().p(5).gap(0).bg(t.popover ?? t.surface).text_color(t.foreground).children(items);
   }
 
   render(cx) {
     if (this.menu) return this.renderMenu(cx);
     if (this.dialog) return this.renderDialog(cx);
+    if (this.confirm) return this.renderConfirm(cx);
     this.sync(cx);
     const req = shared(`${NAME}.preview`);
     if (req && req.n !== this.seenPreview) { this.seenPreview = req.n; if (req.root === this.root) this.show(req.rel, cx, true); }
@@ -1186,6 +1313,13 @@ export default class FileTree extends View {
     if (made && made.n !== this.seenCreated) {
       this.seenCreated = made.n;
       if (made.root === this.root) this.revealCreated(made.rel, made.kind, cx);
+    }
+    // A confirm copy deleted something: drop the path (and a folder's subtree) from
+    // the tree at once, then re-read so git counts and the summary follow.
+    const gone = shared(`${NAME}.deleted`);
+    if (gone && gone.n !== this.seenDeleted) {
+      this.seenDeleted = gone.n;
+      if (gone.root === this.root) this.forget(gone.rel, cx);
     }
     const t = theme(), look = frameLook(), R = look.radius, now = Date.now();
     const rows = this.file ? [] : this.rows();
@@ -1209,7 +1343,8 @@ export default class FileTree extends View {
         .when(Boolean(this.code), (el) => el.child(btn("ft-reload", "↺", "Reload from disk (r)", false, (cx) => this.show(this.file, cx))))
         .when(!this.on, (el) => el.child(btn("ft-ext", "↗", "Open in default app (o)", false, () => openExternal(join(this.root, this.file)).catch(() => {}))))
         .child(btn("ft-copy", "⧉", "Copy path", false, (cx) => copy(cx, this.file)))
-        .child(btn("ft-send", "@", "Send to agent", false, (cx) => sendToAgent(cx, join(this.root, this.file)))))
+        .child(btn("ft-send", "@", "Send to agent", false, (cx) => sendToAgent(cx, join(this.root, this.file)))
+        .child(btn("ft-del", "⌫", "Delete this file (d)", false, () => this.deleteThing(this.file, false, false)))))
       .when(!this.file, (el) => el.child(h_flex().flex_none().gap(2).items_center().children(VIEWS.map(([id, label, icon], i) => {
         const on = this.view === id;
         return h_flex().id(`ft-tab-${id}`).h(22).px(7).gap(5).flex_none().items_center().rounded(R).cursor_pointer().text_size(11.5)
@@ -1262,7 +1397,7 @@ export default class FileTree extends View {
           return shown.map((r) => this.row(r, t, R, now));
         }).track_scroll(this.scroll).size_full()
           .on_item_click((rel, cx) => this.press(rel, cx))
-          .on_item_secondary_click((rel, _e, cx) => { const r = this.rows().find((x) => x.rel === rel); if (!r) return; this.cursor = rel; this.openMenu(rel, r.e.dir); cx.notify(); }))
+          .on_item_secondary_click((rel, _e, cx) => { const r = this.rows().find((x) => x.rel === rel); if (!r) return; this.cursor = rel; this.openMenu(rel, r.e.dir, r.e.link); cx.notify(); }))
         .child(Scrollbar.vertical("ft-rows").viewport_from_layout().absolute().inset_0())
         .when(Boolean(note), (el) => el.child(div().absolute().top(4).left(0).right(0).px(10).text_size(12).text_color(t.dim).child(note))))
       .when(this.limited, (el) => el.child(div().px(10).py(3).text_size(11).text_color(t.dim).child(`Folders show their first ${PER_FOLDER} entries`)))

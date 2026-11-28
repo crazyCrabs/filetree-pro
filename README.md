@@ -73,6 +73,7 @@ While a file is open:
 | `r` / `↺` | reload from disk |
 | `o` / `↗` | open in the default app |
 | `n` / `Shift+n` / `+` | new file / new folder, beside the open file |
+| `d` / `⌫` | delete this file |
 
 While the tree has the keyboard:
 
@@ -80,6 +81,7 @@ While the tree has the keyboard:
 |---|---|
 | `n` | new file |
 | `Shift+n` | new folder |
+| `d` | delete the selected file or folder |
 | `j` `k` / arrows | move |
 | `Enter` | open a file, toggle a folder |
 | `/` | filter (searches folders you haven't opened) |
@@ -90,7 +92,24 @@ While the tree has the keyboard:
 | `a` | send `@path` to the agent in this tab |
 
 Right-click a row for the menu: New file here, New folder here, Preview, Open in
-default app, Show in folder, Copy path, Send to agent.
+default app, Show in folder, Copy path, Send to agent, Delete.
+
+## Delete
+
+`d`, the right-click menu's **Delete**, or the `⌫` in the file-open header. A
+confirm dialog names the path before anything happens; `Esc` cancels, `Enter`
+confirms.
+
+- **Recoverable.** On Windows the file goes to the Recycle Bin and on macOS to the
+  Trash, so a mis-aimed Delete can be undone from there.
+- A folder goes with everything in it — the dialog says "Delete this folder?".
+- A symlink is removed as a link; the folder it points at is left alone.
+- Deleting the file you are reading closes the preview and returns to the tree.
+- The row disappears at once, then the panel re-reads the folder so git counts and
+  the summary follow.
+
+**On a folder on another machine** there is no Recycle Bin to use, so the delete is
+permanent. The dialog says so before you confirm.
 
 ## New file / new folder
 

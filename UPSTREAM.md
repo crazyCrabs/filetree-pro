@@ -47,13 +47,14 @@ against `mods/filetree-pro/`, skipping files Herdr generates (`gpui-kit.d.ts`,
 merge. Our additions are deliberately kept in **contiguous blocks** so a
 three-way merge has something to work with:
 
-1. `makeDir()` and `splitName()` — new top-level helpers after `psQuote`
+1. `makeDir()`, `splitName()`, `removePath()` — new top-level helpers after `psQuote`
 2. `initDialog()`, `create()`, `renderDialog()` — one block before `renderMenu()`
-3. `save()`, `edit()` — inside the preview section
-4. `newThing()`, `revealCreated()` — next to `openMenu()` / `revealInTree()`
-5. key branches — `n` (tree **and** with a file open), `e`, `r`, `Ctrl+S`
-6. header buttons — `+`, `Source`, `Save`, `✎`, `↺`
-7. one `nextCommand()` loop in `init()`
+3. `initConfirm()`, `remove()`, `renderConfirm()` — the delete dialog, after `renderDialog()`
+4. `save()`, `edit()` — inside the preview section
+5. `newThing()`, `deleteThing()`, `forget()`, `revealCreated()` — next to `openMenu()` / `revealInTree()`
+6. key branches — `n` (tree **and** with a file open), `d`, `e`, `r`, `Ctrl+S`
+7. header buttons — `+`, `Source`, `Save`, `✎`, `↺`, `⌫`
+8. the `created` / `deleted` blocks in `render()` and one `nextCommand()` loop in `init()`
 
 To merge:
 

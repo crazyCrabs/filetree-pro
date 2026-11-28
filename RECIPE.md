@@ -65,6 +65,22 @@ there` — and nothing is emptied.
 in the Tree tab and opens a new file. `revealCreated()` closes an open preview first,
 so the tree has the panel again.
 
+**Deleting.** `d`, the right-click menu's "Delete…", or the header's `⌫` opens a
+second dialog copy (`props().confirm`, 400×200) naming the path. `Esc` cancels,
+`Enter` deletes. `removePath()` does the work and is **recoverable by default**:
+`[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile` / `DeleteDirectory` with
+`SendToRecycleBin` on Windows, `osascript` + Finder on macOS, plain `rm` on Linux.
+A folder takes its subtree; a symlink is unlinked rather than followed. A path on
+another machine has no trash to use, so it is `rm -rf` there and the dialog says it
+is permanent. On success the copy writes `filetree-pro.deleted` (`{root, rel, n}`);
+the panel calls `forget()`, which drops the path (and a folder's subtree) from
+`entries` / `folders` / `sizes`, closes a preview of it, then refreshes so git
+counts follow.
+
+**Gotcha.** `DeleteFile` with `$p` unset reports success and deletes nothing: the
+.NET call throws inside PowerShell, and without `param($p)` plus
+`$ErrorActionPreference='Stop'` the exit code stays 0. `removePath()` sets both.
+
 ## Built from
 
 **Files.** `mods/filetree-pro/` — a fork of `filetree/mods/filetree` at upstream
@@ -128,6 +144,9 @@ its own `config.json`. No network.
   keep state on the instance.
 - **Never use `NAME` for a path or overlay**, and never `MOD` for a shared key.
   `ICON_DIR` is the one place that reads `mods/file-icons/`, on purpose.
+- **A delete reports success while deleting nothing** if `$p` is unset in the
+  PowerShell one-liner. The .NET call throws, but the shell exits 0, so the mod thinks
+  it worked. `param($p)` and `$ErrorActionPreference='Stop'` are both required.
 
 ## Done when
 
@@ -142,6 +161,11 @@ its own `config.json`. No network.
   file opens. Repeat with the same name: `"x.ts" is already there`, and the first
   file is untouched.
 - `Shift+n`, type `docs`, Enter: the folder appears in the tree.
+- Select a file, press `d`: the dialog names it and offers `Delete file`. Confirm, and
+  the row goes and the file is in the Recycle Bin. Restore it from there to check.
+- Select a folder with files in it, press `d`: the dialog says "Delete this folder?"
+  and the whole subtree goes.
+- Open a file, press `d`: the preview closes and the tree is back, without the row.
 - Open a file in `docs/`, then press `n`: the dialog says `In docs`, and creating
   lands there. The panel leaves the editor and shows the tree again.
 - Open a file, type in it, then press `n` or click the header's `+`: the toast says
