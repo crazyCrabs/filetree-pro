@@ -17,6 +17,9 @@ tracks its parent, and [docs/adr/](docs/adr/) for why it exists and how it is bu
 | New file | — | `n`, `+` button, right-click menu |
 | New folder | — | `Shift+n`, right-click menu |
 | Markdown | rendered | rendered, **`Source`** button for its text |
+| Delete | — | `d`, **to the Recycle Bin** |
+| Select several | — | `Ctrl`/`Shift`+click, `Ctrl+A` |
+| Git view | a status line | **Changes tab**: groups, per-file diff, stage / unstage / discard / commit, history |
 
 Everything else is upstream's, unchanged: git status colours, `+N −N` line counts,
 branch summary, cross-folder search, Material Icon Theme icons, the Recent tab, and
@@ -88,13 +91,52 @@ While the tree has the keyboard:
 | `Enter` | open a file, toggle a folder |
 | `/` | filter (searches folders you haven't opened) |
 | `.` | toggle dotfiles |
-| `1` `2` | Tree / Recent |
+| `1` `2` `3` | Tree / Changes / Recent |
 | `p` | preview |
 | `y` / `Y` | copy relative / absolute path |
 | `a` | send `@path` to the agent in this tab |
 
 Right-click a row for the menu: New file here, New folder here, Preview, Open in
 default app, Show in folder, Copy path, Send to agent, Delete.
+
+## Changes
+
+The **Changes** tab (`2`) is a git view for the folder you are in: what changed, the
+diff of the file you pick, and the four actions you need without leaving the panel.
+
+| Key | What |
+|---|---|
+| `s` | stage the selection |
+| `u` | unstage the selection |
+| `x` | discard the selection's changes (asks first) |
+| `c` | focus the commit message box; `Enter` there commits |
+| `l` | the history; pick a commit for its files |
+| `r` | re-read the working tree |
+| `Enter` | open the file itself |
+| `Esc` | back to the working tree, then clear the selection |
+
+Files are grouped **Conflicts**, **Staged**, **Changes**, each with its own `+A −D`.
+A file that is both staged and changed (`MM`) appears under both, because the two
+halves are different diffs — staging under Staged, the rest under Changes. Picking a
+row shows its diff below: a hunk header, line numbers, `−` lines red, `+` lines green.
+
+**Stage and unstage** act on every marked row, else the cursor. Both are undoable, so
+neither asks. **Discard** is the destructive one: tracked files go back to their last
+commit, and untracked files go to the Recycle Bin rather than being deleted outright,
+so there is always a way back. It always asks first.
+
+**Commit** commits what is staged; with nothing staged it stages everything, the way
+the stock Changes panel does. The message box is one line — a commit subject. A body
+belongs in `git commit -v` or the terminal.
+
+**History** (`l`) lists the branch's last 200 commits. Picking one shows its files and
+each file's diff; `Esc` or the breadcrumb goes back. The log and a commit are
+read-only: no stage or commit buttons there.
+
+Diff colours are tints, not syntax highlighting. gitview gets per-line colouring from
+its own Rust binary (syntect); this mod is pure JavaScript and has no tokenizer, so it
+tints the side (`+` green, `−` red) and leaves the text in the theme's foreground.
+That reads better at 12px anyway, and it costs nothing on a 1,500-line diff.
 
 ## Select several
 

@@ -100,6 +100,59 @@ closes a preview of any of them, then refreshes so git counts follow.
 .NET call throws inside PowerShell, and without `param($p)` plus
 `$ErrorActionPreference='Stop'` the exit code stays 0. `removePath()` sets both.
 
+**The Changes view.** A third view (`VIEWS`, tab `2`) with its own read, because the
+tree's `readGit()` drops one of the two status letters: it folds `XY` into a single
+strongest letter for the colour. `readChanges()` runs a second `git status
+--porcelain=v1 -z --untracked-files=all` and keeps `git.xy` (`Map<rel, "XY">`), then
+`changeRows(git)` groups it into **Conflicts** (`U`, `AA`, `DD`), **Staged** (X set) and
+**Changes** (Y set). A file can be in two groups: `MM` diffs differently under each, so
+it appears under both with its own letter — `letterOf(xy, side)` reads the right column.
+The summary row above the list is the tree's own `summary()`, unchanged, so the branch
+and totals follow for free.
+
+**Row keys.** In the tree a row is its path. In the Changes view one path can be two
+rows, so rows carry `key` (`section:path`, `h:section` for a header, `c:sha` for a
+commit, `cf:path` for a file in one) and `keyOf(row)` is what the cursor, `marks` and
+the virtual list's key function all use. `press()` and `move()` skip headers — a
+header is a label, not something to stage. `targets()`/`targetRows()` map keys back to
+rows, so `deleteSelected()` and the multi-select from ADR 0006 keep working.
+
+**The diff.** `git diff [--cached] -- <path>` (or `git show <sha> -- <path>`), cut at
+the first `@@`, `diffRows()` numbers each side and untabs, and a `v_virtual_list` of
+fixed-height rows draws it — so 1,500 lines cost what 20 do. `diffPanel()` reads from
+either `chg` (working tree) or `chg.commit` (history); both feed the same renderer.
+Tint only, no syntax: see ADR 0007.
+
+**Stage, unstage, discard.** `git add --` and `git restore --staged --`; both act on
+every marked row and neither asks, because both are undoable. `git checkout HEAD --`
+for a discard, with `git rm --cached --force` when the file has no HEAD version (an
+added, never-committed file); an untracked file has no earlier version, so it goes to
+the Recycle Bin instead. Discard opens the same confirm overlay as delete with
+`props().confirm.discard = true`, which changes the wording and the action in
+`remove()`. A discard writes `filetree-pro.discarded`; the panel re-reads on it.
+
+**Commit.** `git diff --cached --name-only` decides: staged content commits as is,
+nothing staged means `git add -A` first (the stock panel's rule). The message box is
+an `InputState` whose Enter commits; `commitTyping` keeps the tree's letters out of it,
+the same guard as `typing` for the filter box.
+
+**History.** `git log --pretty=%h%x1f%an%x1f%ar%x1f%s -n 200`, `\x1f` so a subject with
+spaces, `:` or tabs stays one field. `chg.log` replaces the list; picking a commit sets
+`chg.commit` and the rows become that commit's files (`show --name-status` + `--numstat`
+for the counts). Both are read-only: `commitBar()` returns null and the stage keys
+return early.
+
+**Gotcha.** `child(null)` is a render error, not a no-op: "child(value) expects an
+element, a string, or an entity". `diffPanel()` and `commitBar()` both return null when
+they have nothing to draw, so the call sites need `?? div().h(0).flex_none()`. The
+symptom is nasty — the panel shows "This view could not be re-rendered" and keeps
+drawing the last frame that worked, so a hot reload looks like it did nothing.
+
+**Gotcha.** Hot reload is not reliable once a view has failed to render: the panel
+freezes on its last good frame and file edits change nothing on screen. Restart the
+window (`hc` keeps the terminals alive) rather than chasing a phantom bug in code you
+already fixed.
+
 ## Built from
 
 **Files.** `mods/filetree-pro/` — a fork of `filetree/mods/filetree` at upstream
@@ -195,6 +248,19 @@ its own `config.json`. No network.
 - Select a folder with files in it, press `d`: the dialog says "Delete this folder?"
   and the whole subtree goes.
 - Open a file, press `d`: the preview closes and the tree is back, without the row.
+- Press `2`: the Changes tab lists the working tree in **Conflicts** / **Staged** /
+  **Changes**, each file with a status letter and `+A −D`. A file staged and then
+  edited again appears under both, with `M` in each.
+- Pick a file: its diff shows below — hunk header, line numbers, `−` red, `+` green.
+  Pick an untracked file: the whole file shows as added lines.
+- Mark three files, press `s`: all three move to Staged. Press `u`: back. Press `x`:
+  the dialog says `Discard changes in 3 files?` and names the Recycle Bin for the
+  untracked ones.
+- Type a message, press `Enter`: the commit lands, the list empties, the branch row's
+  totals drop to zero, and the tree's `Changes` count follows.
+- Press `l`: the history lists the branch's commits, newest first, with sha, subject
+  and age. Pick one: its files replace the list, and picking a file shows that
+  commit's diff. `Esc` goes back to the working tree.
 - `Ctrl`+click three rows: each keeps a tint and the footer reads `3 selected`.
   Press `d`: the dialog says `Delete N items?` and lists them; confirm, and all three
   are in the Recycle Bin.

@@ -57,6 +57,12 @@ three-way merge has something to work with:
 8. the `created` / `deleted` blocks in `render()` and one `nextCommand()` loop in `init()`
 9. multi-select — `this.marks` / `this.anchor` / `pressMods`, the modifier capture on
    the list **wrapper**, `move(..., extend)`, and the tint in `row()` / `flatRow()`
+10. the Changes view — `VIEWS` entry, `emptyChg()`, `SECTION` / `sectionsOf()` /
+    `letterOf()` / `changeRows()`, `diffRows()` / `diffTint()`, `keyOf()`, and the
+    `readChanges()` / `showDiff()` / `gitAct()` / `commit()` / `readLog()` /
+    `showCommit()` / `showCommitDiff()` methods; `row()` dispatches to
+    `sectionRow()` / `changeRow()` / `logRow()`; `render()` adds `diffPanel()` and
+    `commitBar()`; `remove()` grew the `discard` branch; `git.xy` is new
 
 To merge:
 

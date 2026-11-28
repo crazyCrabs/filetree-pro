@@ -111,7 +111,11 @@ function alpha(color, a) {
 const tones = (t) => ({ purple: t.ansi5, orange: t.ansi3, green: t.ansi2, teal: t.ansi6, blue: t.ansi4, red: t.ansi1, cyan: t.ansi14 ?? t.ansi6, yellow: t.ansi11 ?? t.ansi3 });
 const gitColor = (t, s) => (!s ? null : s === "D" || s === "U" ? t.ansi1 : s === "?" || s === "A" || s === "C" ? t.ansi2 : s === "R" ? t.ansi4 : t.ansi11 ?? t.ansi3);
 const KIND = { purple: "read", orange: "write", green: "commit" };
-const VIEWS = [["tree", "Tree", "folder"], ["recent", "Recent", "clock"]];
+const VIEWS = [["tree", "Tree", "folder"], ["changes", "Changes", "git-compare"], ["recent", "Recent", "clock"]];
+// A row's identity: in the Changes view a file can sit under two sections ("MM" is
+// staged and unstaged), so the row is keyed by section + path there, and by path in
+// the tree. Everything that remembers a row (cursor, marks) stores this.
+const keyOf = (r) => r?.key ?? r?.rel ?? "";
 function ago(ms) {
   const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
   return s < 10 ? "now" : s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`;
@@ -258,7 +262,7 @@ async function buildIndex(root, on) {
 }
 
 // ── git ────────────────────────────────────────────────────────────────────────────────
-const emptyGit = () => ({ top: "", prefix: "", branch: null, status: new Map(), files: new Map(), ignored: new Set(), untracked: new Set(), diff: new Map(), counts: new Map() });
+const emptyGit = () => ({ top: "", prefix: "", branch: null, status: new Map(), files: new Map(), ignored: new Set(), untracked: new Set(), diff: new Map(), counts: new Map(), xy: new Map() });
 
 function parseBranch(record) {
   const body = record.replace(/^## /, "");
@@ -286,6 +290,7 @@ function parseStatus(stdout, git) {
     up(rel, (d) => { const c = git.counts.get(d) ?? [0, 0, 0]; c[change]++; git.counts.set(d, c); });
     const letter = xy === "??" ? "?" : /U/.test(xy) || xy === "AA" || xy === "DD" ? "U" : ["D", "M", "R", "C", "A", "T"].find((c) => xy.includes(c)) ?? "";
     if (!letter) continue;
+    git.xy.set(rel, xy);
     git.status.set(rel, stronger(git.status.get(rel), letter));
     up(rel, (d) => git.status.set(d, stronger(git.status.get(d), letter)));
   }
@@ -298,6 +303,76 @@ function parseNumstat(stdout, git) {
     const rel = m[3].slice(git.prefix.length), add = Number(m[1]) || 0, del = Number(m[2]) || 0;
     for (const d of [rel, ...ancestors(rel), ""]) { const v = git.diff.get(d) ?? [0, 0]; git.diff.set(d, [v[0] + add, v[1] + del]); }
   }
+}
+
+// ── the Changes view ───────────────────────────────────────────────────────────────────
+// A file's two status letters, as git writes them: X is the index, Y the working tree.
+// "M " is staged, " M" is not, "MM" is both, "??" is untracked, "UU" is a conflict.
+const SECTION = { conflict: "Conflicts", staged: "Staged", changed: "Changes" };
+const SECTION_ORDER = ["conflict", "staged", "changed"];
+
+// What the Changes view keeps: the diff of the row it is showing, the commit message
+// being typed, the log (or one commit's files), and any error. Kept apart from `git`,
+// which is the tree's own cheap status read.
+const emptyChg = () => ({ diff: [], diffOf: null, diffNote: null, busy: null, error: null, msg: "", log: null, commit: null });
+
+// Which sections a file belongs to, in the order they are shown. A file can be in two:
+// "MM" is both staged and changed, and shows under each, the way git status does.
+function sectionsOf(xy) {
+  if (!xy) return [];
+  if (xy === "??") return ["changed"];
+  if (/U/.test(xy) || xy === "AA" || xy === "DD") return ["conflict"];
+  const out = [];
+  if (xy[0] !== " " && xy[0] !== "?") out.push("staged");
+  if (xy[1] !== " " && xy[1] !== "?") out.push("changed");
+  if (!out.length) out.push("changed");
+  return out;
+}
+
+// A status letter for one side: "M" in X is a staged modification, in Y an unstaged one.
+// Untracked reads "A" on the staged side would be wrong, so it stays "?" everywhere.
+const letterOf = (xy, side) => (xy === "??" ? "?" : xy === "!!" ? "!" : xy[side === "staged" ? 0 : 1] === " " ? "" : xy[side === "staged" ? 0 : 1]);
+
+// The diff, line by line, numbered. `git diff` output is hunks of context, "-" and "+"
+// lines; the numbers restart at each @@ and count each side separately. The rows the
+// panel draws are these, so a frame only touches what is on screen.
+function diffRows(lines) {
+  let old = 0, next = 0;
+  return lines.map((line) => {
+    const at = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
+    if (at) { old = Number(at[1]); next = Number(at[2]); return { kind: "@", text: line }; }
+    const kind = line[0];
+    // A tab draws as nothing in a text run, so each becomes spaces up to the next stop.
+    const text = line.slice(1).replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4)) || " ";
+    if (kind === "-") return { kind, number: old++, text };
+    if (kind === "+") return { kind, number: next++, text };
+    if (kind === " ") { old++; return { kind, number: next++, text }; }
+    return { kind: "", text: line };
+  });
+}
+
+// What a diff row counts as for display: a hunk header, a side, or a plain line.
+const diffTint = (t, kind) => (kind === "+" ? t.ansi2 : kind === "-" ? t.ansi1 : null);
+
+// The Changes view's rows: a section header per group, then its files. Rows carry `key`
+// (section + path) because one path can be in two sections, and `rel` so the tree's
+// handlers (preview, copy, send to agent) work unchanged.
+function changeRows(git) {
+  const out = [], groups = new Map(SECTION_ORDER.map((id) => [id, []]));
+  for (const [rel, xy] of git.xy) for (const id of sectionsOf(xy)) groups.get(id).push({ rel, xy });
+  for (const id of SECTION_ORDER) {
+    const files = groups.get(id);
+    if (!files.length) continue;
+    const add = files.reduce((n, f) => n + (git.diff.get(f.rel)?.[0] ?? 0), 0);
+    const del = files.reduce((n, f) => n + (git.diff.get(f.rel)?.[1] ?? 0), 0);
+    out.push({ key: `h:${id}`, header: id, section: id, title: SECTION[id], count: files.length, add, del });
+    files.sort((a, b) => collator.compare(a.rel, b.rel));
+    for (const f of files) {
+      const [a, d] = git.diff.get(f.rel) ?? [0, 0];
+      out.push({ key: `${id}:${f.rel}`, rel: f.rel, section: id, xy: f.xy, letter: letterOf(f.xy, id), add: a, del: d, e: { name: baseOf(f.rel), dir: false } });
+    }
+  }
+  return out;
 }
 
 // ── opening files ──────────────────────────────────────────────────────────────────────
@@ -357,12 +432,19 @@ export default class FileTree extends View {
     this.saved = new Map(); this.flashes = new Map(); this.bashStarts = new Map(); this.recent = [];
     this.sizes = new Map(); this.sizing = new Set(); this.visible = [];
     this.chip = null; this.branchFlash = null; this.width = 320; this.query = ""; this.hits = null; this.searchSeq = 0;
-    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0;
+    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0;
     this.input = InputState.new({ placeholder: "Filter files" });
     this.input.on("change", (_e, cx) => this.search(this.input.value(), cx));
     this.input.on("submit", (_e, cx) => this.jump(cx));
     this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
+    // The Changes view's commit message: Enter in it commits, and it keeps its own value
+    // on the state rather than on the input, so a re-render cannot lose a half-typed line.
+    this.commitInput = InputState.new({ placeholder: "Commit message" });
+    this.commitInput.on("change", (_e, cx) => { this.chg.msg = this.commitInput.value(); cx.notify(); });
+    this.commitInput.on("submit", (_e, cx) => { this.commit(cx); this.handle.focus(); cx.notify(); });
+    this.commitInput.on("focus", (_e, cx) => { this.commitTyping = true; cx.notify(); });
+    this.commitInput.on("blur", (_e, cx) => { this.commitTyping = false; cx.notify(); });
     this.reset(null, null);
     cx.spawn(async (cx) => {
       try {
@@ -397,7 +479,10 @@ export default class FileTree extends View {
     this.view = view;
     this.savePrefs();
     this.hits = null; this.searchSeq++;
+    this.cursor = ""; this.marks = new Set();
     if (view === "tree" && this.query.trim()) this.search(this.query, cx);
+    // The Changes view draws from its own read; ask for it the first time it is shown.
+    if (view === "changes" && this.root) this.readChanges(cx);
     this.scrollTo = this.cursor || null;
     cx.notify();
   }
@@ -415,6 +500,7 @@ export default class FileTree extends View {
     this.ctx = { key, root, on }; this.root = root; this.on = on;
     this.entries = new Map(); this.folders = new Set(s?.folders); this.pending = new Set();
     this.cursor = s?.cursor ?? ""; this.marks = new Set(); this.anchor = this.cursor; this.pressMods = {}; this.git = emptyGit(); this.index = null; this.hits = null;
+    this.chg = emptyChg(); this.log = null;
     this.sizes = new Map(); this.sizing = new Set(); this.error = null; this.limited = false;
     this.loading = false; this.again = false; this.watched = null; this.scrollTo = this.cursor || null;
     if (this.query) { this.query = ""; this.input?.set_value(""); }
@@ -446,6 +532,9 @@ export default class FileTree extends View {
         if (!this.current(ctx)) return;
         this.error = null;
         this.watch(cx);
+        // The Changes view needs the two status letters, which the tree's read drops;
+        // only ask for them when that view is the one on screen.
+        if (this.view === "changes") this.readChanges(cx);
       } catch (e) { if (this.current(ctx)) this.error = String(e?.message ?? e); }
       finally {
         if (this.current(ctx)) {
@@ -589,6 +678,7 @@ export default class FileTree extends View {
   rows() {
     const out = [], q = this.query.trim().toLowerCase();
     if (this.view === "recent") return this.recentRows(q);
+    if (this.view === "changes") return this.changeRowsFiltered(q);
     if (this.hits) {
       const keep = new Set(), kids = new Map(), dirs = this.index?.dirs ?? new Set();
       for (const h of this.hits) { keep.add(h); for (const a of ancestors(h)) keep.add(a); }
@@ -630,6 +720,252 @@ export default class FileTree extends View {
     if (!this.git.ignored.size) return false;
     for (let r = rel; r; r = dirOf(r)) if (this.git.ignored.has(r)) return true;
     return false;
+  }
+
+  // ── Changes ─────────────────────────────────────────────────────────────────────────
+  // The rows the Changes view draws, filtered by the search box. A section header stays
+  // only while something under it matches.
+  changeRowsFiltered(q) {
+    // The log replaces the working tree's list: same view, different source.
+    if (this.chg.log) {
+      const rows = this.chg.log.map((c) => ({ key: `c:${c.sha}`, rel: c.sha, commit: c, e: { name: c.subject, dir: false } }));
+      return q ? rows.filter((r) => `${r.commit.subject} ${r.commit.sha} ${r.commit.author}`.toLowerCase().includes(q)) : rows;
+    }
+    if (this.chg.commit) {
+      const c = this.chg.commit;
+      const rows = (c.files ?? []).map((f) => ({ key: `cf:${f.rel}`, rel: f.rel, letter: f.letter, add: f.add, del: f.del, commitFile: true, e: { name: baseOf(f.rel), dir: false } }));
+      return q ? rows.filter((r) => r.rel.toLowerCase().includes(q)) : rows;
+    }
+    const all = changeRows(this.git);
+    if (!q) return all;
+    const out = [];
+    for (let i = 0; i < all.length; i++) {
+      const r = all[i];
+      if (r.header) {
+        const under = [];
+        for (let j = i + 1; j < all.length && !all[j].header; j++) if (all[j].rel.toLowerCase().includes(q)) under.push(all[j]);
+        if (under.length) out.push(r, ...under);
+        while (i + 1 < all.length && !all[i + 1].header) i++;
+      }
+    }
+    return out;
+  }
+
+  // Re-reads the working tree's status for the Changes view. The tree's own read is
+  // cheap and skips ignored files; this one needs both status letters and the untracked
+  // list whole, so it is a second `git status` with the flags that give them.
+  readChanges(cx, then) {
+    if (!this.root) return;
+    const ctx = this.ctx;
+    cx.spawn(async (cx) => {
+      try {
+        const g = (args) => exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
+        const top = await g(["rev-parse", "--show-toplevel", "--show-prefix"]).catch(() => null);
+        if (!this.current(ctx)) return;
+        if (top?.code !== 0) { this.chg = { ...emptyChg(), error: "Not a git repository" }; return; }
+        // The prefix matters: `status` prints paths relative to the panel's folder and
+        // `diff` relative to the repo root, so both are stripped to the panel's folder.
+        const [dir, prefix = ""] = top.stdout.split("\n");
+        const root = dir.trim();
+        const status = await g(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);
+        if (!this.current(ctx)) return;
+        if (status.code !== 0) throw new Error((status.stderr || status.stdout).trim());
+        const git = emptyGit();
+        git.top = root; git.prefix = prefix.trim();
+        parseStatus(status.stdout, git);
+        const head = await g(["rev-parse", "--verify", "-q", "HEAD"]);
+        if (!this.current(ctx)) return;
+        if (head.code === 0) {
+          const numstat = await g(["diff", "HEAD", "--numstat", "-z", "--no-renames"]);
+          if (numstat.code === 0) parseNumstat(numstat.stdout, git);
+        } else {
+          // No commit yet: staged and unstaged both count, as the stock panel does.
+          for (const args of [["diff", "--cached", "--numstat", "-z", "--no-renames"], ["diff", "--numstat", "-z", "--no-renames"]]) {
+            const r = await g(args);
+            if (r.code === 0) parseNumstat(r.stdout, git);
+          }
+        }
+        if (!this.current(ctx)) return;
+        // The Changes view reads from `this.git`: the same shape the tree uses, so the
+        // summary row above the list keeps working unchanged.
+        this.git = git;
+        this.chg = { ...this.chg, error: null };
+        if (then) then();
+      } catch (e) {
+        if (this.current(ctx)) this.chg = { ...this.chg, error: String(e?.message ?? e) };
+      } finally { if (this.current(ctx)) cx.notify(); }
+    });
+  }
+
+  // Shows one row's diff below the list. A staged row diffs the index, an unstaged one
+  // the working tree, so "MM" reads differently under each section, as it should.
+  showDiff(row, cx) {
+    if (!row || row.header || !this.root || !cx) return;
+    const ctx = this.ctx, rel = row.rel, staged = row.section === "staged";
+    this.chg = { ...this.chg, diffOf: row.key, diff: [], diffNote: null };
+    cx.spawn(async (cx) => {
+      try {
+        let lines;
+        if (row.xy === "??") {
+          const text = await readTextFile(join(ctx.root, rel), { on: ctx.on }).catch(() => null);
+          if (text === null) lines = ["Cannot read this file (binary, too large, or unreadable)"];
+          else if (text.includes("\0")) lines = ["Binary file · no text diff"];
+          else lines = [`@@ -0,0 +1,${text.split("\n").length} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1200).map((l) => `+${l}`)];
+        } else {
+          const args = [...READ, "diff", ...(staged ? ["--cached"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", rel];
+          const r = await exec("git", args, { cwd: ctx.root, on: ctx.on });
+          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+          const all = r.stdout.replace(/\n$/, "").split("\n");
+          const at = all.findIndex((l) => l.startsWith("@@"));
+          lines = at < 0 ? [staged ? "Nothing staged for this file" : "No text diff available"] : all.slice(at);
+        }
+        if (!this.current(ctx) || this.chg.diffOf !== row.key) return;
+        const cut = lines.slice(0, 1500).map((l) => (l.length > 4000 ? l.slice(0, 4000) + "… (line truncated)" : l));
+        this.chg = { ...this.chg, diff: diffRows(cut), diffNote: lines.length > 1500 ? `First 1,500 of ${lines.length} diff lines` : null };
+      } catch (e) {
+        if (this.current(ctx) && this.chg.diffOf === row.key) this.chg = { ...this.chg, diff: [], diffNote: String(e?.message ?? e) };
+      } finally { if (this.current(ctx)) cx.notify(); }
+    });
+  }
+
+  // What a Changes action acts on: every marked row, else the cursor row.
+  changeTargets() {
+    const rows = this.rows().filter((r) => !r.header);
+    const byKey = new Map(rows.map((r) => [r.key, r]));
+    const keys = this.marks.size ? [...this.marks] : this.cursor ? [this.cursor] : [];
+    return keys.map((k) => byKey.get(k)).filter(Boolean);
+  }
+
+  // `git add`, `git restore --staged`, or a discard. A discard throws work away, so it
+  // is the one that asks first; stage and unstage are one keypress and undoable.
+  gitAct(kind, cx) {
+    const targets = this.changeTargets();
+    if (!targets.length || this.chg.busy) return;
+    if (kind === "discard") {
+      const items = targets.map((r) => ({ rel: r.rel, dir: false, link: false, git: r.xy === "??" ? "untracked" : "tracked" }));
+      openOverlay({ mod: MOD, kind: "dialog", width: 440, height: 260, props: { confirm: { root: this.root, on: this.on, items, discard: true } } });
+      return;
+    }
+    const ctx = this.ctx;
+    this.chg = { ...this.chg, busy: kind };
+    cx.spawn(async (cx) => {
+      let failed = [];
+      try {
+        for (const r of targets) {
+          // A file that is both staged and changed has to be addressed on its own side:
+          // unstaging it from the Changes section would take the staged half away too.
+          const args = kind === "stage" ? ["add", "--", r.rel] : ["restore", "--staged", "--", r.rel];
+          const res = await exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
+          if (res.code !== 0) failed.push(`${r.rel}: ${(res.stderr || res.stdout).trim()}`);
+        }
+      } catch (e) { failed.push(String(e?.message ?? e)); }
+      if (!this.current(ctx)) return;
+      this.chg = { ...this.chg, busy: null, error: failed.length ? failed.join(" · ") : null };
+      const n = targets.length - failed.length;
+      if (n) notify({ title: kind === "stage" ? `Staged ${n}` : `Unstaged ${n}`, body: targets.slice(0, 3).map((r) => r.rel).join(", "), level: "info", timeout: 1600 });
+      this.readChanges(cx, () => { if (this.cursor && !this.rows().some((r) => r.key === this.cursor)) this.cursor = this.rows().find((r) => !r.header)?.key ?? ""; });
+    });
+  }
+
+  // Commits what is staged, or everything when nothing is: the stock panel's rule, and
+  // the one people expect from a one-line box.
+  commit(cx) {
+    const msg = this.chg.msg.trim();
+    if (!msg || !this.root || this.chg.busy) return;
+    const ctx = this.ctx;
+    this.chg = { ...this.chg, busy: "commit", error: null };
+    cx.spawn(async (cx) => {
+      try {
+        const g = (args) => exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
+        const staged = await g(["diff", "--cached", "--name-only"]);
+        const anyStaged = staged.code === 0 && staged.stdout.trim().length > 0;
+        if (!anyStaged) {
+          const add = await g(["add", "-A"]);
+          if (add.code !== 0) throw new Error((add.stderr || add.stdout).trim());
+        }
+        const r = await g(["commit", "-m", msg]);
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        if (!this.current(ctx)) return;
+        this.chg = { ...this.chg, msg: "", busy: null, diffOf: null, diff: [] };
+        this.commitInput?.set_value("");
+        notify({ title: "Committed", body: msg.split("\n")[0], level: "info", timeout: 2000 });
+        this.readChanges(cx);
+        this.refresh(cx);
+      } catch (e) {
+        if (this.current(ctx)) this.chg = { ...this.chg, busy: null, error: String(e?.message ?? e) };
+      } finally { if (this.current(ctx)) cx.notify(); }
+    });
+  }
+
+  // The history: `git log` for the branch, one row per commit, newest first.
+  readLog(cx) {
+    if (!this.root) return;
+    const ctx = this.ctx;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("git", [...READ, "log", "--pretty=%h%x1f%an%x1f%ar%x1f%s", "-n", "200"], { cwd: ctx.root, on: ctx.on });
+        if (!this.current(ctx)) return;
+        const log = r.code === 0 ? r.stdout.split("\n").filter(Boolean).map((line) => {
+          const [sha, author, when, subject] = line.split("\x1f");
+          return { sha, author, when, subject };
+        }) : [];
+        this.chg = { ...this.chg, log, logAt: Date.now(), error: r.code === 0 ? null : (r.stderr || "").trim() };
+      } catch (e) { if (this.current(ctx)) this.chg = { ...this.chg, error: String(e?.message ?? e) }; }
+      finally { if (this.current(ctx)) cx.notify(); }
+    });
+  }
+
+  // One commit's files and their diff, in the same list the working tree uses.
+  showCommit(sha, cx) {
+    if (!sha || !this.root) return;
+    const ctx = this.ctx;
+    this.chg = { ...this.chg, commit: { sha, files: null, diff: [], diffOf: null, diffNote: null }, log: null };
+    cx.spawn(async (cx) => {
+      try {
+        const g = (args) => exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
+        const name = await g(["show", "--name-status", "--format=", "--no-renames", sha]);
+        if (!this.current(ctx)) return;
+        if (name.code !== 0) throw new Error((name.stderr || name.stdout).trim());
+        const files = name.stdout.split("\n").filter(Boolean).map((line) => {
+          const [code, ...rest] = line.split("\t"), rel = rest.join("\t");
+          const letter = code[0] === "A" ? "A" : code[0] === "D" ? "D" : code[0] === "R" ? "R" : "M";
+          return { rel, letter, add: 0, del: 0 };
+        });
+        const stat = await g(["show", "--numstat", "--format=", "--no-renames", sha]);
+        if (stat.code === 0) {
+          const by = new Map();
+          for (const rec of stat.stdout.split("\n")) {
+            const m = /^(-|\d+)\t(-|\d+)\t(.+)$/.exec(rec);
+            if (m) by.set(m[3], [Number(m[1]) || 0, Number(m[2]) || 0]);
+          }
+          for (const f of files) { const v = by.get(f.rel); if (v) { f.add = v[0]; f.del = v[1]; } }
+        }
+        if (!this.current(ctx)) return;
+        this.chg = { ...this.chg, commit: { ...this.chg.commit, files } };
+      } catch (e) {
+        if (this.current(ctx)) this.chg = { ...this.chg, commit: { ...this.chg.commit, files: [], error: String(e?.message ?? e) } };
+      } finally { if (this.current(ctx)) cx.notify(); }
+    });
+  }
+
+  showCommitDiff(rel, cx) {
+    const c = this.chg.commit;
+    if (!c?.sha || !rel) return;
+    const ctx = this.ctx, key = `${c.sha}:${rel}`;
+    this.chg = { ...this.chg, commit: { ...c, diffOf: key, diff: [], diffNote: null } };
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("git", [...READ, "show", "--no-ext-diff", "--no-textconv", "--no-color", "--format=", c.sha, "--", rel], { cwd: ctx.root, on: ctx.on });
+        if (!this.current(ctx)) return;
+        const all = r.code === 0 ? r.stdout.replace(/\n$/, "").split("\n") : [];
+        const at = all.findIndex((l) => l.startsWith("@@"));
+        const lines = at < 0 ? [r.code === 0 ? "No text diff available" : (r.stderr || "").trim()] : all.slice(at);
+        if (this.chg.commit?.diffOf !== key) return;
+        this.chg = { ...this.chg, commit: { ...this.chg.commit, diff: diffRows(lines.slice(0, 1500)), diffNote: lines.length > 1500 ? `First 1,500 of ${lines.length} diff lines` : null } };
+      } catch (e) {
+        if (this.current(ctx) && this.chg.commit?.diffOf === key) this.chg = { ...this.chg, commit: { ...this.chg.commit, diff: [], diffNote: String(e?.message ?? e) } };
+      } finally { if (this.current(ctx)) cx.notify(); }
+    });
   }
   underUntracked(rel) {
     if (!this.git.untracked.size) return false;
@@ -904,12 +1240,8 @@ export default class FileTree extends View {
 
   // Delete what is marked, or the cursor when nothing is.
   deleteSelected() {
-    const rows = new Map(this.rows().map((r) => [r.rel, r]));
-    const items = this.targets().map((rel) => {
-      const r = rows.get(rel);
-      return { rel, dir: Boolean(r?.e?.dir), link: Boolean(r?.e?.link) };
-    });
-    this.deleteThing(items);
+    const items = this.targetRows().map((r) => ({ rel: r.rel, dir: Boolean(r.e?.dir), link: Boolean(r.e?.link) }));
+    if (items.length) this.deleteThing(items);
   }
 
   // Drops a deleted path from what the tree holds in memory, so the row goes at once
@@ -926,9 +1258,11 @@ export default class FileTree extends View {
     });
     for (const d of [...this.folders]) if (under(d)) this.folders.delete(d);
     for (const d of [...this.sizes.keys()]) if (under(d)) this.sizes.delete(d);
-    for (const m of [...this.marks]) if (under(m)) this.marks.delete(m);
+    // Marks are keys: "section:path" in the Changes view, the path in the tree.
+    const bare = (k) => (k.includes(":") ? k.slice(k.indexOf(":") + 1) : k);
+    for (const m of [...this.marks]) if (under(bare(m))) this.marks.delete(m);
     if (this.file && under(this.file)) this.closePreview();
-    if (this.cursor && under(this.cursor)) this.cursor = dirOf(list[0]);
+    if (this.cursor && under(bare(this.cursor))) this.cursor = dirOf(list[0]);
     this.refresh(cx);
   }
 
@@ -962,9 +1296,13 @@ export default class FileTree extends View {
   // `mods` is the modifiers held when the press landed, captured by the list's own
   // on_mouse_down because on_item_click does not carry them. Ctrl (or Cmd) toggles one
   // row, Shift takes the range from the anchor, a plain press clears the set.
-  press(rel, cx, mods = {}) {
-    const r = this.rows().find((x) => x.rel === rel);
-    if (!r) return;
+  press(key, cx, mods = {}) {
+    const rows = this.rows();
+    const r = rows.find((x) => keyOf(x) === key);
+    // A section header is a label, not a row: pressing it clears the set instead of
+    // selecting something that cannot be staged or deleted.
+    if (!r || r.header) { this.marks = new Set(); this.cursor = ""; cx.notify(); return; }
+    const rel = key;
     const now = Date.now(), double = this.lastPress?.rel === rel && now - this.lastPress.at < 450;
     this.lastPress = double ? null : { rel, at: now };
     this.handle.focus();
@@ -979,7 +1317,7 @@ export default class FileTree extends View {
     } else if (range) {
       // Shift+Click takes everything between the anchor and here, in the order the
       // list shows it, so a range across a collapsed folder is exactly what is on screen.
-      const all = this.rows().map((x) => x.rel);
+      const all = rows.filter((x) => !x.header).map(keyOf);
       const to = all.indexOf(rel);
       const from = all.indexOf(this.anchor ?? rel);
       if (from >= 0 && to >= 0) {
@@ -993,6 +1331,18 @@ export default class FileTree extends View {
       this.cursor = rel;
     }
 
+    if (this.view === "changes") {
+      // In the Changes view a press picks the file whose diff shows below, rather than
+      // opening it: the diff is the point of that view. A commit in the log opens its
+      // files; a file in a commit shows its diff.
+      if (!toggle && !range) {
+        if (r.commit) this.showCommit(r.commit.sha, cx);
+        else if (r.commitFile) this.showCommitDiff(r.rel, cx);
+        else this.showDiff(r, cx);
+      }
+      cx.notify();
+      return;
+    }
     if (r.flat && r.e.dir) this.revealInTree(rel, cx);
     else if (r.e.dir) { if (this.hits) this.jump(cx); else if (!double && !toggle && !range) this.toggle(rel, cx); }
     else if (double && !toggle && !range) this.openFile(rel, cx);
@@ -1006,26 +1356,43 @@ export default class FileTree extends View {
     return this.cursor ? [this.cursor] : [];
   }
 
+  // The rows behind `targets()`, looked up in the list as it is now. A row's key is its
+  // path in the tree and section+path in the Changes view, so this works in both.
+  targetRows() {
+    const rows = this.rows().filter((r) => !r.header);
+    const byKey = new Map(rows.map((r) => [keyOf(r), r]));
+    return this.targets().map((k) => byKey.get(k)).filter(Boolean);
+  }
+
   // ── keyboard ─────────────────────────────────────────────────────────────────────────
   // `extend` (Shift) grows the marked set from the anchor instead of moving the cursor
   // alone, so Shift+arrow and Shift+Click mean the same thing.
-  move(rows, delta, extend = false) {
+  move(rows, delta, extend = false, cx = null) {
     if (!rows.length) return;
-    const at = rows.findIndex((r) => r.rel === this.cursor);
-    const next = Math.max(0, Math.min(rows.length - 1, at < 0 ? (delta > 0 ? 0 : rows.length - 1) : at + delta));
+    // Headers are labels, not rows: stepping over them keeps j/k on things that act.
+    const pick = rows.filter((r) => !r.header);
+    if (!pick.length) return;
+    const at = pick.findIndex((r) => keyOf(r) === this.cursor);
+    const next = Math.max(0, Math.min(pick.length - 1, at < 0 ? (delta > 0 ? 0 : pick.length - 1) : at + delta));
     // Shift+arrow ranges from the anchor, which is where the last plain move landed.
     // Without an anchor yet, the row the cursor is on becomes one.
-    const anchorRel = this.anchor ?? this.cursor ?? rows[next].rel;
-    this.cursor = rows[next].rel;
+    const anchorRel = this.anchor ?? this.cursor ?? keyOf(pick[next]);
+    this.cursor = keyOf(pick[next]);
     if (extend) {
-      const all = rows.map((r) => r.rel);
-      const to = next, from = all.indexOf(anchorRel);
+      const all = pick.map(keyOf);
+      const to = all.indexOf(this.cursor), from = all.indexOf(anchorRel);
       if (from >= 0) this.marks = new Set(all.slice(Math.min(from, to), Math.max(from, to) + 1));
     } else {
       this.marks = new Set();
       this.anchor = this.cursor;
     }
-    this.scroll.scroll_to_item(next);
+    if (this.view === "changes") {
+      const row = pick[next];
+      if (row.commit) this.showCommit(row.commit.sha, cx);
+      else if (row.commitFile) this.showCommitDiff(row.rel, cx);
+      else this.showDiff(row, cx);
+    }
+    this.scroll.scroll_to_item(rows.indexOf(pick[next]));
   }
 
   revealInTree(rel, cx) {
@@ -1049,16 +1416,18 @@ export default class FileTree extends View {
   }
 
   key(e, cx) {
-    const k = e.key, rows = this.rows(), cur = rows.find((r) => r.rel === this.cursor);
+    const k = e.key, rows = this.rows(), cur = rows.find((r) => keyOf(r) === this.cursor);
     const ctrl = Boolean(e.modifiers?.control || e.modifiers?.platform);
     // Ctrl+S saves from the list or from the editor; the editor must not see it.
     if (ctrl && k === "s") { this.save(cx); cx.stop_propagation(); return; }
     if (this.typing) {
       if (k === "escape") { if (this.query) this.clearSearch(cx); else this.handle.focus(); }
-      else if (k === "down" || k === "up") this.move(rows, k === "down" ? 1 : -1);
+      else if (k === "down" || k === "up") this.move(rows, k === "down" ? 1 : -1, false, cx);
       else return;
       cx.stop_propagation(); cx.notify(); return;
     }
+    // The commit box has the keyboard: it types, and Enter commits from its own handler.
+    if (this.commitTyping) return;
     // The editor has the keyboard: it types, we only watch for leaving it.
     if (this.file && this.editing) {
       if (k === "escape") { this.code?.blur(); cx.stop_propagation(); cx.notify(); }
@@ -1085,21 +1454,40 @@ export default class FileTree extends View {
       else return;
       cx.stop_propagation(); cx.notify(); return;
     }
-    if (k === "up" || k === "k") this.move(rows, -1, shift);
-    else if (k === "down" || k === "j") this.move(rows, 1, shift);
-    else if (k === "pageup") this.move(rows, -10, shift);
-    else if (k === "pagedown") this.move(rows, 10, shift);
-    else if (k === "home") this.move(rows, -rows.length, shift);
-    else if (k === "end") this.move(rows, rows.length, shift);
+    if (k === "up" || k === "k") this.move(rows, -1, shift, cx);
+    else if (k === "down" || k === "j") this.move(rows, 1, shift, cx);
+    else if (k === "pageup") this.move(rows, -10, shift, cx);
+    else if (k === "pagedown") this.move(rows, 10, shift, cx);
+    else if (k === "home") this.move(rows, -rows.length, shift, cx);
+    else if (k === "end") this.move(rows, rows.length, shift, cx);
     else if (k === "/") { this.input.focus(); }
     else if (k === ".") { this.showHidden = !this.showHidden; this.savePrefs(); }
-    else if (k === "escape") { if (this.query) this.clearSearch(cx); else if (this.marks.size) this.marks = new Set(); else this.cursor = ""; }
+    else if (k === "escape") {
+      if (this.query) this.clearSearch(cx);
+      else if (this.view === "changes" && this.chg.commit) this.chg = { ...this.chg, commit: null };
+      else if (this.view === "changes" && this.chg.log) this.chg = { ...this.chg, log: null };
+      else if (this.marks.size) this.marks = new Set();
+      else this.cursor = "";
+    }
     // Select all in the list, the way a file manager does.
-    else if (k === "a" && ctrl) { this.marks = new Set(rows.map((r) => r.rel)); if (this.cursor) this.anchor = this.cursor; }
+    else if (k === "a" && ctrl) { this.marks = new Set(rows.filter((r) => !r.header).map(keyOf)); if (this.cursor) this.anchor = this.cursor; }
     else if (/^[1-9]$/.test(k) && VIEWS[Number(k) - 1]) this.setView(VIEWS[Number(k) - 1][0], cx);
+    // ── the Changes view's own keys ──
+    else if (this.view === "changes" && k === "s") { this.gitAct("stage", cx); cx.stop_propagation(); return; }
+    else if (this.view === "changes" && k === "u") { this.gitAct("unstage", cx); cx.stop_propagation(); return; }
+    else if (this.view === "changes" && k === "x") { this.gitAct("discard", cx); cx.stop_propagation(); return; }
+    else if (this.view === "changes" && k === "c") { this.commitInput?.focus(); cx.stop_propagation(); return; }
+    else if (this.view === "changes" && k === "l") {
+      if (this.chg.commit) this.chg = { ...this.chg, commit: null };
+      else if (this.chg.log) this.chg = { ...this.chg, log: null };
+      else this.readLog(cx);
+      cx.stop_propagation(); return;
+    }
+    else if (this.view === "changes" && k === "r") { this.readChanges(cx); cx.stop_propagation(); return; }
+    else if (this.view === "changes" && k === "enter") { if (cur && !cur.header) this.openFile(cur.rel, cx); cx.stop_propagation(); return; }
     else if (k === "n") { this.newThing(shift ? "folder" : "file", cx); cx.stop_propagation(); return; }
     else if (k === "d") { if (this.targets().length) this.deleteSelected(); cx.stop_propagation(); return; }
-    else if (!cur) return;
+    else if (!cur || cur.header) return;
     else if (cur.flat && (k === "right" || k === "l")) this.revealInTree(cur.rel, cx);
     else if (cur.flat && (k === "left" || k === "h")) return;
     else if (cur.flat && cur.e.dir && (k === "enter" || k === "space")) this.revealInTree(cur.rel, cx);
@@ -1144,7 +1532,85 @@ export default class FileTree extends View {
       .child(div().flex_none().w(26).text_size(11).text_color(t.dim).text_right().child(ago(h.at)));
   }
 
+  // A section label in the Changes view: the group's name, how many files, and the
+  // group's +A −D. It is not selectable, so it carries no cursor or mark.
+  sectionRow(r, t, R) {
+    const tone = tones(t), color = r.section === "conflict" ? tone.red : r.section === "staged" ? tone.green : tone.yellow;
+    return h_flex().id(`ft-${r.key}`).h(24).flex_none().px(8).gap(6).items_center().rounded(R).text_size(11)
+      .child(div().size(7).flex_none().rounded(4).bg(color))
+      .child(div().flex_none().font_semibold().text_color(t.foreground).child(r.title))
+      .child(div().flex_none().text_color(t.dim).child(String(r.count)))
+      .child(div().flex_1())
+      .when(r.add > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi2).child(`+${r.add}`)))
+      .when(r.del > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${r.del}`)));
+  }
+
+  // One changed file. The letter is the row's own side ("M " staged vs " M" not), the
+  // path is shown in full because the tree's indentation means nothing here.
+  changeRow(r, t, R) {
+    const selected = r.key === this.cursor, marked = this.marks.has(r.key);
+    const color = r.letter === "D" || r.letter === "U" ? t.ansi1 : r.letter === "?" || r.letter === "A" ? t.ansi2 : t.ansi11 ?? t.ansi3;
+    const open = this.chg.diffOf === r.key;
+    return h_flex().id(`ft-${r.key}`).h(ROW).flex_none().pl(10).pr(10).gap(7).items_center().rounded(R).cursor_pointer()
+      .when(marked && !selected, (el) => el.bg(alpha(t.accent, 0.18)))
+      .when(selected || open, (el) => el.bg(t.selected)).when(!selected && !marked && !open, (el) => el.hover((s) => s.bg(t.hover)))
+      .child(div().w(12).flex_none().text_size(11).font_semibold().text_color(color).child(r.letter))
+      .child(image(fileIcon(r.rel, false, false, settings().dark !== false)).size(14).flex_none())
+      .child(h_flex().flex_1().min_w(0)
+        .child(div().text_size(11).text_color(t.dim).truncate().child(dirOf(r.rel) ? dirOf(r.rel) + "/" : ""))
+        .child(div().min_w(0).truncate().text_color(t.foreground).when(selected, (el) => el.font_medium()).child(baseOf(r.rel))))
+      .when(r.add > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi2).child(`+${r.add}`)))
+      .when(r.del > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${r.del}`)));
+  }
+
+  // A commit in the log: the short sha, the subject, and who and when.
+  logRow(r, t, R) {
+    const c = r.commit, selected = r.key === this.cursor, marked = this.marks.has(r.key);
+    return h_flex().id(`ft-${r.key}`).h(ROW).flex_none().pl(10).pr(10).gap(7).items_center().rounded(R).cursor_pointer()
+      .when(marked && !selected, (el) => el.bg(alpha(t.accent, 0.18)))
+      .when(selected, (el) => el.bg(t.selected)).when(!selected && !marked, (el) => el.hover((s) => s.bg(t.hover)))
+      .child(div().flex_none().text_size(11).font_family(settings().font_family ?? "JetBrains Mono").text_color(t.ansi6 ?? t.dim).child(c.sha))
+      .child(h_flex().flex_1().min_w(0)
+        .child(div().min_w(0).truncate().text_color(t.foreground).when(selected, (el) => el.font_medium()).child(c.subject || "(no subject)"))
+        .when(this.width > 260, (el) => el.child(div().flex_none().px(6).text_size(11).text_color(t.dim).child(c.when ?? ""))));
+  }
+
+  // The diff under the list: hunk headers, then the lines, each side tinted. A fixed row
+  // height and a virtual list, so a 1,500-line diff costs what a 20-line one does.
+  diffPanel(t, R) {
+    // Two sources share the panel: the working tree's diff and a commit's.
+    const c = this.chg.commit;
+    const d = c && (c.diffOf || c.diff.length) ? { diffOf: c.diffOf, diff: c.diff, diffNote: c.diffNote } : this.chg;
+    if (!d.diffOf) return null;
+    const size = settings().font_size ?? 12, h = Math.ceil(size * 1.65);
+    const longest = d.diff.reduce((n, r) => Math.max(n, r.text.length), 0);
+    const gutter = Math.max(3, String(Math.max(0, ...d.diff.map((r) => r.number ?? 0))).length);
+    return v_flex().flex_1().min_h(0).border_t(1).border_color(t.border).bg(t.canvas ?? t.background)
+      .child(h_flex().h(22).flex_none().px(10).gap(6).items_center().text_size(11).text_color(t.dim).border_b(1).border_color(t.border)
+        .child(div().flex_1().min_w(0).truncate().child(d.diffOf.slice(d.diffOf.indexOf(":") + 1)))
+        .when(Boolean(d.diffNote), (el) => el.child(div().flex_none().child(d.diffNote)))
+        .child(div().id("ft-diff-close").flex_none().cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => {
+          if (this.chg.commit) this.chg = { ...this.chg, commit: { ...this.chg.commit, diffOf: null, diff: [], diffNote: null } };
+          else this.chg = { ...this.chg, diffOf: null, diff: [], diffNote: null };
+          cx.notify();
+        }).child("×")))
+      .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
+        .child(div().id("ft-diff-x").size_full().overflow_x_scrollbar()
+          .child(div().w_full().min_w(Math.max(260, longest * size * 0.62 + gutter * size * 0.62 + 24)).h_full()
+            .child(v_virtual_list("ft-diff", d.diff.length, h, (i) => String(i), (range) => d.diff.slice(range.start, range.end).map((r) => {
+              if (r.kind === "@") return div().w_full().px(10).h(h).flex_none().truncate().bg(t.raised).text_color(t.dim).child(r.text);
+              const tint = diffTint(t, r.kind);
+              return h_flex().w_full().h(h).flex_none().gap(8).when(Boolean(tint), (el) => el.bg(alpha(tint, 0.12)))
+                .child(div().w(Math.ceil(gutter * size * 0.62) + 8).flex_none().text_right().text_color(t.dim).child(r.number === undefined ? "" : String(r.number)))
+                .child(div().flex_1().min_w(0).truncate().text_color(r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : t.foreground).child(r.text));
+            })).size_full()))
+        .child(Scrollbar.vertical("ft-diff").viewport_from_layout().absolute().inset_0())));
+  }
+
   row(r, t, R, now) {
+    if (r.header) return this.sectionRow(r, t, R);
+    if (r.commit) return this.logRow(r, t, R);
+    if (r.section || r.commitFile) return this.changeRow(r, t, R);
     if (r.flat) return this.flatRow(r, t, R, now);
     const { rel, e, depth, open } = r, g = this.git, tone = tones(t);
     const status = g.status.get(rel) ?? (this.underUntracked(rel) ? "?" : null);
@@ -1213,10 +1679,19 @@ export default class FileTree extends View {
 
   footer(t) {
     const c = this.chip, tone = tones(t);
-    if (!this.cursor && !c) return null;
+    if (!this.cursor && !c && this.view !== "changes") return null;
     const color = c ? (c.state === "failed" ? tone.red : tone[c.tone] ?? t.accent) : null;
     const hash = c?.state === "done" ? c.detail.split(" ")[0] : "";
     const n = this.marks.size;
+    // The Changes view's footer is a key hint: the path is already on the row.
+    if (this.view === "changes" && !c) {
+      const keys = [["s", "stage"], ["u", "unstage"], ["x", "discard"], ["c", "commit"], ["l", "history"], ["r", "reload"]];
+      return h_flex().h(24).flex_none().px(10).gap(10).items_center().text_size(11).text_color(t.dim).border_t(1).border_color(t.border)
+        .when(n > 1, (el) => el.child(div().flex_none().text_color(t.accent).child(`${n} selected`)))
+        .children(keys.map(([k, label]) => h_flex().flex_none().gap(3).items_center()
+          .child(div().px(3).rounded(3).bg(t.raised).text_color(t.muted).child(k)).child(label)))
+        .child(div().flex_1());
+    }
     return h_flex().h(24).flex_none().px(10).gap(8).items_center().text_size(11).border_t(1).border_color(t.border)
       // With several marked, the count is the useful thing; the path alone would hide it.
       .child(div().flex_1().min_w(0).truncate().text_color(n ? t.accent : t.dim).child(n > 1 ? `${n} selected` : this.cursor ? this.cursor : ""))
@@ -1309,7 +1784,10 @@ export default class FileTree extends View {
     const p = props().confirm;
     // `items` is the list form; a single {rel, dir} is accepted so an old caller still works.
     const items = Array.isArray(p.items) ? p.items : [{ rel: p.rel, dir: p.dir, link: p.link }];
-    this.cfd = { root: p.root ?? "", on: p.on ?? null, items: items.map((it) => ({ rel: it.rel, dir: Boolean(it.dir), link: Boolean(it.link) })) };
+    this.cfd = {
+      root: p.root ?? "", on: p.on ?? null, discard: Boolean(p.discard),
+      items: items.map((it) => ({ rel: it.rel, dir: Boolean(it.dir), link: Boolean(it.link), git: it.git ?? null })),
+    };
     this.cfdHandle = cx.focus_handle();
     this.cfdHandle.focus();
     this.cfdError = null;
@@ -1325,25 +1803,44 @@ export default class FileTree extends View {
       // One failure must not stop the rest: report what did not go, keep the ones that did.
       const failed = [];
       for (const it of d.items) {
-        try { await removePath(join(d.root, it.rel), d.on, it.dir, it.link); }
+        try {
+          if (d.discard) {
+            // Discard: put the file back the way git has it. An untracked file has no
+            // earlier version, so it goes to the Recycle Bin like a delete — that is the
+            // only way to undo it, and `git clean` would not be.
+            if (it.git === "untracked") await removePath(join(d.root, it.rel), d.on, false, false);
+            else {
+              const r = await exec("git", [...READ, "checkout", "HEAD", "--", it.rel], { cwd: d.root, on: d.on });
+              // A file with no HEAD version (added, never committed) has to leave the
+              // index as well, or the discard leaves an empty staged entry behind.
+              if (r.code !== 0) {
+                const rm = await exec("git", [...READ, "rm", "--cached", "--force", "--", it.rel], { cwd: d.root, on: d.on });
+                if (rm.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+              }
+            }
+          } else await removePath(join(d.root, it.rel), d.on, it.dir, it.link);
+        }
         catch (e) { failed.push(`${it.rel}: ${String(e?.message ?? e)}`); }
       }
       const done = d.items.length - failed.length;
       if (failed.length) {
         this.cfdBusy = false;
         this.cfdError = failed.join(" · ");
-        if (done) setShared(`${NAME}.deleted`, { root: d.root, rels: d.items.filter((it) => !failed.some((f) => f.startsWith(it.rel + ":"))).map((it) => it.rel), n: Date.now() });
+        if (done && !d.discard) setShared(`${NAME}.deleted`, { root: d.root, rels: d.items.filter((it) => !failed.some((f) => f.startsWith(it.rel + ":"))).map((it) => it.rel), n: Date.now() });
         cx.notify();
         return;
       }
       closeOverlay(props().overlay);
       const one = d.items[0];
+      const what = d.discard ? "Discarded" : "deleted";
       notify({
-        title: d.items.length === 1 ? (one.dir ? "Folder deleted" : "File deleted") : `${done} deleted`,
-        body: d.items.length === 1 ? one.rel : d.items.slice(0, 3).map((it) => it.rel).join(", ") + (d.items.length > 3 ? ` and ${d.items.length - 3} more` : ""),
+        title: d.items.length === 1 ? (d.discard ? `Discarded ${one.rel}` : one.dir ? "Folder deleted" : "File deleted") : `${done} ${what}`,
+        body: d.items.length === 1 ? "" : d.items.slice(0, 3).map((it) => it.rel).join(", ") + (d.items.length > 3 ? ` and ${d.items.length - 3} more` : ""),
         level: "info", timeout: 1800,
       });
-      setShared(`${NAME}.deleted`, { root: d.root, rels: d.items.map((it) => it.rel), n: Date.now() });
+      // The Changes view has its own copy of the status; ask it to read again.
+      if (d.discard) setShared(`${NAME}.discarded`, { root: d.root, rels: d.items.map((it) => it.rel), n: Date.now() });
+      else setShared(`${NAME}.deleted`, { root: d.root, rels: d.items.map((it) => it.rel), n: Date.now() });
     });
   }
 
@@ -1356,11 +1853,20 @@ export default class FileTree extends View {
     const many = d.items.length > 1;
     const one = d.items[0] ?? { rel: "", dir: false };
     const what = many ? `${d.items.length} items` : one.dir ? "folder" : "file";
-    const where = d.on ? "They will be removed for good: this folder is on another machine." : "They go to the Recycle Bin, so they can be restored.";
+    // A discard is the one destructive git action here, so it says what is lost.
+    const untracked = d.items.filter((it) => it.git === "untracked").length;
+    const where = d.discard
+      ? (d.on ? "Their changes will be thrown away for good: this folder is on another machine."
+        : untracked === d.items.length ? "Untracked files go to the Recycle Bin, so they can be restored."
+        : untracked ? "Tracked files go back to their last commit; the untracked ones go to the Recycle Bin."
+        : "They go back to their last commit. Uncommitted work in them is lost.")
+      : d.on ? "They will be removed for good: this folder is on another machine." : "They go to the Recycle Bin, so they can be restored.";
+    const title = d.discard ? (many ? `Discard changes in ${d.items.length} files?` : `Discard changes in this ${what}?`) : many ? `Delete ${d.items.length} items?` : `Delete this ${what}?`;
     // Three names then a count: enough to see what is about to go without a scroll.
     const list = many
       ? d.items.slice(0, 3).map((it) => it.rel).join("\n") + (d.items.length > 3 ? `\n… and ${d.items.length - 3} more` : "")
       : one.rel;
+    const go = d.discard ? (many ? `Discard ${d.items.length} files` : "Discard changes") : many ? `Delete ${d.items.length} items` : `Delete ${what}`;
     return v_flex().id("ft-del").size_full().min_h(0).p(18).gap(0).rounded(R).bg(t.popover).text_color(t.foreground)
       .track_focus(this.cfdHandle)
       .on_key_down((e, cx) => {
@@ -1368,14 +1874,14 @@ export default class FileTree extends View {
         else if (e.key === "enter") { this.remove(cx); cx.stop_propagation(); }
       })
       .child(h_flex().items_center().pb(14)
-        .child(div().flex_1().text_size(15).font_semibold().child(many ? `Delete ${d.items.length} items?` : `Delete this ${what}?`))
+        .child(div().flex_1().text_size(15).font_semibold().child(title))
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
       .child(div().pb(4).text_size(12.5).text_color(t.foreground).whitespace_normal().child(list))
       .child(div().pb(14).text_size(11.5).text_color(t.dim).child(where))
       .child(div().when(Boolean(this.cfdError), (el) => el.pb(10).text_size(11.5).text_color(t.ansi1).child(this.cfdError)))
       .child(h_flex().gap(8).justify_end()
         .child(button("ft-del-cancel", "Cancel", false, () => closeOverlay(props().overlay)))
-        .child(button("ft-del-ok", many ? `Delete ${d.items.length} items` : `Delete ${what}`, true, (cx) => this.remove(cx))));
+        .child(button("ft-del-ok", go, true, (cx) => this.remove(cx))));
   }
 
   renderMenu(cx) {
@@ -1422,7 +1928,12 @@ export default class FileTree extends View {
       this.seenDeleted = gone.n;
       if (gone.root === this.root) this.forget(gone.rels ?? gone.rel, cx);
     }
-    const t = theme(), look = frameLook(), R = look.radius, now = Date.now();
+    // A discard changed the working tree: the Changes view's own read has to follow.
+    const dropped = shared(`${NAME}.discarded`);
+    if (dropped && dropped.n !== this.seenDiscarded) {
+      this.seenDiscarded = dropped.n;
+      if (dropped.root === this.root && this.view === "changes") this.readChanges(cx);
+    }    const t = theme(), look = frameLook(), R = look.radius, now = Date.now();
     const rows = this.file ? [] : this.rows();
     if (this.scrollTo !== null && this.scrollTo !== undefined) {
       const at = rows.findIndex((r) => r.rel === this.scrollTo);
@@ -1463,6 +1974,11 @@ export default class FileTree extends View {
       btn("ft-hidden", this.showHidden ? "◉" : "○", this.showHidden ? "Hide dotfiles (.)" : "Show dotfiles (.)", this.showHidden, () => { this.showHidden = !this.showHidden; this.savePrefs(); }),
       btn("ft-size", "Σ", this.showSize ? "Show dates" : "Show sizes", Boolean(this.showSize), () => { this.showSize = !this.showSize; this.savePrefs(); }),
       btn("ft-collapse", "⊟", "Collapse all", false, (cx) => this.collapseAll(cx)),
+    ] : this.view === "changes" ? [
+      btn("ft-stage", "+", "Stage the selection (s)", false, (cx) => this.gitAct("stage", cx)),
+      btn("ft-unstage", "−", "Unstage the selection (u)", false, (cx) => this.gitAct("unstage", cx)),
+      btn("ft-discard", "↺", "Discard the changes in the selection (x)", false, (cx) => this.gitAct("discard", cx)),
+      btn("ft-chg-refresh", "⟳", "Re-read the working tree (r)", false, (cx) => this.readChanges(cx)),
     ] : [
       btn("ft-forget", "⊘", "Clear the list", false, () => { this.history = []; try { localStorage.setItem("history", "[]"); } catch {} }),
     ];
@@ -1482,7 +1998,11 @@ export default class FileTree extends View {
     }
 
     const q = this.query.trim();
+    const chg = this.view === "changes";
+    // Browsing history or one commit replaces the list; say so and offer the way back.
+    const crumb = !chg ? null : this.chg.commit ? `commit ${this.chg.commit.sha.slice(0, 7)}` : this.chg.log ? "history" : null;
     const note = this.error || (!this.root ? "No folder"
+      : chg ? (rows.length ? null : q ? "No matches" : this.chg.error ?? (this.loading ? "Reading the working tree…" : "Clean · nothing to commit"))
       : this.view === "recent" ? (rows.length ? null : q ? "No matches" : "Files Claude reads and writes here show up in this list")
       : this.searching && !rows.length ? "Searching…" : this.hits ? (rows.length ? null : "No matches") : this.loading && !rows.length ? "Loading files…" : !rows.length ? "Empty folder" : null);
     return root
@@ -1494,22 +2014,45 @@ export default class FileTree extends View {
           .child(Input.new(this.input).flex_1().h_full().text_size(12).text_color(t.foreground))
           .when(Boolean(this.query), (el) => el.child(div().id("ft-clear").flex_none().text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => this.clearSearch(cx)).child("×"))))
         .children(tools))
+      .when(Boolean(crumb), (el) => el.child(h_flex().flex_none().mx(6).mb(2).h(20).px(8).gap(6).items_center().rounded(R).bg(alpha(t.accent, 0.12)).text_size(11)
+        .child(div().flex_none().cursor_pointer().text_color(t.accent).hover((s) => s.font_semibold()).on_click((_e, cx) => { this.chg = { ...this.chg, commit: null, log: this.chg.log ? null : this.chg.log }; cx.notify(); }).child("← working tree"))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(crumb))
+        .child(div().flex_none().text_color(t.dim).child("Esc"))))
       .child(div().flex_1().min_h(0).relative().px(4)
         // on_item_click reports only (key, cx), and on_mouse_down is not wired on a
         // virtual list, so the modifiers are taken on the wrapper: a press always
         // precedes the click on the same row.
         .on_mouse_down("left", (e, _cx) => { this.pressMods = e.modifiers ?? {}; })
-        .child(v_virtual_list("ft-rows", rows.length, ROW, (i) => rows[i]?.rel ?? String(i), (range) => {
+        .child(v_virtual_list("ft-rows", rows.length, ROW, (i) => keyOf(rows[i]) || String(i), (range) => {
           const shown = rows.slice(range.start, range.end);
           this.visible = shown.filter((r) => !r.flat && r.e?.dir).map((r) => r.rel);
           return shown.map((r) => this.row(r, t, R, now));
         }).track_scroll(this.scroll).size_full()
-          .on_item_click((rel, cx) => this.press(rel, cx, this.pressMods))
-          .on_item_secondary_click((rel, _e, cx) => { const r = this.rows().find((x) => x.rel === rel); if (!r) return; this.cursor = rel; this.openMenu(rel, r.e.dir, r.e.link); cx.notify(); }))
+          .on_item_click((key, cx) => this.press(key, cx, this.pressMods))
+          .on_item_secondary_click((key, _e, cx) => { const r = this.rows().find((x) => keyOf(x) === key); if (!r || r.header) return; this.cursor = key; this.openMenu(r.rel, r.e.dir, r.e.link); cx.notify(); }))
         .child(Scrollbar.vertical("ft-rows").viewport_from_layout().absolute().inset_0())
         .when(Boolean(note), (el) => el.child(div().absolute().top(4).left(0).right(0).px(10).text_size(12).text_color(t.dim).child(note))))
+      .when(chg, (el) => el.child(this.diffPanel(t, R) ?? div().h(0).flex_none()))
+      .when(chg, (el) => el.child(this.commitBar(t, R) ?? div().h(0).flex_none()))
       .when(this.limited, (el) => el.child(div().px(10).py(3).text_size(11).text_color(t.dim).child(`Folders show their first ${PER_FOLDER} entries`)))
       .when(Boolean(this.hits?.length >= FIND_LIMIT), (el) => el.child(div().px(10).py(3).text_size(11).text_color(t.dim).child(`First ${FIND_LIMIT} matches · Enter jumps to the selected one`)))
-      .when(Boolean(this.cursor || this.chip), (el) => el.child(this.footer(t)));
+      .when(Boolean(this.cursor || this.chip || chg), (el) => el.child(this.footer(t)));
+  }
+
+  // The commit box: one line, Enter commits. Shift+Enter would need a textarea; a commit
+  // subject is one line, and a body belongs in `git commit -v` or the terminal.
+  commitBar(t, R) {
+    // No commit box while browsing history or a commit: those are read-only.
+    if (this.chg.log || this.chg.commit) return null;
+    const d = this.chg, busy = d.busy === "commit";
+    const ok = Boolean(d.msg.trim()) && !d.busy;
+    return h_flex().flex_none().p(6).gap(6).items_center().border_t(1).border_color(t.border)
+      .child(h_flex().flex_1().min_w(0).h(26).px(8).items_center().rounded(R).bg(t.canvas ?? t.background).border_1()
+        .border_color(this.commitTyping ? t.accent : t.input ?? t.border).cursor_text()
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(Input.new(this.commitInput).flex_1().h_full().text_size(12).text_color(t.foreground)))
+      .child(h_flex().id("ft-commit").h(26).px(10).flex_none().items_center().rounded(R).text_size(12)
+        .bg(ok ? t.solid ?? t.accent : t.raised).text_color(ok ? t.solid_foreground ?? t.background : t.dim)
+        .when(ok, (el) => el.cursor_pointer()).on_click((_e, cx) => { if (ok) this.commit(cx); }).child(busy ? "Committing…" : "Commit"));
   }
 }
