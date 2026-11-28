@@ -6,7 +6,8 @@ editing and file creation** — the two things the upstream
 
 A fork of [cybertron288/herdr-mods](https://github.com/cybertron288/herdr-mods)
 (`filetree/mods/filetree`, MIT). See [UPSTREAM.md](UPSTREAM.md) for how this fork
-tracks its parent, and [docs/adr/](docs/adr/) for why it exists and how it is built.
+tracks its parent, [docs/specs/](docs/specs/) for what is being built next, and
+[docs/adr/](docs/adr/) for why the decisions were made.
 
 ## What it adds over upstream
 
@@ -277,6 +278,8 @@ pwsh -File scripts/package.ps1        # build dist/filetree-pro-<version>.zip
 
 The mod folder is the source of truth; `install.ps1` copies it into
 `~/.config/herdr-app/mods/` and Herdr hot-reloads it.
+
+Work starts with a spec in `docs/specs/`, not with code — see [AGENTS.md](AGENTS.md).
 
 ## Licence
 
