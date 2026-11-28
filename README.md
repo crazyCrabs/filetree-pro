@@ -147,11 +147,15 @@ The log loads when the tab does, so the history is there without a key. `l` fold
 away when the changes need the room.
 
 **Folds.** History and Working tree each fold to their title bar — click the title, or
-put the cursor on it and press `Enter` or `Space`. The Diff has its own bar: **drag it**
-to set its height, and **double-click** it to go back to automatic, where it shares
-what the list leaves. Folding is how a narrow panel gets read: fold History to work
-through a long list of changes, fold the changes to read the history, fold both to give
-the diff the panel.
+put the cursor on it and press `Enter` or `Space`. Folding is how a narrow panel gets
+read: fold History to work through a long list of changes, fold the changes to read the
+history, fold both to give the diff the panel.
+
+**The diff's height.** It takes whatever the list does not use, so a short history hands
+it most of the panel and a long one keeps it at 320px. **Drag the `Diff` bar** to set a
+height yourself; the right side then reads `<n>px`. **Double-click** it to go back to
+automatic. The drag keeps following the pointer past the bar and past the panel, and
+every new file starts at its first line.
 
 The lanes come from the log's parents, not from `git log --graph`: the commits stay in
 `git log`'s order (newest first) and the graph is computed beside it, so a merge's row

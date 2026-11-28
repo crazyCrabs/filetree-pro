@@ -161,10 +161,36 @@ early on its `view === this.view` guard.
 **Folds and the diff's height.** `this.folded = { history, work }` drives both folds;
 `l` folds the history, `Enter`/`Space` on a fold row toggles it, and a click on the row
 does the same in `press()`. The Diff is not a fold — it is `this.diffH`, `0` meaning
-automatic (the old `flex_1` share) and a pixel count once dragged. Its grip is the
-header bar itself: `on_mouse_down` records `{y, from}`, `on_mouse_move` sets
-`from - (dy / zoom)`, and a `click_count >= 2` press resets to `0`. The zoom divide
-matters — `e.position` is in window px while `h()` takes layout px.
+automatic and a pixel count once dragged.
+
+The automatic height is the room the list leaves: `panel - CHROME_H - rows * ROW`,
+floored at `DIFF_DEFAULT` (320) and capped by `clampDiffH`. A three-commit history
+therefore hands the diff the rest of the panel instead of splitting it in half, and a
+long one keeps the diff at 320. `CHROME_H` is 200, **measured** on a rendered panel: at
+932.7px tall the list's viewport was 340.7 and the diff 392.7, leaving 199.3 for the
+header, the branch summary, the filter row, the commit box and the footer. Guessing it
+at 150 — the value from a run where a bug had hidden the commit box — cost two rows and
+showed as a list cut off mid-row.
+
+**The drag lives on the root, not the bar.** `on_mouse_move` is delivered only while its
+own element is hovered, so a handler on the 22px bar stops the instant the pointer
+reaches the diff below it: the drag freezes mid-gesture and the release is lost. The
+root's `on_mouse_move` / `on_mouse_up` call `moveDiffDrag` / `endDiffDrag`, with
+`on_hover(false)` ending a drag whose pointer left the panel.
+
+**The drag starts from the height on screen.** `diffArea` gives its element an id and
+records `this.diffActual` from `on_size_change`; a press takes `from: this.diffActual`,
+not a recomputed number. Recomputing made the diff jump on the first pixel of every
+drag. `moveDiffDrag` also ends the drag when `e.pressed_button` is undefined, because a
+release outside the window never arrives as `on_mouse_up`.
+
+`e.position` is in window px while `h()` takes layout px, so the delta is divided by
+`settings().zoom`, and so is the height recorded from `on_size_change`.
+
+**A new file starts at the top.** The diff list has its own `VirtualListScrollHandle`
+(`this.diffScroll`); `showDiff` and `showCommitDiff` call `scroll_to_item(0, "top")`
+before reading. Without it the list keeps the last file's offset, so a short file opened
+after a long one shows its end.
 
 **The lane graph.** `buildGraph(commits)` runs once per log read, not per frame: it
 walks the commits newest-first and keeps `lanes`, an array where each slot holds the sha

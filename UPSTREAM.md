@@ -66,10 +66,14 @@ three-way merge has something to work with:
 11. the lane graph — `LANE_W` / `NODE_R` / `LANE_TONES`, `buildGraph()`, `laneX()` /
     `gwOf()` / `laneColor()`, `parentsOf()`, and `laneGraph()`; `readLog()` asks for
     `%p` and stores `chg.graph`
-12. folds and the draggable diff — `this.folded` / `this.diffH` / `this.diffDrag`,
-    `foldRow()`, `diffArea()`, the `fold:history` / `fold:work` rows in
-    `changeRowsFiltered()`, the `r.fold` branches in `row()` / `press()` / `keys()`,
-    and `diffPanel(t, R, fixed)`; `setView()` and `refresh()` load the log
+12. folds and the draggable diff — `this.folded` / `this.diffH` / `this.diffDrag` /
+    `this.diffActual` / `this.height`, `DIFF_DEFAULT` / `CHROME_H`, `foldRow()`,
+    `diffArea()` / `diffAutoHeight()` / `clampDiffH()` / `moveDiffDrag()` /
+    `endDiffDrag()`, `this.diffScroll`, the `fold:history` / `fold:work` rows in
+    `changeRowsFiltered()`, the `r.fold` branches in `row()` / `press()` / `keys()`;
+    `diffPanel(t, R)` (no `fixed` argument), the root's `on_mouse_move` /
+    `on_mouse_up` / `on_hover` for the drag, and `setView()` / `refresh()` loading the
+    log
 
 **Deleted from upstream** (ADR 0008), so a merge must not bring them back:
 

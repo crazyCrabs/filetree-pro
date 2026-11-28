@@ -13,6 +13,13 @@ const NAME = "filetree"; // shared keys and localStorage stay "filetree", so oth
 const MOD = "filetree-pro"; // this mod's own folder, overlays and config
 const ICON = (name) => `mods/${MOD}/${name}.svg`;
 const ROW = 26;
+// The Changes view's diff: its height before any drag, and the room above it that the
+// list and the diff share out — the panel's header, the branch summary, the filter row,
+// the commit box and the footer. Measured on a rendered panel, not estimated: at 932.7px
+// tall the list's viewport came to 340.7 and the diff to 392.7, which leaves 199.3 for
+// the chrome. An earlier 150 was taken while the commit box was hidden by a bug, and the
+// two rows it cost showed as a list cut off mid-row.
+const DIFF_DEFAULT = 320, CHROME_H = 200;
 const PER_FOLDER = 2000;
 const FIND_LIMIT = 200;
 const FLASH_MS = 2700, TINT_MS = 45000, RUNNING_MS = 600000, CHIP_MS = 45000;
@@ -481,6 +488,9 @@ export default class FileTree extends View {
     if (this.confirm) return this.initConfirm(cx);
     this.handle = cx.focus_handle();
     this.scroll = VirtualListScrollHandle.new();
+    // The diff's own position, so a new file starts at its first line rather than wherever
+    // the last one was left.
+    this.diffScroll = VirtualListScrollHandle.new();
     this.config = { ...DEFAULTS };
     let prefs = {};
     try { prefs = JSON.parse(localStorage.getItem("prefs") ?? "{}"); } catch {}
@@ -495,7 +505,10 @@ export default class FileTree extends View {
     // The diff's height is a number of pixels the person set; 0 means "automatic", where the
     // list and the diff share what is left.
     this.folded = { history: false, work: false, diff: false };
-    this.diffH = 0; this.diffDrag = null;
+    // `diffH` is 0 until the bar is dragged; the diff's height is then the room the list
+    // leaves. `height` is the panel's own height, recorded from layout because a drag has
+    // to start from the height on screen rather than a guess.
+    this.diffH = 0; this.diffDrag = null; this.height = 0;
     this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0;
     this.input = InputState.new({ placeholder: "Filter files" });
     this.input.on("change", (_e, cx) => this.search(this.input.value(), cx));
@@ -873,6 +886,9 @@ export default class FileTree extends View {
     if (!row || row.header || !this.root || !cx) return;
     const ctx = this.ctx, rel = row.rel, staged = row.section === "staged";
     this.chg = { ...this.chg, diffOf: row.key, diff: [], diffNote: null };
+    // A new file starts at its first line. Without this the list keeps the last file's
+    // offset, so opening a short file after scrolling a long one shows its end.
+    this.diffScroll.scroll_to_item(0, "top");
     cx.spawn(async (cx) => {
       try {
         let lines;
@@ -1028,6 +1044,7 @@ export default class FileTree extends View {
     if (!c?.sha || !rel) return;
     const ctx = this.ctx, key = `${c.sha}:${rel}`;
     this.chg = { ...this.chg, commit: { ...c, diffOf: key, diff: [], diffNote: null } };
+    this.diffScroll.scroll_to_item(0, "top");
     cx.spawn(async (cx) => {
       try {
         const r = await exec("git", [...READ, "show", "--no-ext-diff", "--no-textconv", "--no-color", "--format=", c.sha, "--", rel], { cwd: ctx.root, on: ctx.on });
@@ -1530,7 +1547,6 @@ export default class FileTree extends View {
     else if (k === "escape") {
       if (this.query) this.clearSearch(cx);
       else if (this.view === "changes" && this.chg.commit) this.chg = { ...this.chg, commit: null };
-      else if (this.view === "changes" && this.chg.log) this.chg = { ...this.chg, log: null };
       else if (this.marks.size) this.marks = new Set();
       else this.cursor = "";
     }
@@ -1674,7 +1690,7 @@ export default class FileTree extends View {
 
   // The diff under the list: hunk headers, then the lines, each side tinted. A fixed row
   // height and a virtual list, so a 1,500-line diff costs what a 20-line one does.
-  diffPanel(t, R, fixed) {
+  diffPanel(t, R) {
     // Two sources share the panel: the working tree's diff and a commit's.
     const c = this.chg.commit;
     const d = c && (c.diffOf || c.diff.length) ? { diffOf: c.diffOf, diff: c.diff, diffNote: c.diffNote } : this.chg;
@@ -1682,7 +1698,9 @@ export default class FileTree extends View {
     const size = settings().font_size ?? 12, h = Math.ceil(size * 1.65);
     const longest = d.diff.reduce((n, r) => Math.max(n, r.text.length), 0);
     const gutter = Math.max(3, String(Math.max(0, ...d.diff.map((r) => r.number ?? 0))).length);
-    return v_flex().when(fixed, (el) => el.flex_none().h_full()).when(!fixed, (el) => el.flex_1()).min_h(0).border_t(1).border_color(t.border).bg(t.canvas ?? t.background)
+    // `flex_1`, not `h_full`: the parent has a definite height and a 22px grip above, so
+    // filling it outright would overflow by exactly the grip.
+    return v_flex().flex_1().min_h(0).border_t(1).border_color(t.border).bg(t.canvas ?? t.background)
       .child(h_flex().h(22).flex_none().px(10).gap(6).items_center().text_size(11).text_color(t.dim).border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().child(d.diffOf.slice(d.diffOf.indexOf(":") + 1)))
         .when(Boolean(d.diffNote), (el) => el.child(div().flex_none().child(d.diffNote)))
@@ -1700,7 +1718,7 @@ export default class FileTree extends View {
               return h_flex().w_full().h(h).flex_none().gap(8).when(Boolean(tint), (el) => el.bg(alpha(tint, 0.12)))
                 .child(div().w(Math.ceil(gutter * size * 0.62) + 8).flex_none().text_right().text_color(t.dim).child(r.number === undefined ? "" : String(r.number)))
                 .child(div().flex_1().min_w(0).truncate().text_color(r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : t.foreground).child(r.text));
-            })).size_full()))
+            })).track_scroll(this.diffScroll).size_full()))
         .child(Scrollbar.vertical("ft-diff").viewport_from_layout().absolute().inset_0())));
   }
 
@@ -2084,7 +2102,23 @@ export default class FileTree extends View {
       // A click anywhere in the panel that no row claims (the summary, the gaps) still
       // puts the keyboard here, so `d` / `n` work without pressing a row first.
       .on_mouse_down("left", (_e, cx) => { this.handle.focus(); cx.notify(); })
-      .on_size_change((size, cx) => { if (Math.abs(size.width - this.width) > 4) { this.width = size.width; cx.notify(); } })
+      // The diff's drag lives here, not on the bar: `on_mouse_move` is delivered only while
+      // its own element is hovered, so a bar-mounted handler stops the moment the pointer
+      // reaches the diff below it. The root hears every move in the panel.
+      .on_mouse_move((e, cx) => this.moveDiffDrag(e, cx))
+      .on_mouse_up("left", (_e, cx) => this.endDiffDrag(cx))
+      // A pointer that leaves the panel mid-drag ends it, so the height does not keep
+      // following once the button is released outside.
+      .on_hover((hovered, cx) => { if (!hovered) this.endDiffDrag(cx); })
+      // Layout sizes are window px; `height` is compared against the heights `h()` takes,
+      // so it is divided by the zoom. Width stays as reported because nothing but a
+      // threshold compares it.
+      .on_size_change((size, cx) => {
+        const hh = size.height / (settings().zoom ?? 1);
+        if (Math.abs(size.width - this.width) > 4 || Math.abs(hh - this.height) > 4) {
+          this.width = size.width; this.height = hh; cx.notify();
+        }
+      })
       .child(header);
 
     if (this.file) {
@@ -2143,41 +2177,78 @@ export default class FileTree extends View {
   // that means "automatic": the panel keeps its old `flex_1`, sharing what the list leaves.
   // Once dragged it is a fixed height, so the list stops growing under the pointer. A
   // double-click on the header clears it back to automatic.
+  // How tall the diff may be: the panel less the chrome and three list rows, so dragging
+  // it tall in a small window leaves a few rows rather than none.
+  clampDiffH(h) {
+    const room = Math.max(120, (this.height || 800) - CHROME_H - 3 * ROW);
+    return Math.round(Math.max(80, Math.min(room, h)));
+  }
+
+  // The diff's automatic height: the room the list leaves, with `DIFF_DEFAULT` as its
+  // floor. A short history hands the diff everything the list does not use, so three
+  // commits do not sit above 400px of empty space; a long one keeps the diff at the floor.
+  diffAutoHeight() {
+    return this.clampDiffH(Math.max(DIFF_DEFAULT, (this.height || 800) - CHROME_H - this.rows().length * ROW));
+  }
+
   diffArea(t, R, chg) {
-    const panel = this.diffPanel(t, R, this.diffH > 0);
+    const panel = this.diffPanel(t, R);
     if (!panel) return div().h(0).flex_none();
     const dragged = this.diffH > 0;
-    const room = Math.max(120, (this.height ?? 800) - 140);
-    const height = dragged ? Math.round(Math.max(80, Math.min(this.diffH, room))) : null;
+    const height = dragged ? this.clampDiffH(this.diffH) : this.diffAutoHeight();
+    // The bar is the grip. A press starts a drag from the height on screen, recorded by
+    // the layout below rather than recomputed: a recomputed start makes the diff jump the
+    // moment the pointer moves.
     const grip = h_flex().id("ft-diff-grip").h(22).flex_none().px(10).gap(6).items_center().text_size(11)
       .bg(t.raised).border_t(1).border_color(t.border).text_color(t.muted).cursor_row_resize()
       .hover((s) => s.bg(t.hover))
       .on_mouse_down("left", (e, cx) => {
         cx.stop_propagation();
-        // Double-click resets, the way a dragged column does.
         if (e.click_count >= 2) { this.diffH = 0; this.diffDrag = null; cx.notify(); return; }
-        this.diffDrag = { y: e.position.y, from: height ?? (this.height ?? 800) * 0.45 };
+        this.diffDrag = { y: e.position.y, from: this.diffActual || height };
       })
-      .on_mouse_move((e, cx) => {
-        const d = this.diffDrag;
-        if (!d) return;
-        // Dragging up grows the diff: the grip sits on its top edge.
-        const next = Math.round(d.from - (e.position.y - d.y) / (settings().zoom ?? 1));
-        if (next !== this.diffH) { this.diffH = Math.max(80, Math.min(next, room)); cx.notify(); }
-      })
-      .on_mouse_up("left", (e, cx) => { if (this.diffDrag) { this.diffDrag = null; cx.notify(); } })
       .child(svg(ICON("chevron-down")).size(11).flex_none().text_color(t.dim))
       .child(div().flex_none().font_medium().child("Diff"))
       .child(div().flex_1())
       .child(div().flex_none().text_size(10).text_color(t.dim).child(dragged ? `${height}px · double-click to reset` : "drag the bar to resize"));
-    return v_flex().flex_none().when(Boolean(height), (el) => el.h(height)).child(grip).child(panel);
+    // A fixed height either way: the automatic one is what the list leaves, so the list
+    // above stays a `flex_1` and simply takes the remainder.
+    return v_flex().id("ft-diff-area").flex_none().h(height)
+      // What the diff really is, for the next press to start from. Set without notifying:
+      // this runs after layout, and a notify here would re-layout for nothing. A stable id
+      // is required for `on_size_change` to fire at all.
+      .on_size_change((size) => { this.diffActual = size.height / (settings().zoom ?? 1); })
+      .child(grip).child(panel);
+  }
+
+  // A drag keeps following the pointer once it leaves the bar, so these two live on the
+  // panel's root rather than on the bar: `on_mouse_move` is delivered only while its own
+  // element is hovered, and the pointer is over the diff the moment the drag begins.
+  moveDiffDrag(e, cx) {
+    const d = this.diffDrag;
+    if (!d) return;
+    // A release outside the window never reaches `on_mouse_up`, so the move itself ends
+    // the drag once no button is held. Otherwise the height keeps following the pointer
+    // long after the press.
+    if (e.pressed_button === undefined) { this.diffDrag = null; cx.notify(); return; }
+    // Dragging up grows the diff: the bar sits on its top edge. `e.position` is window px
+    // while `h()` takes layout px, so the delta is divided by the zoom.
+    const next = this.clampDiffH(d.from - (e.position.y - d.y) / (settings().zoom ?? 1));
+    if (next !== this.diffH) { this.diffH = next; cx.notify(); }
+  }
+
+  endDiffDrag(cx) {
+    if (!this.diffDrag) return;
+    this.diffDrag = null; cx.notify();
   }
 
   // The commit box: one line, Enter commits. Shift+Enter would need a textarea; a commit
   // subject is one line, and a body belongs in `git commit -v` or the terminal.
   commitBar(t, R) {
-    // No commit box while browsing history or a commit: those are read-only.
-    if (this.chg.log || this.chg.commit) return null;
+    // No commit box while a commit is open: that is read-only. The log alone no longer
+    // hides it — the history is always loaded now, so `chg.log` is not a mode and
+    // hiding on it would hide the box from every visit to this view.
+    if (this.chg.commit) return null;
     const d = this.chg, busy = d.busy === "commit";
     const ok = Boolean(d.msg.trim()) && !d.busy;
     return h_flex().flex_none().p(6).gap(6).items_center().border_t(1).border_color(t.border)
