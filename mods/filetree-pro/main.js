@@ -843,11 +843,23 @@ export default class FileTree extends View {
   }
 
   // Opens the New file / New folder dialog. A folder in the tree puts the new thing
-  // inside it; a file (or nothing) puts it beside, in that folder's parent.
+  // inside it; a file (or nothing) puts it beside, in that folder's parent. With a
+  // file open in the editor the new thing goes in that file's folder.
+  //
+  // Refused while the open file has unsaved edits: creating opens the new file and
+  // replaces this one, which would drop the edits without a word.
   newThing(kind, cx) {
     if (!this.root) return;
-    const cur = this.rows().find((r) => r.rel === this.cursor);
-    const dir = cur ? (cur.e.dir ? cur.rel : dirOf(cur.rel)) : "";
+    if (this.file && this.dirty) {
+      notify({ title: "Unsaved changes", body: `${this.file} · Ctrl+S saves before creating here`, level: "warning", timeout: 4000 });
+      return;
+    }
+    let dir;
+    if (this.file) dir = dirOf(this.file);
+    else {
+      const cur = this.rows().find((r) => r.rel === this.cursor);
+      dir = cur ? (cur.e.dir ? cur.rel : dirOf(cur.rel)) : "";
+    }
     openOverlay({
       mod: MOD, kind: "dialog", width: 380, height: 200,
       props: { dialog: { kind, root: this.root, on: this.on, dir } },
@@ -886,8 +898,10 @@ export default class FileTree extends View {
   }
 
   // After a dialog copy created something: show it in the tree, and for a new file
-  // go straight into the editor so the name was worth typing.
+  // go straight into the editor so the name was worth typing. Coming from the editor,
+  // the preview is closed first so the tree has room again.
   revealCreated(rel, kind, cx) {
+    if (this.file) this.closePreview();
     this.setView("tree", cx);
     this.cursor = rel;
     this.open(ancestors(rel), cx, () => {
@@ -912,6 +926,7 @@ export default class FileTree extends View {
       if (k === "escape") { this.code?.blur(); cx.stop_propagation(); cx.notify(); }
       return;
     }
+    const shift = e.modifiers?.shift;
     if (this.file) {
       if (k === "escape" || k === "left" || k === "h") {
         if (this.dirty && !this.warned) {
@@ -919,13 +934,16 @@ export default class FileTree extends View {
           notify({ title: "Unsaved changes", body: `${this.file} · Ctrl+S saves, Esc again discards`, level: "warning", timeout: 4000 });
         } else this.closePreview();
       }
+      // New file / folder work with a file open too: they land in that file's folder
+      // and the panel goes back to the tree to show the result. newThing refuses them
+      // when there are unsaved edits.
+      else if (k === "n") this.newThing(shift ? "folder" : "file", cx);
       else if (k === "o" && !this.on) openExternal(join(this.root, this.file)).catch(() => {});
       else if (k === "e" && this.base !== null) this.edit(cx);
       else if (k === "r" && this.base !== null) this.show(this.file, cx);
       else return;
       cx.stop_propagation(); cx.notify(); return;
     }
-    const shift = e.modifiers?.shift;
     if (k === "up" || k === "k") this.move(rows, -1);
     else if (k === "down" || k === "j") this.move(rows, 1);
     else if (k === "pageup") this.move(rows, -10);
@@ -1183,6 +1201,7 @@ export default class FileTree extends View {
       .when(Boolean(this.file), (el) => el.child(image(fileIcon(this.file, false, false, settings().dark !== false)).size(14).flex_none()))
       .child(div().flex_1().min_w(0).truncate().font_medium().text_color(this.file ? t.foreground : t.muted).child(title))
       .when(Boolean(this.file), (el) => el
+        .child(btn("ft-newfile", "+", "New file (n) · Shift+n for a folder", false, (cx) => this.newThing("file", cx)))
         .when(this.md !== null, (el) => el.child(btn("ft-source", "Source", "Edit this Markdown as text (e)", false, (cx) => this.edit(cx))))
         .when(Boolean(this.code), (el) => el.child(btn("ft-save", "Save", this.dirty ? "Save (Ctrl+S)" : "No changes to save", this.dirty, (cx) => this.save(cx))))
         .when(Boolean(this.code) && this.base === null, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).tooltip(this.on ? "This folder is on another machine" : "Too large to edit here").child("read-only")))

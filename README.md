@@ -72,6 +72,7 @@ While a file is open:
 | `Esc` | leave the editor; with unsaved changes, warns once, then discards |
 | `r` / `↺` | reload from disk |
 | `o` / `↗` | open in the default app |
+| `n` / `Shift+n` / `+` | new file / new folder, beside the open file |
 
 While the tree has the keyboard:
 
@@ -98,6 +99,10 @@ creates both directories and the file in one step.
 
 - A **folder** selected in the tree is where the new thing goes; a **file** (or
   nothing) puts it beside, in that file's folder.
+- **With a file open in the editor**, the new thing goes in that file's folder and
+  the panel returns to the tree to show it. `n`, `Shift+n` and the header's `+` all
+  work there, so you don't have to `Esc` out first. Creating is refused while the
+  open file has unsaved edits, because the new file takes its place.
 - A new file opens in the editor at once.
 - An existing name is refused — `"new.ts" is already there` — and **nothing is
   emptied**. The check happens before the write, because

@@ -51,8 +51,8 @@ three-way merge has something to work with:
 2. `initDialog()`, `create()`, `renderDialog()` — one block before `renderMenu()`
 3. `save()`, `edit()` — inside the preview section
 4. `newThing()`, `revealCreated()` — next to `openMenu()` / `revealInTree()`
-5. key branches — `n`, `e`, `r`, `Ctrl+S`
-6. header buttons — `Source`, `Save`, `✎`, `↺`
+5. key branches — `n` (tree **and** with a file open), `e`, `r`, `Ctrl+S`
+6. header buttons — `+`, `Source`, `Save`, `✎`, `↺`
 7. one `nextCommand()` loop in `init()`
 
 To merge:
@@ -100,5 +100,6 @@ Upstream's own guidance, which applies here:
 3. Save a screenshot as `preview.png`.
 4. Add the repo topic **`herdr-mod`**.
 
-It appears at herdr.dev/mods within the hour. `preview.png` and `RECIPE.md` are
-still to be written; see [docs/adr/0003-publish-as-a-mod.md](docs/adr/0003-publish-as-a-mod.md).
+It appears at herdr.dev/mods within the hour. `RECIPE.md` and `preview.png` are
+written; what is left is the public repo and the topic. See
+[docs/adr/0003-publish-as-a-mod.md](docs/adr/0003-publish-as-a-mod.md).

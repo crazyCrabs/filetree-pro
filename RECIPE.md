@@ -21,6 +21,8 @@ Two additions:
    `t.dim`, hover `t.hover`. Tooltip: "New file (n) · Shift+n for a folder".
 2. **A file-open header.** When a file is open the header shows, left to right: a
    back chevron, the file's 14px icon, the path, then —
+   - **`+`** to make a file beside this one (same as `n`), so the tree's own
+     creation entry point is not lost while the editor has the panel;
    - **`Source`** (a text button) only while a Markdown file is rendered;
    - **`Save`** (text, `t.foreground` when there are unsaved changes, `t.dim`
      otherwise);
@@ -51,12 +53,17 @@ editor, so it can be edited like any other file.
 (`openOverlay({ mod: "filetree-pro", kind: "dialog", props: { dialog } })`, 380×200).
 The name is typed once; `/` nests, so `src/lib/x.ts` creates both folders and the
 file. A folder selected in the tree is the target; a file (or nothing) targets that
-file's folder. A new file opens in the editor immediately. An existing name is
-refused before the write — `"new.ts" is already there` — and nothing is emptied.
+file's folder. **With a file open in the editor** the target is that file's folder,
+and `n` / `Shift+n` / the header's `+` all reach the same `newThing()`, so the entry
+point survives the editor taking the whole panel. `newThing()` refuses while the open
+file is dirty, because creating replaces it. A new file opens in the editor
+immediately. An existing name is refused before the write — `"new.ts" is already
+there` — and nothing is emptied.
 
 **After creating.** The dialog copy writes `filetree-pro.created`
 (`{root, rel, kind, n}`) with `setShared`; the panel sees a new `n`, reveals the path
-in the Tree tab and opens a new file.
+in the Tree tab and opens a new file. `revealCreated()` closes an open preview first,
+so the tree has the panel again.
 
 ## Built from
 
@@ -135,6 +142,10 @@ its own `config.json`. No network.
   file opens. Repeat with the same name: `"x.ts" is already there`, and the first
   file is untouched.
 - `Shift+n`, type `docs`, Enter: the folder appears in the tree.
+- Open a file in `docs/`, then press `n`: the dialog says `In docs`, and creating
+  lands there. The panel leaves the editor and shows the tree again.
+- Open a file, type in it, then press `n` or click the header's `+`: the toast says
+  the file has unsaved changes and no dialog opens.
 - With a file over 400 KB open, the header says `read-only` and `Save` does nothing.
 - Change a file in another program while it is open here, then `Ctrl+S`: the toast
   refuses the write and names the reload key.
