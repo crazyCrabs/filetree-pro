@@ -1,0 +1,15 @@
+# Build output
+dist/
+
+# Herdr writes these into a mod folder; they belong to the app, not to us
+mods/*/gpui-kit.d.ts
+mods/*/jsconfig.json
+
+# Node/TS tooling leftovers
+node_modules/
+*.log
+
+# OS noise
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,167 @@
+# filetree-pro
+
+An IDE-style file tree for [Herdr](https://herdr.dev) side panels, with **in-place
+editing and file creation** — the two things the upstream
+[filetree](https://github.com/cybertron288/herdr-mods) mod deliberately leaves out.
+
+A fork of [cybertron288/herdr-mods](https://github.com/cybertron288/herdr-mods)
+(`filetree/mods/filetree`, MIT). See [UPSTREAM.md](UPSTREAM.md) for how this fork
+tracks its parent, and [docs/adr/](docs/adr/) for why it exists and how it is built.
+
+## What it adds over upstream
+
+| | upstream `filetree` | `filetree-pro` |
+|---|---|---|
+| Preview a file | read-only, `readonly: true` | **editable** |
+| Save | — | `Ctrl+S`, snapshot-checked write |
+| New file | — | `n`, `+` button, right-click menu |
+| New folder | — | `Shift+n`, right-click menu |
+| Markdown | rendered | rendered, **`Source`** button for its text |
+
+Everything else is upstream's, unchanged: git status colours, `+N −N` line counts,
+branch summary, cross-folder search, Material Icon Theme icons, the Recent tab, and
+the optional Claude Code activity hook.
+
+## Install
+
+Copy the mod folder into the Herdr app home:
+
+```powershell
+pwsh -File scripts/install.ps1
+```
+
+That copies `mods/filetree-pro/` into `~/.config/herdr-app/mods/`, runs
+`herdr-app check`, and prints what to add to your layout. Or do it by hand:
+
+```powershell
+Copy-Item -Recurse mods/filetree-pro "$HOME/.config/herdr-app/mods/"
+herdr-app check "$HOME/.config/herdr-app/mods/filetree-pro"
+```
+
+Then put it in a layout block:
+
+```json
+{ "id": "files", "type": "block", "content": { "mod": "filetree-pro" } }
+```
+
+Or open it beside a terminal:
+
+```sh
+herdr-app do pane.split --direction right --mod filetree-pro
+```
+
+### The icons it needs
+
+The tree draws its file and folder icons from the **`file-icons`** mod
+(`mods/file-icons/icons/`). Install it too — from the upstream repo:
+
+```sh
+cp -R filetree/mods/file-icons ~/.config/herdr-app/mods/
+```
+
+Without it the tree still works; rows just show blank icons.
+
+## Keys
+
+While a file is open:
+
+| Key | What |
+|---|---|
+| `e` / `✎` | take the keyboard (Markdown opens as source first) |
+| `Ctrl+S` | save |
+| `Esc` | leave the editor; with unsaved changes, warns once, then discards |
+| `r` / `↺` | reload from disk |
+| `o` / `↗` | open in the default app |
+
+While the tree has the keyboard:
+
+| Key | What |
+|---|---|
+| `n` | new file |
+| `Shift+n` | new folder |
+| `j` `k` / arrows | move |
+| `Enter` | open a file, toggle a folder |
+| `/` | filter (searches folders you haven't opened) |
+| `.` | toggle dotfiles |
+| `1` `2` | Tree / Recent |
+| `p` | preview |
+| `y` / `Y` | copy relative / absolute path |
+| `a` | send `@path` to the agent in this tab |
+
+Right-click a row for the menu: New file here, New folder here, Preview, Open in
+default app, Show in folder, Copy path, Send to agent.
+
+## New file / new folder
+
+The dialog takes a name; `/` makes the folders on the way, so `src/lib/x.ts`
+creates both directories and the file in one step.
+
+- A **folder** selected in the tree is where the new thing goes; a **file** (or
+  nothing) puts it beside, in that file's folder.
+- A new file opens in the editor at once.
+- An existing name is refused — `"new.ts" is already there` — and **nothing is
+  emptied**. The check happens before the write, because
+  `writeTextFile(path, "", null)` answers a duplicate with a "changed outside
+  Herdr" message that would mislead here.
+
+## Limits
+
+- **Local only.** `writeTextFile` is local, so a folder on another machine opens
+  read-only and the header says `read-only`. Remote browsing, git status and
+  preview all still work.
+- **Text only.** A file containing a NUL byte is reported as binary and not
+  previewed or edited.
+- **400 KB.** A larger file is cut at 400,000 characters for preview and opens
+  read-only, since a truncated read can't be saved back safely.
+- Sizes (`Σ`) are off on Windows, as in upstream: `du` isn't there.
+
+## Configuration
+
+`config.json` in the mod folder, read once at start. Same keys as upstream:
+
+| Key | Values | Default |
+|---|---|---|
+| `activity` | `reads and writes`, `writes`, `reads`, `none` | `reads and writes` |
+| `follow` | `true`: open folders and scroll to Claude's activity | `true` |
+| `column` | `date` or `size` at start | `date` |
+| `open` | `preview`, `""` (default app), or a command with `{path}` / `{dir}` | `preview` |
+
+`open: "preview"` now means "open in the built-in editor". Set `""` to send
+double-click to the system's default app instead.
+
+## Claude Code activity (optional)
+
+Upstream's `bridge.ts` hook still works and is unchanged. It writes tool activity
+to `~/.local/state/herdr-filetree/activity.jsonl`, which both mods read. To enable
+it, register the hook in `~/.claude/settings.json` — see
+[UPSTREAM.md](UPSTREAM.md#claude-activity-hook) for the exact JSON.
+
+Without it, everything else works; the Recent tab says so.
+
+## What it runs and reads
+
+Same as upstream, plus nothing new:
+
+- `git` (read-only: `--no-optional-locks`, no index refresh), `sh` / PowerShell
+  for listing, `find` for the search index, `du` for sizes, and
+  `open` / `xdg-open` / `Invoke-Item` to open files.
+- New here: `mkdir` (or `[System.IO.Directory]::CreateDirectory` on Windows) to
+  create folders.
+- Reads the project folder it shows, `~/.local/state/herdr-filetree/activity.jsonl`,
+  and its own `config.json`. **No network access.**
+
+## Development
+
+```sh
+pwsh -File scripts/install.ps1        # copy into the app home and check
+pwsh -File scripts/sync-upstream.ps1  # see what upstream changed
+pwsh -File scripts/package.ps1        # build dist/filetree-pro-<version>.zip
+```
+
+The mod folder is the source of truth; `install.ps1` copies it into
+`~/.config/herdr-app/mods/` and Herdr hot-reloads it.
+
+## Licence
+
+MIT, as upstream. `LICENSE` carries cybertron288's copyright; the Material Icon
+Theme licence ships in `LICENSE-material-icon-theme.txt`.

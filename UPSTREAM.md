@@ -1,0 +1,104 @@
+# Tracking upstream `filetree`
+
+This mod is a fork of `filetree` in
+[cybertron288/herdr-mods](https://github.com/cybertron288/herdr-mods), path
+`filetree/mods/filetree`. Upstream is the source of truth for everything except the
+editing and file-creation features; when it fixes a bug in git parsing or folder
+listing, we want that fix.
+
+## What we forked from
+
+| | |
+|---|---|
+| Repo | `https://github.com/cybertron288/herdr-mods` |
+| Path | `filetree/mods/filetree` |
+| Version | `0.1.18` |
+| Commit | `34e7c3348e954fd0a1147b846898db8c3e37e526` (2026-11-03) |
+
+`mod.json` records the same in `forked_from`.
+
+## How far we've diverged
+
+Only **two files** differ from upstream:
+
+| File | Why |
+|---|---|
+| `main.js` | the editing, saving and file-creation features |
+| `mod.json` | `title`, `forked_from` instead of `cloned_from` |
+
+Everything else — `icons.js`, `bridge.ts`, `config.json`, the SVGs, the Material
+Icon Theme licence — is upstream's, byte for byte. Keep it that way: the smaller
+the diff, the cheaper every future sync.
+
+## Checking for upstream changes
+
+```powershell
+pwsh -File scripts/sync-upstream.ps1
+```
+
+It shallow-clones upstream into a temp folder and diffs `filetree/mods/filetree`
+against `mods/filetree-pro/`, skipping files Herdr generates (`gpui-kit.d.ts`,
+`jsconfig.json`). Output tells you which upstream files moved and whether our
+`main.js` still applies cleanly.
+
+## Bringing a change across
+
+`main.js` is the only file where the two diverge, so it's the only one that needs a
+merge. Our additions are deliberately kept in **contiguous blocks** so a
+three-way merge has something to work with:
+
+1. `makeDir()` and `splitName()` — new top-level helpers after `psQuote`
+2. `initDialog()`, `create()`, `renderDialog()` — one block before `renderMenu()`
+3. `save()`, `edit()` — inside the preview section
+4. `newThing()`, `revealCreated()` — next to `openMenu()` / `revealInTree()`
+5. key branches — `n`, `e`, `r`, `Ctrl+S`
+6. header buttons — `Source`, `Save`, `✎`, `↺`
+7. one `nextCommand()` loop in `init()`
+
+To merge:
+
+```sh
+git remote add upstream https://github.com/cybertron288/herdr-mods.git
+git fetch upstream
+git merge-file -p mods/filetree-pro/main.js <base> <upstream>   # or your editor's 3-way merge
+```
+
+Simpler in practice: read upstream's `main.js` diff since the commit above, then
+apply the same hunks by hand. Our blocks don't overlap upstream's logic, so each
+hunk lands cleanly.
+
+After merging, update `forked_from.commit` in `mod.json` and the table above, then:
+
+```powershell
+pwsh -File scripts/install.ps1
+```
+
+## Claude activity hook
+
+Upstream's optional hook, unchanged. It needs [bun](https://bun.sh). Merge into
+`~/.claude/settings.json`:
+
+```json
+"hooks": {
+  "PreToolUse":         [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "bun \"$HOME/.config/herdr-app/mods/filetree-pro/bridge.ts\"", "timeout": 5 }] }],
+  "PostToolUse":        [{ "matcher": "Read|Grep|Glob|Write|Edit|MultiEdit|NotebookEdit|Bash", "hooks": [{ "type": "command", "command": "bun \"$HOME/.config/herdr-app/mods/filetree-pro/bridge.ts\"", "timeout": 5 }] }],
+  "PostToolUseFailure": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "bun \"$HOME/.config/herdr-app/mods/filetree-pro/bridge.ts\"", "timeout": 5 }] }],
+  "UserPromptSubmit":   [{ "hooks": [{ "type": "command", "command": "bun \"$HOME/.config/herdr-app/mods/filetree-pro/bridge.ts\"", "timeout": 5 }] }]
+}
+```
+
+Restart Claude Code sessions afterwards. The path points at **this** mod's
+`bridge.ts`; if you also run upstream's `filetree`, both write to the same
+`activity.jsonl` and both light up.
+
+## Publishing to herdr.dev/mods
+
+Upstream's own guidance, which applies here:
+
+1. Put this folder in a public GitHub repo.
+2. Write `RECIPE.md` — a brief another agent could rebuild the mod from.
+3. Save a screenshot as `preview.png`.
+4. Add the repo topic **`herdr-mod`**.
+
+It appears at herdr.dev/mods within the hour. `preview.png` and `RECIPE.md` are
+still to be written; see [docs/adr/0003-publish-as-a-mod.md](docs/adr/0003-publish-as-a-mod.md).

@@ -1,0 +1,104 @@
+<#
+.SYNOPSIS
+  Copy mods/filetree-pro into the Herdr app home and check it.
+
+.DESCRIPTION
+  The repo is the source of truth; this copies the mod folder into
+  $env:HERDR_APP_HOME (else ~/.config/herdr-app/mods) and runs `herdr-app check`.
+  Herdr hot-reloads the mod on the file change, so no restart is needed.
+
+  Files Herdr writes into a mod folder (gpui-kit.d.ts, jsconfig.json) are left
+  alone: they belong to the app, not to us.
+
+.PARAMETER Force
+  Replace an installed copy that isn't ours (no "title": "filetree-pro").
+  Without it, an unrelated folder of the same name is left untouched.
+
+.EXAMPLE
+  pwsh -File scripts/install.ps1
+#>
+[CmdletBinding()]
+param(
+  [switch]$Force
+)
+
+$ErrorActionPreference = 'Stop'
+
+$root = Split-Path -Parent $PSScriptRoot
+$src  = Join-Path $root 'mods/filetree-pro'
+$name = 'filetree-pro'
+
+if (-not (Test-Path (Join-Path $src 'main.js'))) {
+  throw "No mod at $src"
+}
+
+$appHome = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME '.config/herdr-app' }
+if (-not (Test-Path $appHome)) {
+  throw "No Herdr app home at $appHome. Start the app once, or set HERDR_APP_HOME."
+}
+
+$dest = Join-Path $appHome "mods/$name"
+
+# Only ever replace our own folder: mod.json has to name this mod.
+if (Test-Path $dest) {
+  $modJson = Join-Path $dest 'mod.json'
+  $ours = (Test-Path $modJson) -and ((Get-Content $modJson -Raw) -match '"title"\s*:\s*"filetree-pro"')
+  if (-not $ours -and -not $Force) {
+    throw "$dest exists and isn't filetree-pro's. Re-run with -Force to replace it."
+  }
+}
+
+New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+
+# Copy to a staging folder first, then swap: Herdr watches the mod folder, and a
+# half-copied mod would be loaded as a broken version.
+$stage = Join-Path $appHome "mods/.$name-install"
+if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+Get-ChildItem $src -Force | Where-Object {
+  $_.Name -notin @('gpui-kit.d.ts', 'jsconfig.json')
+} | ForEach-Object {
+  Copy-Item $_.FullName -Destination $stage -Recurse -Force
+}
+
+# Keep the app's generated files if they were already there.
+foreach ($generated in @('gpui-kit.d.ts', 'jsconfig.json')) {
+  $old = Join-Path $dest $generated
+  if (Test-Path $old) { Copy-Item $old -Destination $stage -Force }
+}
+
+if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+Move-Item $stage $dest
+
+Write-Host "installed -> $dest"
+
+$check = Get-Command herdr-app -ErrorAction SilentlyContinue
+if (-not $check) {
+  Write-Warning 'herdr-app not on PATH; skipping the check.'
+  exit 0
+}
+
+# A mod check writes WARN lines to stderr. Under ErrorActionPreference = 'Stop'
+# PowerShell turns native stderr into a terminating error, so relax it for this
+# call and read the real exit code instead.
+$ErrorActionPreference = 'Continue'
+& herdr-app check $dest 2>&1 | ForEach-Object { Write-Host $_ }
+$code = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+
+if ($code -ne 0) {
+  throw "herdr-app check failed for $dest (exit $code)"
+}
+
+Write-Host @"
+
+Next: put it in a layout block, or open it beside a terminal.
+
+  { "id": "files", "type": "block", "content": { "mod": "filetree-pro" } }
+
+  herdr-app do pane.split --direction right --mod filetree-pro
+
+Icons come from the file-icons mod; install it too if you haven't:
+  https://github.com/cybertron288/herdr-mods  (filetree/mods/file-icons)
+"@

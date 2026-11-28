@@ -1,0 +1,16 @@
+{
+  "place": "none",
+  "overlay": {
+    "width": 210,
+    "height": 206
+  },
+  "title": "filetree-pro",
+  "version": "0.1.0",
+  "forked_from": {
+    "name": "filetree",
+    "repo": "https://github.com/cybertron288/herdr-mods",
+    "path": "filetree/mods/filetree",
+    "version": "0.1.18",
+    "commit": "34e7c3348e954fd0a1147b846898db8c3e37e526"
+  }
+}

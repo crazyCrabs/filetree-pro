@@ -1,0 +1,140 @@
+# filetree-pro
+
+An IDE-style file tree for the side panel of any Herdr layout, forked from
+[cybertron288/herdr-mods](https://github.com/cybertron288/herdr-mods)'s `filetree`
+(MIT). It follows the folder of the focused terminal, shows git colours and line
+counts, filters across folders you have not opened — and, unlike upstream, lets you
+**edit a file in place and create files and folders**.
+
+![filetree-pro](preview.png)
+
+## What you see
+
+Everything upstream draws, unchanged: header with the folder name and **Tree** /
+**Recent** tabs, a branch summary with a modified/new/deleted bar and its legend, a
+filter box with tool buttons, a 26px-row virtual list with Material Icon Theme icons
+and git colours, and a footer with the selected path and Claude's last git action.
+
+Two additions:
+
+1. **A `+` tool button** in the filter row, first of the Tree tools, 20px square,
+   `t.dim`, hover `t.hover`. Tooltip: "New file (n) · Shift+n for a folder".
+2. **A file-open header.** When a file is open the header shows, left to right: a
+   back chevron, the file's 14px icon, the path, then —
+   - **`Source`** (a text button) only while a Markdown file is rendered;
+   - **`Save`** (text, `t.foreground` when there are unsaved changes, `t.dim`
+     otherwise);
+   - **`read-only`** in 11px `t.dim` when the file can't be saved;
+   - **`✎`** to take or leave the keyboard;
+   - **`↺`** to reload from disk;
+   - **`↗`** (open in default app, local only), **`⧉`** (copy path), **`@`** (send to
+     agent).
+
+## How it behaves
+
+**Editing.** A preview is created with `EditorState.new({ readonly: false })` unless
+the read was truncated or the folder is remote. The editor only types once it has the
+keyboard: `e` or `✎` focuses it, `Esc` blurs it. Until then the tree's own keys still
+work, which is why `e`/`r`/`Esc` are handled in the tree's key handler and only
+`Ctrl+S` is handled in both places.
+
+**Saving.** `writeTextFile(abs, text, expected)` with `expected` being the exact text
+the file was read as. A file changed on disk by something else is refused with a
+toast, not overwritten. The header's `↺` reloads and the person retries; there is no
+"save anyway".
+
+**Markdown.** Rendered by default. `Source` (or `e`) reopens it as text in the
+editor, so it can be edited like any other file.
+
+**New file / new folder.** `n`, `Shift+n`, the `+` button, or the right-click menu's
+"New file here" / "New folder here" opens a dialog copy of this mod
+(`openOverlay({ mod: "filetree-pro", kind: "dialog", props: { dialog } })`, 380×200).
+The name is typed once; `/` nests, so `src/lib/x.ts` creates both folders and the
+file. A folder selected in the tree is the target; a file (or nothing) targets that
+file's folder. A new file opens in the editor immediately. An existing name is
+refused before the write — `"new.ts" is already there` — and nothing is emptied.
+
+**After creating.** The dialog copy writes `filetree-pro.created`
+(`{root, rel, kind, n}`) with `setShared`; the panel sees a new `n`, reveals the path
+in the Tree tab and opens a new file.
+
+## Built from
+
+**Files.** `mods/filetree-pro/` — a fork of `filetree/mods/filetree` at upstream
+`0.1.18` (commit `34e7c334`). Only `main.js` and `mod.json` differ from upstream;
+every other file is upstream's byte for byte. `mods/file-icons/` (upstream, separate)
+is the icon store: SVGs are read from `mods/file-icons/icons/<id>.svg`.
+
+**mod.json.** `{ "place": "none", "overlay": { "width": 210, "height": 206 },
+"title": "filetree-pro", "version": "0.1.0", "forked_from": {...} }`.
+`place: "none"` means a layout block or `pane.split --mod filetree-pro` puts it
+somewhere.
+
+**The two names.** `NAME = "filetree"` is the prefix of the **shared** keys other
+mods read (`filetree.view`, `filetree.preview`) and of `localStorage`'s `prefs` and
+`history`; it stays `"filetree"` so those mods and the person's saved preferences
+keep working. `MOD = "filetree-pro"` is this mod's folder, used for overlays and the
+`config.json` path. Never swap them.
+
+**One view, three roles.** `main.js` default-exports one `View`. `props().menu` renders
+the right-click popup; `props().dialog` renders the New file / New folder dialog
+(`initDialog` / `renderDialog`); neither means the tree itself.
+
+**herdr imports:** `spaces`, `panes`, `agents`, `focused`, `exec`, `readTextFile`,
+`writeTextFile`, `watchFolder`, `theme`, `settings`, `window`, `layout`, `home`,
+`appHome`, `props`, `run`, `notify`, `openOverlay`, `closeOverlay`, `shared`,
+`setShared`, `nextCommand`. Commands: `pane.focus`, `terminal.paste`,
+`layout.toggle` (from the person's keys).
+
+**gpui-kit / gpui-base:** `View, div, svg, image`; `v_flex, h_flex, Editor,
+EditorState, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle,
+TextView`.
+
+**Programs it runs:** `git` (read-only: `--no-optional-locks`,
+`-c core.fsmonitor=false`, `-c diff.autoRefreshIndex=false`), `sh` / PowerShell for
+listing and indexing, `find`, `du`, and `open` / `xdg-open` / `Invoke-Item`. New
+here: `mkdir -p` on Unix, `[System.IO.Directory]::CreateDirectory` through PowerShell
+on Windows.
+
+**Files it reads outside its folder:** the project it shows,
+`~/.local/state/herdr-filetree/activity.jsonl` (the optional Claude hook's log), and
+its own `config.json`. No network.
+
+## Watch out
+
+- **`New-Item` has no `-LiteralPath`.** Only `-Path`, which globs. On Windows the
+  folder creation goes through `[System.IO.Directory]::CreateDirectory($p)` with the
+  path as a literal; using `New-Item` fails on ordinary paths.
+- **`writeTextFile(path, "", null)` misreports a duplicate.** It answers "the file
+  changed outside Herdr", which is wrong for a new file, so `create()` checks
+  `readTextFile(...) !== null` first and reports "already there".
+- **`Ctrl+S` is bound per mod**, in `keys.json` under `mod:filetree-pro`, never
+  globally: a global binding would eat it from every terminal.
+- **The editor takes the keyboard only on focus.** A key handler that always treats
+  letters as tree commands will steal `j`/`k` from the editor; check `this.editing`.
+- **Three states stay read-only**: over 400,000 characters (the read is truncated, so
+  saving would destroy the tail), a folder on another machine (`writeTextFile` is
+  local only), and a file with a NUL byte.
+- **`du` is off on Windows**, as upstream: sizes (`Σ`) show dates only.
+- **The dialog is a second copy of the mod**, not a separate mod. It shares the
+  module, so state set at module scope would leak between the panel and the dialog;
+  keep state on the instance.
+- **Never use `NAME` for a path or overlay**, and never `MOD` for a shared key.
+  `ICON_DIR` is the one place that reads `mods/file-icons/`, on purpose.
+
+## Done when
+
+- `herdr-app check mods/filetree-pro` passes.
+- In a layout block, the panel shows the folder name, Tree/Recent tabs, the summary,
+  the filter row with a `+` button, and 26px rows with icons.
+- Double-click a file: it opens in the editor with `Save`, `✎`, `↺`, `↗`, `⧉`, `@` in
+  the header. Type, `Ctrl+S`, and the file on disk changes.
+- Open a `.md`: it renders, and the header shows `Source`; press it and the text
+  appears in the editor.
+- `n`, type `src/lib/x.ts`, Enter: both folders and the file are created, and the new
+  file opens. Repeat with the same name: `"x.ts" is already there`, and the first
+  file is untouched.
+- `Shift+n`, type `docs`, Enter: the folder appears in the tree.
+- With a file over 400 KB open, the header says `read-only` and `Save` does nothing.
+- Change a file in another program while it is open here, then `Ctrl+S`: the toast
+  refuses the write and names the reload key.
