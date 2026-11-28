@@ -143,10 +143,28 @@ an `InputState` whose Enter commits; `commitTyping` keeps the tree's letters out
 the same guard as `typing` for the filter box.
 
 **History.** `git log --pretty=%h%x1f%p%x1f%an%x1f%ar%x1f%s -n 200`, `\x1f` so a
-subject with spaces, `:` or tabs stays one field. `chg.log` replaces the list; picking a
-commit sets `chg.commit` and the rows become that commit's files (`show --name-status` +
-`--numstat` for the counts). Both are read-only: `commitBar()` returns null and the
-stage keys return early.
+subject with spaces, `:` or tabs stays one field. The log is **a fold of the Changes
+view, not a mode**: `changeRowsFiltered()` always emits a `fold:history` row and a
+`fold:work` row, then the rows under each unless `this.folded` hides them. So the list
+is never empty, folding is a filter on the array rather than a second render path, and
+the working tree stays in sight while a commit is read. Picking a commit sets
+`chg.commit` and the History fold's rows become that commit's files
+(`show --name-status` + `--numstat` for the counts); the fold's own title becomes
+`Commit <sha>` and is the way back. Both are read-only: `commitBar()` returns null and
+the stage keys return early.
+
+**The log loads with the tab.** `setView("changes")` and `refresh()` both call
+`readLog()` when `chg.log` is null. Without the second one a panel restored onto the
+Changes tab never loads it: `prefs.view` is already `"changes"`, so `setView` returns
+early on its `view === this.view` guard.
+
+**Folds and the diff's height.** `this.folded = { history, work }` drives both folds;
+`l` folds the history, `Enter`/`Space` on a fold row toggles it, and a click on the row
+does the same in `press()`. The Diff is not a fold — it is `this.diffH`, `0` meaning
+automatic (the old `flex_1` share) and a pixel count once dragged. Its grip is the
+header bar itself: `on_mouse_down` records `{y, from}`, `on_mouse_move` sets
+`from - (dy / zoom)`, and a `click_count >= 2` press resets to `0`. The zoom divide
+matters — `e.position` is in window px while `h()` takes layout px.
 
 **The lane graph.** `buildGraph(commits)` runs once per log read, not per frame: it
 walks the commits newest-first and keeps `lanes`, an array where each slot holds the sha
@@ -289,10 +307,15 @@ its own `config.json`. No network.
   untracked ones.
 - Type a message, press `Enter`: the commit lands, the list empties, the branch row's
   totals drop to zero, and the tree's `Changes` count follows.
-- Press `l`: the history lists the branch's commits, newest first, with a lane graph,
-  sha, subject and age. A merge shows a ring with a curve to the lane its second parent
-  took; two branches are two coloured columns. Pick one: its files replace the list, and
-  picking a file shows that commit's diff. `Esc` goes back to the working tree.
+- Open the Changes tab: `History` is already populated — no key needed — with a lane
+  graph, sha, subject and age. A merge shows a ring with a curve to the lane its second
+  parent took; two branches are two coloured columns.
+- Click the `History` title: the commits fold away and the title reads `folded`. Click
+  again: they come back. Same for `Working tree`.
+- Pick a commit: its files appear under `Commit <sha>` **and** the working tree stays
+  listed below. `Esc` goes back to the log.
+- Drag the `Diff` bar up: it grows and the right side reads `<n>px · double-click to
+  reset`. Double-click it: it goes back to sharing what the list leaves.
 - `Ctrl`+click three rows: each keeps a tint and the footer reads `3 selected`.
   Press `d`: the dialog says `Delete N items?` and lists them; confirm, and all three
   are in the Recycle Bin.

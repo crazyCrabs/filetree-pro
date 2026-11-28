@@ -66,6 +66,10 @@ three-way merge has something to work with:
 11. the lane graph — `LANE_W` / `NODE_R` / `LANE_TONES`, `buildGraph()`, `laneX()` /
     `gwOf()` / `laneColor()`, `parentsOf()`, and `laneGraph()`; `readLog()` asks for
     `%p` and stores `chg.graph`
+12. folds and the draggable diff — `this.folded` / `this.diffH` / `this.diffDrag`,
+    `foldRow()`, `diffArea()`, the `fold:history` / `fold:work` rows in
+    `changeRowsFiltered()`, the `r.fold` branches in `row()` / `press()` / `keys()`,
+    and `diffPanel(t, R, fixed)`; `setView()` and `refresh()` load the log
 
 **Deleted from upstream** (ADR 0008), so a merge must not bring them back:
 

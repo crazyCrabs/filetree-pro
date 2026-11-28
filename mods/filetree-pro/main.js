@@ -491,6 +491,11 @@ export default class FileTree extends View {
     this.saved = new Map(); this.flashes = new Map(); this.bashStarts = new Map(); this.recent = [];
     this.sizes = new Map(); this.sizing = new Set(); this.visible = [];
     this.chip = null; this.branchFlash = null; this.width = 320; this.query = ""; this.hits = null; this.searchSeq = 0;
+    // The Changes view's split: which section is folded, and how tall the diff was dragged.
+    // The diff's height is a number of pixels the person set; 0 means "automatic", where the
+    // list and the diff share what is left.
+    this.folded = { history: false, work: false, diff: false };
+    this.diffH = 0; this.diffDrag = null;
     this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0;
     this.input = InputState.new({ placeholder: "Filter files" });
     this.input.on("change", (_e, cx) => this.search(this.input.value(), cx));
@@ -541,7 +546,9 @@ export default class FileTree extends View {
     this.cursor = ""; this.marks = new Set();
     if (view === "tree" && this.query.trim()) this.search(this.query, cx);
     // The Changes view draws from its own read; ask for it the first time it is shown.
-    if (view === "changes" && this.root) this.readChanges(cx);
+    // The log comes with it: the history is a fold of this view, so entering it should
+    // not leave that fold saying "press l".
+    if (view === "changes" && this.root) { this.readChanges(cx); if (!this.chg.log) this.readLog(cx); }
     this.scrollTo = this.cursor || null;
     cx.notify();
   }
@@ -592,8 +599,9 @@ export default class FileTree extends View {
         this.error = null;
         this.watch(cx);
         // The Changes view needs the two status letters, which the tree's read drops;
-        // only ask for them when that view is the one on screen.
-        if (this.view === "changes") this.readChanges(cx);
+        // only ask for them when that view is the one on screen. The log comes with it:
+        // a panel restored on the Changes tab should not open with an empty History.
+        if (this.view === "changes") { this.readChanges(cx); if (!this.chg.log) this.readLog(cx); }
       } catch (e) { if (this.current(ctx)) this.error = String(e?.message ?? e); }
       finally {
         if (this.current(ctx)) {
@@ -771,28 +779,45 @@ export default class FileTree extends View {
   // The rows the Changes view draws, filtered by the search box. A section header stays
   // only while something under it matches.
   changeRowsFiltered(q) {
-    // The log replaces the working tree's list: same view, different source.
-    if (this.chg.log) {
-      const rows = this.chg.log.map((c, i) => ({ key: `c:${c.sha}`, rel: c.sha, commit: c, at: i, e: { name: c.subject, dir: false } }));
-      return q ? rows.filter((r) => `${r.commit.subject} ${r.commit.sha} ${r.commit.author}`.toLowerCase().includes(q)) : rows;
-    }
-    if (this.chg.commit) {
-      const c = this.chg.commit;
-      const rows = (c.files ?? []).map((f) => ({ key: `cf:${f.rel}`, rel: f.rel, letter: f.letter, add: f.add, del: f.del, commitFile: true, e: { name: baseOf(f.rel), dir: false } }));
-      return q ? rows.filter((r) => r.rel.toLowerCase().includes(q)) : rows;
-    }
-    const all = changeRows(this.git);
-    if (!q) return all;
+    // The history and the working tree are two folds of one list, not two modes: a commit
+    // is read while the changes stay in sight. A fold's header is always a row, so the
+    // list is never empty, and folding is a filter on this array rather than a re-render.
     const out = [];
-    for (let i = 0; i < all.length; i++) {
-      const r = all[i];
-      if (r.header) {
+    const log = this.chg.log, commit = this.chg.commit;
+    // One commit opened: the History fold holds its files instead of the log, so its own
+    // header is the way back, and the working tree stays below it.
+    const hist = commit ? (commit.files ?? []).filter((f) => !q || f.rel.toLowerCase().includes(q)) : log;
+    out.push({
+      key: "fold:history", fold: "history", e: { name: "", dir: false },
+      count: commit ? (commit.files ? hist.length : null) : log?.length ?? null,
+      title: commit ? `Commit ${commit.sha.slice(0, 7)}` : "History",
+    });
+    if (!this.folded.history && hist) {
+      if (commit) {
+        for (const f of hist) out.push({ key: `cf:${f.rel}`, rel: f.rel, letter: f.letter, add: f.add, del: f.del, commitFile: true, e: { name: baseOf(f.rel), dir: false } });
+      } else {
+        for (const [i, c] of hist.entries()) {
+          if (q && !`${c.subject} ${c.sha} ${c.author}`.toLowerCase().includes(q)) continue;
+          out.push({ key: `c:${c.sha}`, rel: c.sha, commit: c, at: i, e: { name: c.subject, dir: false } });
+        }
+      }
+    }
+    // The working tree's own groups (Conflicts / Staged / Changes) stay inside this fold.
+    const all = changeRows(this.git);
+    let work = all;
+    if (q) {
+      work = [];
+      for (let i = 0; i < all.length; i++) {
+        const r = all[i];
+        if (!r.header) continue;
         const under = [];
         for (let j = i + 1; j < all.length && !all[j].header; j++) if (all[j].rel.toLowerCase().includes(q)) under.push(all[j]);
-        if (under.length) out.push(r, ...under);
+        if (under.length) work.push(r, ...under);
         while (i + 1 < all.length && !all[i + 1].header) i++;
       }
     }
+    out.push({ key: "fold:work", fold: "work", count: all.filter((r) => !r.header).length, title: "Working tree", e: { name: "", dir: false } });
+    if (!this.folded.work) out.push(...work);
     return out;
   }
 
@@ -967,7 +992,9 @@ export default class FileTree extends View {
   showCommit(sha, cx) {
     if (!sha || !this.root) return;
     const ctx = this.ctx;
-    this.chg = { ...this.chg, commit: { sha, files: null, diff: [], diffOf: null, diffNote: null }, log: null };
+    // The log stays: a commit is read inside the History fold, so the list it came from
+    // is still there when the commit is closed.
+    this.chg = { ...this.chg, commit: { sha, files: null, diff: [], diffOf: null, diffNote: null } };
     cx.spawn(async (cx) => {
       try {
         const g = (args) => exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
@@ -1342,6 +1369,9 @@ export default class FileTree extends View {
   press(key, cx, mods = {}) {
     const rows = this.rows();
     const r = rows.find((x) => keyOf(x) === key);
+    // A fold's header is a control: pressing it folds or unfolds its rows and leaves the
+    // selection alone, so the file under the cursor stays the file the keys act on.
+    if (r?.fold) { this.folded = { ...this.folded, [r.fold]: !this.folded[r.fold] }; cx.notify(); return; }
     // A section header is a label, not a row: pressing it clears the set instead of
     // selecting something that cannot be staged or deleted.
     if (!r || r.header) { this.marks = new Set(); this.cursor = ""; cx.notify(); return; }
@@ -1513,9 +1543,11 @@ export default class FileTree extends View {
     else if (this.view === "changes" && k === "x") { this.gitAct("discard", cx); cx.stop_propagation(); return; }
     else if (this.view === "changes" && k === "c") { this.commitInput?.focus(); cx.stop_propagation(); return; }
     else if (this.view === "changes" && k === "l") {
+      // `l` reads the log the first time and then folds it: the history is a part of this
+      // view, not a mode to enter and leave, so the changes stay visible beside it.
       if (this.chg.commit) this.chg = { ...this.chg, commit: null };
-      else if (this.chg.log) this.chg = { ...this.chg, log: null };
-      else this.readLog(cx);
+      else if (!this.chg.log) this.readLog(cx);
+      else this.folded = { ...this.folded, history: !this.folded.history };
       cx.stop_propagation(); return;
     }
     else if (this.view === "changes" && k === "r") { this.readChanges(cx); cx.stop_propagation(); return; }
@@ -1525,8 +1557,8 @@ export default class FileTree extends View {
     else if (!cur || cur.header) return;
     else if ((k === "right" || k === "l") && cur.e.dir && !cur.open) this.toggle(cur.rel, cx);
     else if (k === "left" || k === "h") { if (cur.e.dir && cur.open && !this.hits) this.toggle(cur.rel, cx); else if (dirOf(cur.rel) || cur.depth) { this.cursor = dirOf(cur.rel); this.scrollTo = this.cursor; } }
-    else if (k === "enter") { if (this.hits) this.jump(cx); else if (cur.e.dir) this.toggle(cur.rel, cx); else this.openFile(cur.rel, cx); }
-    else if (k === "space") { if (cur.e.dir) this.toggle(cur.rel, cx); else this.show(cur.rel, cx); }
+    else if (k === "enter") { if (cur.fold) this.folded = { ...this.folded, [cur.fold]: !this.folded[cur.fold] }; else if (this.hits) this.jump(cx); else if (cur.e.dir) this.toggle(cur.rel, cx); else this.openFile(cur.rel, cx); }
+    else if (k === "space") { if (cur.fold) this.folded = { ...this.folded, [cur.fold]: !this.folded[cur.fold] }; else if (cur.e.dir) this.toggle(cur.rel, cx); else this.show(cur.rel, cx); }
     else if (k === "p" && !cur.e.dir) this.show(cur.rel, cx);
     else if (k === "y") copy(cx, shift ? join(this.root, cur.rel) : cur.rel);
     else if (k === "a") sendToAgent(cx, join(this.root, cur.rel));
@@ -1541,6 +1573,20 @@ export default class FileTree extends View {
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => { onClick(cx); cx.notify(); })
       .child(label);
+  }
+
+  // A fold's header inside the list: the history or the working tree, with how many rows
+  // it holds. It is a list row rather than a fixed strip so the whole list scrolls as one
+  // and the keyboard can land on it — `Enter` or `Space` folds it.
+  foldRow(r, t, R) {
+    const folded = this.folded[r.fold], color = r.fold === "history" ? t.ansi5 ?? t.accent : t.ansi2 ?? t.accent;
+    return h_flex().id(`ft-${r.key}`).h(24).flex_none().px(6).gap(6).items_center().rounded(R).cursor_pointer().text_size(11)
+      .hover((s) => s.bg(t.hover))
+      .child(svg(ICON(folded ? "chevron-right" : "chevron-down")).size(11).flex_none().text_color(t.dim))
+      .child(div().flex_none().font_semibold().text_color(t.foreground).child(r.title ?? (r.fold === "history" ? "History" : "Working tree")))
+      .when(r.count !== null, (el) => el.child(div().flex_none().text_color(t.dim).child(String(r.count))))
+      .child(div().flex_1())
+      .when(folded, (el) => el.child(div().flex_none().text_color(t.dim).child("folded")));
   }
 
   // A section label in the Changes view: the group's name, how many files, and the
@@ -1628,7 +1674,7 @@ export default class FileTree extends View {
 
   // The diff under the list: hunk headers, then the lines, each side tinted. A fixed row
   // height and a virtual list, so a 1,500-line diff costs what a 20-line one does.
-  diffPanel(t, R) {
+  diffPanel(t, R, fixed) {
     // Two sources share the panel: the working tree's diff and a commit's.
     const c = this.chg.commit;
     const d = c && (c.diffOf || c.diff.length) ? { diffOf: c.diffOf, diff: c.diff, diffNote: c.diffNote } : this.chg;
@@ -1636,7 +1682,7 @@ export default class FileTree extends View {
     const size = settings().font_size ?? 12, h = Math.ceil(size * 1.65);
     const longest = d.diff.reduce((n, r) => Math.max(n, r.text.length), 0);
     const gutter = Math.max(3, String(Math.max(0, ...d.diff.map((r) => r.number ?? 0))).length);
-    return v_flex().flex_1().min_h(0).border_t(1).border_color(t.border).bg(t.canvas ?? t.background)
+    return v_flex().when(fixed, (el) => el.flex_none().h_full()).when(!fixed, (el) => el.flex_1()).min_h(0).border_t(1).border_color(t.border).bg(t.canvas ?? t.background)
       .child(h_flex().h(22).flex_none().px(10).gap(6).items_center().text_size(11).text_color(t.dim).border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().child(d.diffOf.slice(d.diffOf.indexOf(":") + 1)))
         .when(Boolean(d.diffNote), (el) => el.child(div().flex_none().child(d.diffNote)))
@@ -1659,6 +1705,7 @@ export default class FileTree extends View {
   }
 
   row(r, t, R, now) {
+    if (r.fold) return this.foldRow(r, t, R);
     if (r.header) return this.sectionRow(r, t, R);
     if (r.commit) return this.logRow(r, t, R);
     if (r.section || r.commitFile) return this.changeRow(r, t, R);
@@ -1735,7 +1782,7 @@ export default class FileTree extends View {
     const n = this.marks.size;
     // The Changes view's footer is a key hint: the path is already on the row.
     if (this.view === "changes" && !c) {
-      const keys = [["s", "stage"], ["u", "unstage"], ["x", "discard"], ["c", "commit"], ["l", "history"], ["r", "reload"]];
+      const keys = [["s", "stage"], ["u", "unstage"], ["x", "discard"], ["c", "commit"], ["l", "fold history"], ["r", "reload"]];
       return h_flex().h(24).flex_none().px(10).gap(10).items_center().text_size(11).text_color(t.dim).border_t(1).border_color(t.border)
         .when(n > 1, (el) => el.child(div().flex_none().text_color(t.accent).child(`${n} selected`)))
         .children(keys.map(([k, label]) => h_flex().flex_none().gap(3).items_center()
@@ -2049,7 +2096,9 @@ export default class FileTree extends View {
     const q = this.query.trim();
     const chg = this.view === "changes";
     // Browsing history or one commit replaces the list; say so and offer the way back.
-    const crumb = !chg ? null : this.chg.commit ? `commit ${this.chg.commit.sha.slice(0, 7)}` : this.chg.log ? "history" : null;
+    // The breadcrumb is only for a commit now: the log is a fold in this view, so it no
+    // longer needs a way back.
+    const crumb = !chg ? null : this.chg.commit ? `commit ${this.chg.commit.sha.slice(0, 7)}` : null;
     const note = this.error || (!this.root ? "No folder"
       : chg ? (rows.length ? null : q ? "No matches" : this.chg.error ?? (this.loading ? "Reading the working tree…" : "Clean · nothing to commit"))
       : this.searching && !rows.length ? "Searching…" : this.hits ? (rows.length ? null : "No matches") : this.loading && !rows.length ? "Loading files…" : !rows.length ? "Empty folder" : null);
@@ -2083,11 +2132,45 @@ export default class FileTree extends View {
           .on_item_secondary_click((key, _e, cx) => { const r = this.rows().find((x) => keyOf(x) === key); if (!r || r.header) return; this.cursor = key; this.openMenu(r.rel, r.e.dir, r.e.link); cx.notify(); }))
         .child(Scrollbar.vertical("ft-rows").viewport_from_layout().absolute().inset_0())
         .when(Boolean(note), (el) => el.child(div().absolute().top(4).left(0).right(0).px(10).text_size(12).text_color(t.dim).child(note))))
-      .when(chg, (el) => el.child(this.diffPanel(t, R) ?? div().h(0).flex_none()))
+      .when(chg, (el) => el.child(this.diffArea(t, R, chg)))
       .when(chg, (el) => el.child(this.commitBar(t, R) ?? div().h(0).flex_none()))
       .when(this.limited, (el) => el.child(div().px(10).py(3).text_size(11).text_color(t.dim).child(`Folders show their first ${PER_FOLDER} entries`)))
       .when(Boolean(this.hits?.length >= FIND_LIMIT), (el) => el.child(div().px(10).py(3).text_size(11).text_color(t.dim).child(`First ${FIND_LIMIT} matches · Enter jumps to the selected one`)))
       .when(Boolean(this.cursor || this.chip || chg), (el) => el.child(this.footer(t)));
+  }
+
+  // The diff, with a height the person can drag. `this.diffH` is 0 until they do, and
+  // that means "automatic": the panel keeps its old `flex_1`, sharing what the list leaves.
+  // Once dragged it is a fixed height, so the list stops growing under the pointer. A
+  // double-click on the header clears it back to automatic.
+  diffArea(t, R, chg) {
+    const panel = this.diffPanel(t, R, this.diffH > 0);
+    if (!panel) return div().h(0).flex_none();
+    const dragged = this.diffH > 0;
+    const room = Math.max(120, (this.height ?? 800) - 140);
+    const height = dragged ? Math.round(Math.max(80, Math.min(this.diffH, room))) : null;
+    const grip = h_flex().id("ft-diff-grip").h(22).flex_none().px(10).gap(6).items_center().text_size(11)
+      .bg(t.raised).border_t(1).border_color(t.border).text_color(t.muted).cursor_row_resize()
+      .hover((s) => s.bg(t.hover))
+      .on_mouse_down("left", (e, cx) => {
+        cx.stop_propagation();
+        // Double-click resets, the way a dragged column does.
+        if (e.click_count >= 2) { this.diffH = 0; this.diffDrag = null; cx.notify(); return; }
+        this.diffDrag = { y: e.position.y, from: height ?? (this.height ?? 800) * 0.45 };
+      })
+      .on_mouse_move((e, cx) => {
+        const d = this.diffDrag;
+        if (!d) return;
+        // Dragging up grows the diff: the grip sits on its top edge.
+        const next = Math.round(d.from - (e.position.y - d.y) / (settings().zoom ?? 1));
+        if (next !== this.diffH) { this.diffH = Math.max(80, Math.min(next, room)); cx.notify(); }
+      })
+      .on_mouse_up("left", (e, cx) => { if (this.diffDrag) { this.diffDrag = null; cx.notify(); } })
+      .child(svg(ICON("chevron-down")).size(11).flex_none().text_color(t.dim))
+      .child(div().flex_none().font_medium().child("Diff"))
+      .child(div().flex_1())
+      .child(div().flex_none().text_size(10).text_color(t.dim).child(dragged ? `${height}px · double-click to reset` : "drag the bar to resize"));
+    return v_flex().flex_none().when(Boolean(height), (el) => el.h(height)).child(grip).child(panel);
   }
 
   // The commit box: one line, Enter commits. Shift+Enter would need a textarea; a commit

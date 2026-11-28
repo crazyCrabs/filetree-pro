@@ -116,7 +116,7 @@ diff of the file you pick, and the four actions you need without leaving the pan
 | `u` | unstage the selection |
 | `x` | discard the selection's changes (asks first) |
 | `c` | focus the commit message box; `Enter` there commits |
-| `l` | the history; pick a commit for its files |
+| `l` | fold or unfold the history |
 | `r` | re-read the working tree |
 | `Enter` | open the file itself |
 | `Esc` | back to the working tree, then clear the selection |
@@ -135,12 +135,23 @@ so there is always a way back. It always asks first.
 the stock Changes panel does. The message box is one line — a commit subject. A body
 belongs in `git commit -v` or the terminal.
 
-**History** (`l`) lists the branch's last 200 commits with a **lane graph** down the
-left, the way VS Code's Git Graph draws one: each commit sits on a lane, a merge is a
-ring with a curve to the lane its other parent took, and lanes keep their colour down
-the page so a branch is one line to follow. Picking a commit shows its files and each
-file's diff; `Esc` or the breadcrumb goes back. The log and a commit are read-only: no
-stage or commit buttons there.
+**History** is a fold of this view, not a mode: it lists the branch's last 200 commits
+with a **lane graph** down the left, the way VS Code's Git Graph draws one. Each commit
+sits on a lane, a merge is a ring with a curve to the lane its other parent took, and
+lanes keep their colour down the page so a branch is one line to follow. Picking a
+commit shows its files inside the fold, with the working tree still listed below it;
+`Esc` or the breadcrumb goes back to the log. Both the log and a commit are read-only:
+no stage or commit buttons there.
+
+The log loads when the tab does, so the history is there without a key. `l` folds it
+away when the changes need the room.
+
+**Folds.** History and Working tree each fold to their title bar — click the title, or
+put the cursor on it and press `Enter` or `Space`. The Diff has its own bar: **drag it**
+to set its height, and **double-click** it to go back to automatic, where it shares
+what the list leaves. Folding is how a narrow panel gets read: fold History to work
+through a long list of changes, fold the changes to read the history, fold both to give
+the diff the panel.
 
 The lanes come from the log's parents, not from `git log --graph`: the commits stay in
 `git log`'s order (newest first) and the graph is computed beside it, so a merge's row
