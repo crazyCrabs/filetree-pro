@@ -10,10 +10,16 @@ counts, filters across folders you have not opened — and, unlike upstream, let
 
 ## What you see
 
-Everything upstream draws, unchanged: header with the folder name and **Tree** /
-**Recent** tabs, a branch summary with a modified/new/deleted bar and its legend, a
-filter box with tool buttons, a 26px-row virtual list with Material Icon Theme icons
-and git colours, and a footer with the selected path and Claude's last git action.
+Everything upstream draws, unchanged: header with the folder name and the **Tree** /
+**Changes** tabs, a filter box with tool buttons, a 26px-row virtual list with Material
+Icon Theme icons and git colours, and a footer with the selected path and Claude's last
+git action.
+
+The branch summary — branch name, `↑↓`, a modified/new/deleted bar and its legend —
+draws in **Changes only**. In the tree it was 60px above a list whose job is opening
+files, and the rows already carry their own git colour. Upstream's **Recent** tab is
+gone: it needed the optional Claude hook to show anything, and Changes already answers
+"what changed here".
 
 Two additions:
 
@@ -257,8 +263,9 @@ its own `config.json`. No network.
 ## Done when
 
 - `herdr-app check mods/filetree-pro` passes.
-- In a layout block, the panel shows the folder name, Tree/Recent tabs, the summary,
-  the filter row with a `+` button, and 26px rows with icons.
+- In a layout block, the panel shows the folder name, Tree/Changes tabs, the filter row
+  with a `+` button, and 26px rows with icons — and no branch summary until you press
+  `2` for Changes.
 - Double-click a file: it opens in the editor with `Save`, `✎`, `↺`, `↗`, `⧉`, `@` in
   the header. Type, `Ctrl+S`, and the file on disk changes.
 - Open a `.md`: it renders, and the header shows `Source`; press it and the text

@@ -51,12 +51,12 @@ three-way merge has something to work with:
 2. `initDialog()`, `create()`, `renderDialog()` — one block before `renderMenu()`
 3. `initConfirm()`, `remove()`, `renderConfirm()` — the delete dialog, after `renderDialog()`
 4. `save()`, `edit()` — inside the preview section
-5. `newThing()`, `deleteThing()`, `deleteSelected()`, `targets()`, `forget()`, `revealCreated()` — next to `openMenu()` / `revealInTree()`
+5. `newThing()`, `deleteThing()`, `deleteSelected()`, `targets()`, `forget()`, `revealCreated()` — next to `openMenu()`
 6. key branches — `n` (tree **and** with a file open), `d`, `e`, `r`, `Ctrl+S`
 7. header buttons — `+`, `Source`, `Save`, `✎`, `↺`, `⌫`
 8. the `created` / `deleted` blocks in `render()` and one `nextCommand()` loop in `init()`
 9. multi-select — `this.marks` / `this.anchor` / `pressMods`, the modifier capture on
-   the list **wrapper**, `move(..., extend)`, and the tint in `row()` / `flatRow()`
+   the list **wrapper**, `move(..., extend)`, and the tint in `row()`
 10. the Changes view — `VIEWS` entry, `emptyChg()`, `SECTION` / `sectionsOf()` /
     `letterOf()` / `changeRows()`, `diffRows()` / `diffTint()`, `keyOf()`, and the
     `readChanges()` / `showDiff()` / `gitAct()` / `commit()` / `readLog()` /
@@ -66,6 +66,13 @@ three-way merge has something to work with:
 11. the lane graph — `LANE_W` / `NODE_R` / `LANE_TONES`, `buildGraph()`, `laneX()` /
     `gwOf()` / `laneColor()`, `parentsOf()`, and `laneGraph()`; `readLog()` asks for
     `%p` and stores `chg.graph`
+
+**Deleted from upstream** (ADR 0008), so a merge must not bring them back:
+
+- the `recent` entry in `VIEWS`, `recentRows()`, `flatRow()`, `pill()`, `ago()`,
+  `KIND`, `revealInTree()`, the `history` list and its `localStorage` key, the `⊘`
+  Clear-the-list button, and the `r.flat` branches in `row()`, `press()` and `keys()`
+- the unconditional `summary()` call in `render()`: it is now `.when(chg, …)`
 
 To merge:
 

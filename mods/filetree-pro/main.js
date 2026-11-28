@@ -110,16 +110,11 @@ function alpha(color, a) {
 // Writes are orange (ansi 3), modified is yellow (ansi 11), so the two never read alike.
 const tones = (t) => ({ purple: t.ansi5, orange: t.ansi3, green: t.ansi2, teal: t.ansi6, blue: t.ansi4, red: t.ansi1, cyan: t.ansi14 ?? t.ansi6, yellow: t.ansi11 ?? t.ansi3 });
 const gitColor = (t, s) => (!s ? null : s === "D" || s === "U" ? t.ansi1 : s === "?" || s === "A" || s === "C" ? t.ansi2 : s === "R" ? t.ansi4 : t.ansi11 ?? t.ansi3);
-const KIND = { purple: "read", orange: "write", green: "commit" };
-const VIEWS = [["tree", "Tree", "folder"], ["changes", "Changes", "git-compare"], ["recent", "Recent", "clock"]];
+const VIEWS = [["tree", "Tree", "folder"], ["changes", "Changes", "git-compare"]];
 // A row's identity: in the Changes view a file can sit under two sections ("MM" is
 // staged and unstaged), so the row is keyed by section + path there, and by path in
 // the tree. Everything that remembers a row (cursor, marks) stores this.
 const keyOf = (r) => r?.key ?? r?.rel ?? "";
-function ago(ms) {
-  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
-  return s < 10 ? "now" : s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`;
-}
 // File and folder icons: Material Icon Theme, from the file-icons mod (icons.js copied here,
 // the SVGs read from its icons/ folder), matched the way VS Code does. Names are compared in lower case; a
 // path rule (".github/workflows") beats a name, a name beats an extension, the longest
@@ -493,8 +488,6 @@ export default class FileTree extends View {
     this.showSize = prefs.showSize ?? null;
     this.follow = true; this.pinned = null;
     this.view = VIEWS.some(([v]) => v === prefs.view) ? prefs.view : "tree";
-    try { this.history = JSON.parse(localStorage.getItem("history") ?? "[]"); } catch { this.history = []; }
-    this.agoAt = 0;
     this.saved = new Map(); this.flashes = new Map(); this.bashStarts = new Map(); this.recent = [];
     this.sizes = new Map(); this.sizing = new Set(); this.visible = [];
     this.chip = null; this.branchFlash = null; this.width = 320; this.query = ""; this.hits = null; this.searchSeq = 0;
@@ -698,7 +691,7 @@ export default class FileTree extends View {
   search(query, cx) {
     this.query = query;
     const q = query.trim().toLowerCase();
-    // Recent filters its own short list in rows(); only the tree searches disk.
+    // Only the tree searches disk; the Changes list filters its own rows.
     if (!q || this.view !== "tree") { this.hits = null; cx.notify(); return; }
     const seq = ++this.searchSeq, ctx = this.ctx;
     this.searching = true;
@@ -743,7 +736,6 @@ export default class FileTree extends View {
   // ── rows ─────────────────────────────────────────────────────────────────────────────
   rows() {
     const out = [], q = this.query.trim().toLowerCase();
-    if (this.view === "recent") return this.recentRows(q);
     if (this.view === "changes") return this.changeRowsFiltered(q);
     if (this.hits) {
       const keep = new Set(), kids = new Map(), dirs = this.index?.dirs ?? new Set();
@@ -766,19 +758,6 @@ export default class FileTree extends View {
       }
     };
     walk("", 0);
-    return out;
-  }
-
-  // Recent: what Claude read, wrote or committed here, newest first, one row per file.
-  recentRows(q) {
-    const seen = new Set(), out = [];
-    for (let i = this.history.length - 1; i >= 0; i--) {
-      const h = this.history[i], rel = relTo(this.root, h.abs);
-      if (!rel || seen.has(rel) || (q && !rel.toLowerCase().includes(q))) continue;
-      seen.add(rel);
-      const e = this.entries.get(dirOf(rel))?.find((x) => x.name === baseOf(rel)) ?? { name: baseOf(rel), dir: false, size: null, mtime: 0 };
-      out.push({ rel, e, depth: 0, flat: true, recent: h });
-    }
     return out;
   }
 
@@ -1111,12 +1090,9 @@ export default class FileTree extends View {
     for (const abs of paths) {
       const path = abs.replace(/\\/g, "/");
       this.flashes.set(path, { tone, at: now });
-      this.history.push({ abs: path, kind: KIND[tone] ?? "write", at: now });
       const rel = relTo(this.root, abs);
       if (rel) inside.push(rel);
     }
-    if (this.history.length > 120) this.history = this.history.slice(-80);
-    try { localStorage.setItem("history", JSON.stringify(this.history)); } catch {}
     if (!inside.length || !this.config.follow || this.hits || this.view !== "tree") { cx.notify(); return; }
     const shown = inside.slice(0, limit), last = shown[shown.length - 1];
     this.open(shown.flatMap((rel) => ancestors(rel)), cx, () => { this.scrollTo = last; });
@@ -1156,8 +1132,6 @@ export default class FileTree extends View {
     if (this.chip && now - this.chip.at > (this.chip.state === "running" ? RUNNING_MS : CHIP_MS)) { this.chip = null; dirty = true; }
     if (this.branchFlash && now - this.branchFlash.at > FLASH_MS) { this.branchFlash = null; dirty = true; }
     if (this.showSize && this.view === "tree") this.pumpSizes(cx);
-    // Recent shows "4m ago"-style times; refresh them twice a minute, only while shown.
-    if (this.view === "recent" && now - this.agoAt > 30000) { this.agoAt = now; dirty = true; }
     if (dirty) cx.notify();
   }
 
@@ -1412,8 +1386,7 @@ export default class FileTree extends View {
       cx.notify();
       return;
     }
-    if (r.flat && r.e.dir) this.revealInTree(rel, cx);
-    else if (r.e.dir) { if (this.hits) this.jump(cx); else if (!double && !toggle && !range) this.toggle(rel, cx); }
+    if (r.e.dir) { if (this.hits) this.jump(cx); else if (!double && !toggle && !range) this.toggle(rel, cx); }
     else if (double && !toggle && !range) this.openFile(rel, cx);
     cx.notify();
   }
@@ -1462,13 +1435,6 @@ export default class FileTree extends View {
       else this.showDiff(row, cx);
     }
     this.scroll.scroll_to_item(rows.indexOf(pick[next]));
-  }
-
-  revealInTree(rel, cx) {
-    this.setView("tree", cx);
-    if (this.query) this.clearSearch(cx);
-    this.cursor = rel;
-    this.open(ancestors(rel), cx, () => { this.scrollTo = rel; });
   }
 
   // After a dialog copy created something: show it in the tree, and for a new file
@@ -1557,9 +1523,6 @@ export default class FileTree extends View {
     else if (k === "n") { this.newThing(shift ? "folder" : "file", cx); cx.stop_propagation(); return; }
     else if (k === "d") { if (this.targets().length) this.deleteSelected(); cx.stop_propagation(); return; }
     else if (!cur || cur.header) return;
-    else if (cur.flat && (k === "right" || k === "l")) this.revealInTree(cur.rel, cx);
-    else if (cur.flat && (k === "left" || k === "h")) return;
-    else if (cur.flat && cur.e.dir && (k === "enter" || k === "space")) this.revealInTree(cur.rel, cx);
     else if ((k === "right" || k === "l") && cur.e.dir && !cur.open) this.toggle(cur.rel, cx);
     else if (k === "left" || k === "h") { if (cur.e.dir && cur.open && !this.hits) this.toggle(cur.rel, cx); else if (dirOf(cur.rel) || cur.depth) { this.cursor = dirOf(cur.rel); this.scrollTo = this.cursor; } }
     else if (k === "enter") { if (this.hits) this.jump(cx); else if (cur.e.dir) this.toggle(cur.rel, cx); else this.openFile(cur.rel, cx); }
@@ -1578,27 +1541,6 @@ export default class FileTree extends View {
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => { onClick(cx); cx.notify(); })
       .child(label);
-  }
-
-  pill(letter, color, R) {
-    return div().size(16).flex_none().flex().items_center().justify_center().rounded(Math.min(R, 3)).bg(alpha(color, 0.15)).text_color(color).text_size(10).font_semibold().child(letter);
-  }
-
-  // A row of Recent: a status pill, the name, then what happened to it.
-  flatRow(r, t, R, now) {
-    const { rel, e } = r, tone = tones(t), selected = rel === this.cursor, marked = this.marks.has(rel);
-    const fl = this.flashOf(rel, true, now), lit = fl ? tone[fl.tone] : null;
-    const pulse = (el) => el.loop("opacity", { from: 0.35, to: 1, period: 900 });
-    const h = r.recent, color = h.kind === "read" ? tone.purple : h.kind === "commit" ? tone.green : tone.orange;
-    return h_flex().id(`ft-${rel}`).h(ROW).flex_none().pl(8).pr(10).gap(7).items_center().rounded(R).cursor_pointer()
-      .when(marked && !selected, (el) => el.bg(alpha(t.accent, 0.18)))
-      .when(selected, (el) => el.bg(t.selected)).when(!selected && !marked, (el) => el.hover((s) => s.bg(t.hover)))
-      .when(Boolean(fl?.bright), (el) => el.bg(alpha(lit, 0.13)))
-      .child(this.pill(h.kind === "read" ? "R" : h.kind === "commit" ? "C" : "W", color, R))
-      .child(div().flex_none().max_w(Math.max(80, this.width * 0.5)).truncate().text_color(lit ?? t.foreground).when(Boolean(fl?.bright), pulse).child(e.name))
-      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(dirOf(rel)))
-      .child(div().flex_none().text_size(11).text_color(color).child(h.kind === "read" ? "read" : h.kind === "commit" ? "committed" : "wrote"))
-      .child(div().flex_none().w(26).text_size(11).text_color(t.dim).text_right().child(ago(h.at)));
   }
 
   // A section label in the Changes view: the group's name, how many files, and the
@@ -1720,7 +1662,6 @@ export default class FileTree extends View {
     if (r.header) return this.sectionRow(r, t, R);
     if (r.commit) return this.logRow(r, t, R);
     if (r.section || r.commitFile) return this.changeRow(r, t, R);
-    if (r.flat) return this.flatRow(r, t, R, now);
     const { rel, e, depth, open } = r, g = this.git, tone = tones(t);
     const status = g.status.get(rel) ?? (this.underUntracked(rel) ? "?" : null);
     const ignored = !status && this.isIgnored(rel);
@@ -2089,7 +2030,6 @@ export default class FileTree extends View {
       btn("ft-discard", "↺", "Discard the changes in the selection (x)", false, (cx) => this.gitAct("discard", cx)),
       btn("ft-chg-refresh", "⟳", "Re-read the working tree (r)", false, (cx) => this.readChanges(cx)),
     ] : [
-      btn("ft-forget", "⊘", "Clear the list", false, () => { this.history = []; try { localStorage.setItem("history", "[]"); } catch {} }),
     ];
 
     const root = v_flex().id(NAME).size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
@@ -2112,10 +2052,12 @@ export default class FileTree extends View {
     const crumb = !chg ? null : this.chg.commit ? `commit ${this.chg.commit.sha.slice(0, 7)}` : this.chg.log ? "history" : null;
     const note = this.error || (!this.root ? "No folder"
       : chg ? (rows.length ? null : q ? "No matches" : this.chg.error ?? (this.loading ? "Reading the working tree…" : "Clean · nothing to commit"))
-      : this.view === "recent" ? (rows.length ? null : q ? "No matches" : "Files Claude reads and writes here show up in this list")
       : this.searching && !rows.length ? "Searching…" : this.hits ? (rows.length ? null : "No matches") : this.loading && !rows.length ? "Loading files…" : !rows.length ? "Empty folder" : null);
     return root
-      .child(this.summary(t))
+      // The branch row is the Changes view's context: which branch, how far from its
+      // upstream, and what the working tree totals. The tree already colours its rows
+      // and its job is opening files, so there it was only eating 60px.
+      .when(chg, (el) => el.child(this.summary(t)))
       .child(h_flex().flex_none().mx(6).mt(6).mb(4).gap(2).items_center()
         .child(h_flex().flex_1().min_w(0).h(26).px(8).gap(6).items_center().rounded(R).bg(t.canvas ?? t.background).border_1().border_color(this.typing ? t.accent : t.input ?? t.border).cursor_text()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -2134,7 +2076,7 @@ export default class FileTree extends View {
         .on_mouse_down("left", (e, _cx) => { this.pressMods = e.modifiers ?? {}; })
         .child(v_virtual_list("ft-rows", rows.length, ROW, (i) => keyOf(rows[i]) || String(i), (range) => {
           const shown = rows.slice(range.start, range.end);
-          this.visible = shown.filter((r) => !r.flat && r.e?.dir).map((r) => r.rel);
+          this.visible = shown.filter((r) => r.e?.dir).map((r) => r.rel);
           return shown.map((r) => this.row(r, t, R, now));
         }).track_scroll(this.scroll).size_full()
           .on_item_click((key, cx) => this.press(key, cx, this.pressMods))

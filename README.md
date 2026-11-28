@@ -22,8 +22,14 @@ tracks its parent, and [docs/adr/](docs/adr/) for why it exists and how it is bu
 | Git view | a status line | **Changes tab**: groups, per-file diff, stage / unstage / discard / commit, history |
 
 Everything else is upstream's, unchanged: git status colours, `+N −N` line counts,
-branch summary, cross-folder search, Material Icon Theme icons, the Recent tab, and
-the optional Claude Code activity hook.
+cross-folder search, Material Icon Theme icons, and the optional Claude Code activity
+hook.
+
+Upstream's **Recent** tab is gone. It listed what Claude had read and written, which
+only worked with the optional hook registered, and the Changes tab already answers
+"what changed here". The branch row moved with it: it now shows in Changes only, where
+the branch and its distance from upstream are the point; in the tree it was 60px of a
+panel whose job is opening files.
 
 ## Install
 
@@ -91,7 +97,7 @@ While the tree has the keyboard:
 | `Enter` | open a file, toggle a folder |
 | `/` | filter (searches folders you haven't opened) |
 | `.` | toggle dotfiles |
-| `1` `2` `3` | Tree / Changes / Recent |
+| `1` `2` | Tree / Changes |
 | `p` | preview |
 | `y` / `Y` | copy relative / absolute path |
 | `a` | send `@path` to the agent in this tab |
@@ -231,7 +237,8 @@ to `~/.local/state/herdr-filetree/activity.jsonl`, which both mods read. To enab
 it, register the hook in `~/.claude/settings.json` — see
 [UPSTREAM.md](UPSTREAM.md#claude-activity-hook) for the exact JSON.
 
-Without it, everything else works; the Recent tab says so.
+Without it, everything else works. The tree's flash highlights and the branch row's
+git chip are what it feeds; no view depends on it.
 
 ## What it runs and reads
 
