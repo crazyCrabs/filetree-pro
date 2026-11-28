@@ -562,9 +562,9 @@ export default class FileTree extends View {
     this.cursor = ""; this.marks = new Set();
     if (view === "tree" && this.query.trim()) this.search(this.query, cx);
     // The Changes view draws from its own read; ask for it the first time it is shown.
-    // The log comes with it: the history is a fold of this view, so entering it should
-    // not leave that fold saying "press l".
-    if (view === "changes" && this.root) { this.readChanges(cx); if (!this.chg.log) this.readLog(cx); }
+    // The log comes with it, unconditionally: entering the view should show the history as
+    // it is now, not as it was when the log happened to be read last.
+    if (view === "changes" && this.root) { this.readChanges(cx); this.readLog(cx); }
     this.scrollTo = this.cursor || null;
     cx.notify();
   }
@@ -615,9 +615,11 @@ export default class FileTree extends View {
         this.error = null;
         this.watch(cx);
         // The Changes view needs the two status letters, which the tree's read drops;
-        // only ask for them when that view is the one on screen. The log comes with it:
-        // a panel restored on the Changes tab should not open with an empty History.
-        if (this.view === "changes") { this.readChanges(cx); if (!this.chg.log) this.readLog(cx); }
+        // only ask for them when that view is the one on screen. The log is re-read with
+        // it, every time: guarding on `!chg.log` read it once per session, so a commit made
+        // in a terminal never reached the History fold while the Working tree fold beside
+        // it kept updating. One `git log -n 201` costs what the `git status` next to it does.
+        if (this.view === "changes") { this.readChanges(cx); this.readLog(cx); }
       } catch (e) { if (this.current(ctx)) this.error = String(e?.message ?? e); }
       finally {
         if (this.current(ctx)) {
@@ -1719,7 +1721,7 @@ export default class FileTree extends View {
         // content == viewport and nothing to scroll; measured 814 against a 444px panel
         // with an 88-character longest line. An explicit width overflows the scroll area
         // and the bar has somewhere to go.
-        .child(div().id("ft-diff-x").size_full().overflow_x_scrollbar().track_scroll(this.diffX)
+        .child(div().id("ft-diff-x").size_full().overflow_x_scroll().track_scroll(this.diffX).pb(8)
           .child(div().w(Math.max(260, longest * size * 0.62 + gutter * size * 0.62 + 24)).h_full()
             .child(v_virtual_list("ft-diff", d.diff.length, h, (i) => String(i), (range) => d.diff.slice(range.start, range.end).map((r) => {
               if (r.kind === "@") return div().w_full().px(10).h(h).flex_none().truncate().bg(t.raised).text_color(t.dim).child(r.text);
@@ -1728,7 +1730,13 @@ export default class FileTree extends View {
                 .child(div().w(Math.ceil(gutter * size * 0.62) + 8).flex_none().text_right().text_color(t.dim).child(r.number === undefined ? "" : String(r.number)))
                 .child(div().flex_1().min_w(0).truncate().text_color(r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : t.foreground).child(r.text));
             })).track_scroll(this.diffScroll).size_full()))
-        .child(Scrollbar.vertical("ft-diff").viewport_from_layout().absolute().inset_0())));
+        .child(Scrollbar.vertical("ft-diff").viewport_from_layout().absolute().inset_0())
+        // A bar of its own rather than `overflow_x_scrollbar()`'s: that one follows the
+        // theme and defaults to showing only while scrolling, which is indistinguishable
+        // from having no bar. `always` is the point — the area was scrollable and the bar
+        // could not be found. The two halves match by name, and the area must be a plain
+        // `overflow_x_scroll`; an `overflow_x_scrollbar` paints its own and shares nothing.
+        .child(Scrollbar.horizontal("ft-diff-x").mode("always").absolute().inset_0())));
   }
 
   row(r, t, R, now) {
