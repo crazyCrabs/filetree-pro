@@ -192,6 +192,18 @@ release outside the window never arrives as `on_mouse_up`.
 before reading. Without it the list keeps the last file's offset, so a short file opened
 after a long one shows its end.
 
+**Horizontal scrolling needs an explicit width, not `w_full()` + `min_w()`.** The wrapper
+around the list must be `w(<need>)`, where `need` is the longest line's estimated width.
+`w_full().min_w(need)` looks equivalent and is not: `w_full()` resolves first, so the box
+is the viewport's width and `min_w` never makes it wider. Worse, `v_virtual_list` takes
+its width from its content and reports that back as the viewport, so the scroll area saw
+`content == viewport` (measured 814 against 814) and had nothing to scroll. With an
+explicit width the same panel measures `content 814 / viewport 444`.
+
+Measure the **scroll area's** handle (`this.diffX`, a `ScrollHandle`), not the list's
+`VirtualListScrollHandle`: the list reports its own size, which is not what the bar
+measures, and it reads as "no overflow" even when the bar is fine.
+
 **The lane graph.** `buildGraph(commits)` runs once per log read, not per frame: it
 walks the commits newest-first and keeps `lanes`, an array where each slot holds the sha
 that lane is waiting for. A commit takes the lane waiting for it, or the first free lane

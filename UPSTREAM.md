@@ -72,8 +72,9 @@ three-way merge has something to work with:
     `endDiffDrag()`, `this.diffScroll`, the `fold:history` / `fold:work` rows in
     `changeRowsFiltered()`, the `r.fold` branches in `row()` / `press()` / `keys()`;
     `diffPanel(t, R)` (no `fixed` argument), the root's `on_mouse_move` /
-    `on_mouse_up` / `on_hover` for the drag, and `setView()` / `refresh()` loading the
-    log
+    `on_mouse_up` / `on_hover` for the drag, `this.diffX` (a `ScrollHandle` on the
+    horizontal scroll area), the wrapper's explicit `.w(need)` rather than
+    `w_full().min_w()`, and `setView()` / `refresh()` loading the log
 
 **Deleted from upstream** (ADR 0008), so a merge must not bring them back:
 

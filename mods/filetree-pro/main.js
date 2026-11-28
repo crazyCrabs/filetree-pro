@@ -5,7 +5,7 @@
 // Layout-neutral: colors come from theme(), corners and header height from the shown
 // layout's pane frame, fonts from settings().
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle, TextView } from "gpui-base";
+import { v_flex, h_flex, Editor, EditorState, InputState, Input, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle, TextView } from "gpui-base";
 import ICONS from "./icons.js"; // copied from the file-icons mod (mods cannot import across folders)
 import { spaces, panes, agents, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, layout, home, appHome, props, run, notify, openOverlay, closeOverlay, shared, setShared, nextCommand } from "herdr";
 
@@ -491,6 +491,9 @@ export default class FileTree extends View {
     // The diff's own position, so a new file starts at its first line rather than wherever
     // the last one was left.
     this.diffScroll = VirtualListScrollHandle.new();
+    // The horizontal scroll area's own position, separate from the list's: the list
+    // reports its own width, which is not what the scrollbar measures.
+    this.diffX = ScrollHandle.new();
     this.config = { ...DEFAULTS };
     let prefs = {};
     try { prefs = JSON.parse(localStorage.getItem("prefs") ?? "{}"); } catch {}
@@ -1710,8 +1713,14 @@ export default class FileTree extends View {
           cx.notify();
         }).child("×")))
       .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
-        .child(div().id("ft-diff-x").size_full().overflow_x_scrollbar()
-          .child(div().w_full().min_w(Math.max(260, longest * size * 0.62 + gutter * size * 0.62 + 24)).h_full()
+        // The list is given the width it needs rather than being asked to fill its parent
+        // and be at least `need` wide. `v_virtual_list` takes its width from its content
+        // and reports that back as the viewport, so a `w_full()` + `min_w()` wrapper gave
+        // content == viewport and nothing to scroll; measured 814 against a 444px panel
+        // with an 88-character longest line. An explicit width overflows the scroll area
+        // and the bar has somewhere to go.
+        .child(div().id("ft-diff-x").size_full().overflow_x_scrollbar().track_scroll(this.diffX)
+          .child(div().w(Math.max(260, longest * size * 0.62 + gutter * size * 0.62 + 24)).h_full()
             .child(v_virtual_list("ft-diff", d.diff.length, h, (i) => String(i), (range) => d.diff.slice(range.start, range.end).map((r) => {
               if (r.kind === "@") return div().w_full().px(10).h(h).flex_none().truncate().bg(t.raised).text_color(t.dim).child(r.text);
               const tint = diffTint(t, r.kind);
@@ -2149,7 +2158,9 @@ export default class FileTree extends View {
           .when(Boolean(this.query), (el) => el.child(div().id("ft-clear").flex_none().text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => this.clearSearch(cx)).child("×"))))
         .children(tools))
       .when(Boolean(crumb), (el) => el.child(h_flex().flex_none().mx(6).mb(2).h(20).px(8).gap(6).items_center().rounded(R).bg(alpha(t.accent, 0.12)).text_size(11)
-        .child(div().flex_none().cursor_pointer().text_color(t.accent).hover((s) => s.font_semibold()).on_click((_e, cx) => { this.chg = { ...this.chg, commit: null, log: this.chg.log ? null : this.chg.log }; cx.notify(); }).child("← working tree"))
+        // Only the open commit closes. The log stays: it is a fold of this view (ADR 0009),
+        // so dropping it left the history empty until the 10-second refresh re-read it.
+        .child(div().flex_none().cursor_pointer().text_color(t.accent).hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => { this.chg = { ...this.chg, commit: null }; cx.notify(); }).child("← working tree"))
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(crumb))
         .child(div().flex_none().text_color(t.dim).child("Esc"))))
       .child(div().flex_1().min_h(0).relative().px(4)
