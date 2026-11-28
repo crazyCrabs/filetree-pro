@@ -129,9 +129,17 @@ so there is always a way back. It always asks first.
 the stock Changes panel does. The message box is one line — a commit subject. A body
 belongs in `git commit -v` or the terminal.
 
-**History** (`l`) lists the branch's last 200 commits. Picking one shows its files and
-each file's diff; `Esc` or the breadcrumb goes back. The log and a commit are
-read-only: no stage or commit buttons there.
+**History** (`l`) lists the branch's last 200 commits with a **lane graph** down the
+left, the way VS Code's Git Graph draws one: each commit sits on a lane, a merge is a
+ring with a curve to the lane its other parent took, and lanes keep their colour down
+the page so a branch is one line to follow. Picking a commit shows its files and each
+file's diff; `Esc` or the breadcrumb goes back. The log and a commit are read-only: no
+stage or commit buttons there.
+
+The lanes come from the log's parents, not from `git log --graph`: the commits stay in
+`git log`'s order (newest first) and the graph is computed beside it, so a merge's row
+is where its date puts it rather than where a topological sort would. That is what Git
+Graph does too, and it keeps the list sortable by the other columns.
 
 Diff colours are tints, not syntax highlighting. gitview gets per-line colouring from
 its own Rust binary (syntect); this mod is pure JavaScript and has no tokenizer, so it

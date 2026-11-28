@@ -31,6 +31,7 @@ already work. What carries over:
 | stage / unstage / discard | yes — `git add`, `restore --staged`, `checkout HEAD --` |
 | inline commit | yes — one-line box, Enter commits |
 | commit history and one commit's files | yes — `git log`, `show` |
+| the lane graph | yes — ours; gitview has none, Git Graph is the reference |
 | syntax-highlighted diff | **no** — see below |
 | `Enter` opens real nvim at the line | **no** — needs the engine and herdr-nvim |
 | review notes to an agent | **no** — needs the engine's `notes` op |
@@ -44,9 +45,17 @@ per language and a regex pass over every visible line on every frame. The altern
 the meaning (`+` green, `−` red, hunk headers on `raised`) and the text stays in the
 theme's foreground. At 12px that is what people read anyway.
 
-**What this costs.** The list is flat, not a tree. There is no "vs base" scope and no
-branch-scope diff, because both need the engine's merge-base logic. A commit body
-cannot be written in the box — one line is a subject, and `git commit -v` exists.
+**What this costs.** There is no "vs base" scope and no branch-scope diff, because both
+need the engine's merge-base logic. A commit body cannot be written in the box — one
+line is a subject, and `git commit -v` exists.
+
+**The lane graph is ours.** gitview has no graph; VS Code's Git Graph is the reference.
+The lanes are computed from the log's parents (`buildGraph()`), in `git log`'s order
+rather than `--graph`'s topological order — so a merge sits where its date puts it, and
+the list stays sortable. Drawing it needed one detour: `paint_path` is rejected inside a
+virtual list's renderer, silently, so the graph is boxes and short segments instead of
+paths. That is a limitation worth knowing about, not a compromise: ten 1.5 px boxes make
+a curve that reads the same at this size.
 
 **Consequences.** The Changes view is a third `VIEWS` entry, not a separate mod, so it
 shares the branch summary, the theme, the keys and the folder the panel follows. Its

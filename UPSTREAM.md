@@ -63,6 +63,9 @@ three-way merge has something to work with:
     `showCommit()` / `showCommitDiff()` methods; `row()` dispatches to
     `sectionRow()` / `changeRow()` / `logRow()`; `render()` adds `diffPanel()` and
     `commitBar()`; `remove()` grew the `discard` branch; `git.xy` is new
+11. the lane graph — `LANE_W` / `NODE_R` / `LANE_TONES`, `buildGraph()`, `laneX()` /
+    `gwOf()` / `laneColor()`, `parentsOf()`, and `laneGraph()`; `readLog()` asks for
+    `%p` and stores `chg.graph`
 
 To merge:
 

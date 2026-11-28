@@ -305,6 +305,72 @@ function parseNumstat(stdout, git) {
   }
 }
 
+// ── the graph in the history ──────────────────────────────────────────────────────────
+// Git Graph's left column: commits down the page, each on a lane, with a curve where a
+// lane ends and a line where it continues. The lanes are computed once per log read, not
+// per frame: `laneOf` walks the commits newest-first and keeps a table of which sha each
+// lane is waiting for.
+const LANE_W = 12, NODE_R = 3.4;
+
+// Colors cycle so two neighbours never read alike. Indexed by lane, not by branch: a
+// lane is a column on screen, and the same column should keep its colour down the page.
+const LANE_TONES = ["ansi5", "ansi6", "ansi2", "ansi4", "ansi3", "ansi1"];
+
+// One pass over the log. `parent` lists a commit's parents in order, so the first parent
+// stays on the same lane (that is the "main line" Git Graph draws) and the rest branch off.
+// The result is per row: the lane it sits on, the lanes passing through, and the edges
+// from this row down to the next, each as {from, to, kind}.
+function buildGraph(commits) {
+  const lanes = [];        // lane index -> sha it is waiting for (null: free)
+  const rows = [];
+  const at = (sha) => lanes.indexOf(sha);
+  const claim = (sha) => {
+    let i = lanes.indexOf(null);
+    if (i < 0) { lanes.push(sha); return lanes.length - 1; }
+    lanes[i] = sha;
+    return i;
+  };
+  for (const c of commits) {
+    // The commit is on the lane that was waiting for it. A commit nothing waits for (the
+    // tip, or a branch not in the log) takes the first free lane.
+    let lane = at(c.sha);
+    if (lane < 0) lane = claim(c.sha);
+    const parents = c.parents ?? [];
+    // Edges: the first parent continues on this lane; each other parent needs a lane,
+    // reusing one already waiting for it if it has one.
+    const edges = [];
+    if (parents.length) {
+      lanes[lane] = parents[0];
+      edges.push({ from: lane, to: lane, kind: "down" });
+      for (let i = 1; i < parents.length; i++) {
+        const p = parents[i];
+        let to = at(p);
+        if (to < 0) to = claim(p);
+        edges.push({ from: lane, to, kind: "merge" });
+      }
+    } else {
+      // A root: nothing below it, so the lane frees after this row.
+      lanes[lane] = null;
+    }
+    // Which lanes are drawn through this row: the ones still waiting for something.
+    const through = [];
+    for (let i = 0; i < lanes.length; i++) if (lanes[i] !== null) through.push(i);
+    rows.push({ lane, edges, through: through.slice() });
+  }
+  return { rows, width: lanes.length };
+}
+
+// A commit's parents, as a set, from `%p` (space-separated short shas).
+const parentsOf = (p) => (p ? p.trim().split(" ").filter(Boolean) : []);
+
+// The lane a row sits on, in pixels from the graph's left edge.
+const laneX = (lane) => lane * LANE_W + LANE_W / 2;
+// The graph column's width: at least one lane, plus a little air on the right.
+const gwOf = (g) => Math.max(LANE_W, (g?.width ?? 1) * LANE_W) + 4;
+// The theme colour for a lane. Lanes beyond the palette wrap, which is fine: they are far
+// apart by then.
+const laneColor = (t, lane) => t[LANE_TONES[lane % LANE_TONES.length]] ?? t.dim;
+
 // ── the Changes view ───────────────────────────────────────────────────────────────────
 // A file's two status letters, as git writes them: X is the index, Y the working tree.
 // "M " is staged, " M" is not, "MM" is both, "??" is untracked, "UU" is a conflict.
@@ -314,7 +380,7 @@ const SECTION_ORDER = ["conflict", "staged", "changed"];
 // What the Changes view keeps: the diff of the row it is showing, the commit message
 // being typed, the log (or one commit's files), and any error. Kept apart from `git`,
 // which is the tree's own cheap status read.
-const emptyChg = () => ({ diff: [], diffOf: null, diffNote: null, busy: null, error: null, msg: "", log: null, commit: null });
+const emptyChg = () => ({ diff: [], diffOf: null, diffNote: null, busy: null, error: null, msg: "", log: null, graph: null, commit: null });
 
 // Which sections a file belongs to, in the order they are shown. A file can be in two:
 // "MM" is both staged and changed, and shows under each, the way git status does.
@@ -728,7 +794,7 @@ export default class FileTree extends View {
   changeRowsFiltered(q) {
     // The log replaces the working tree's list: same view, different source.
     if (this.chg.log) {
-      const rows = this.chg.log.map((c) => ({ key: `c:${c.sha}`, rel: c.sha, commit: c, e: { name: c.subject, dir: false } }));
+      const rows = this.chg.log.map((c, i) => ({ key: `c:${c.sha}`, rel: c.sha, commit: c, at: i, e: { name: c.subject, dir: false } }));
       return q ? rows.filter((r) => `${r.commit.subject} ${r.commit.sha} ${r.commit.author}`.toLowerCase().includes(q)) : rows;
     }
     if (this.chg.commit) {
@@ -903,13 +969,16 @@ export default class FileTree extends View {
     const ctx = this.ctx;
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("git", [...READ, "log", "--pretty=%h%x1f%an%x1f%ar%x1f%s", "-n", "200"], { cwd: ctx.root, on: ctx.on });
+        // `%p` gives the parents, which is what the lanes need; `%an`/`%ar`/`%s` are the
+        // row's text. `\x1f` so a subject with spaces or tabs stays one field.
+        const r = await exec("git", [...READ, "log", "--pretty=%h%x1f%p%x1f%an%x1f%ar%x1f%s", "-n", "200"], { cwd: ctx.root, on: ctx.on });
         if (!this.current(ctx)) return;
-        const log = r.code === 0 ? r.stdout.split("\n").filter(Boolean).map((line) => {
-          const [sha, author, when, subject] = line.split("\x1f");
-          return { sha, author, when, subject };
+        const commits = r.code === 0 ? r.stdout.split("\n").filter(Boolean).map((line) => {
+          const [sha, parents, author, when, subject] = line.split("\x1f");
+          return { sha, parents: parentsOf(parents), author, when, subject };
         }) : [];
-        this.chg = { ...this.chg, log, logAt: Date.now(), error: r.code === 0 ? null : (r.stderr || "").trim() };
+        if (!this.current(ctx)) return;
+        this.chg = { ...this.chg, log: commits, graph: commits.length ? buildGraph(commits) : null, logAt: Date.now(), error: r.code === 0 ? null : (r.stderr || "").trim() };
       } catch (e) { if (this.current(ctx)) this.chg = { ...this.chg, error: String(e?.message ?? e) }; }
       finally { if (this.current(ctx)) cx.notify(); }
     });
@@ -1564,15 +1633,55 @@ export default class FileTree extends View {
   }
 
   // A commit in the log: the short sha, the subject, and who and when.
+  // A commit in the log, with the lane graph on its left. The graph is painted as paths
+  // under the text, so the row is a plain h_flex with an absolute layer behind it.
   logRow(r, t, R) {
     const c = r.commit, selected = r.key === this.cursor, marked = this.marks.has(r.key);
-    return h_flex().id(`ft-${r.key}`).h(ROW).flex_none().pl(10).pr(10).gap(7).items_center().rounded(R).cursor_pointer()
+    const g = this.chg.graph, row = g?.rows?.[r.at];
+    const gw = gwOf(g);
+    return h_flex().id(`ft-${r.key}`).h(ROW).flex_none().pr(10).gap(7).items_center().rounded(R).cursor_pointer()
       .when(marked && !selected, (el) => el.bg(alpha(t.accent, 0.18)))
       .when(selected, (el) => el.bg(t.selected)).when(!selected && !marked, (el) => el.hover((s) => s.bg(t.hover)))
+      .child(div().w(gw).flex_none().h(ROW).relative().when(Boolean(row), (el) => el.child(this.laneGraph(row, g, t))))
       .child(div().flex_none().text_size(11).font_family(settings().font_family ?? "JetBrains Mono").text_color(t.ansi6 ?? t.dim).child(c.sha))
       .child(h_flex().flex_1().min_w(0)
         .child(div().min_w(0).truncate().text_color(t.foreground).when(selected, (el) => el.font_medium()).child(c.subject || "(no subject)"))
-        .when(this.width > 260, (el) => el.child(div().flex_none().px(6).text_size(11).text_color(t.dim).child(c.when ?? ""))));
+        .when(this.width > 300, (el) => el.child(div().flex_none().px(6).text_size(11).text_color(t.dim).child(c.when ?? ""))));
+  }
+
+  // The lane picture for one row. Drawn with plain boxes rather than `paint_path`: the
+  // path API is not legal inside a virtual list's renderer (it is called twice per frame,
+  // once to measure, once to place), and a rejected call there drops every row silently.
+  // A vertical is a 1.5px box, and a merge is a stack of short segments stepping across.
+  laneGraph(row, g, t) {
+    const out = [], mid = ROW / 2, STEPS = 10;
+    // Lines through the row: each lane still waiting for something.
+    for (const lane of row.through) {
+      out.push(div().absolute().top(0).left(laneX(lane) - 0.75).w(1.5).h(ROW).bg(laneColor(t, lane)));
+    }
+    // Edges leaving this row.
+    for (const e of row.edges) {
+      const x1 = laneX(e.from), x2 = laneX(e.to), color = laneColor(t, e.to);
+      if (e.from === e.to) {
+        out.push(div().absolute().top(mid).left(x1 - 0.75).w(1.5).h(ROW - mid).bg(color));
+      } else {
+        // A curve is approximated by short vertical steps whose x follows a smooth ramp:
+        // `t²(3-2t)` is the ease-in-out that keeps the join with the straight parts flat.
+        for (let i = 0; i < STEPS; i++) {
+          const a = i / STEPS, b = (i + 1) / STEPS;
+          const ease = (u) => u * u * (3 - 2 * u);
+          const xa = x1 + (x2 - x1) * ease(a), ya = mid + (ROW - mid) * a;
+          out.push(div().absolute().top(ya).left(xa - 0.75).w(1.5).h((ROW - mid) / STEPS + 0.6).bg(color));
+        }
+      }
+    }
+    // The node: filled on its own lane, a ring when the commit has more than one parent.
+    const nx = laneX(row.lane), merge = (row.edges?.length ?? 0) > 1;
+    const d = NODE_R * 2;
+    out.push(div().absolute().top(mid - NODE_R).left(nx - NODE_R).w(d).h(d).rounded(d)
+      .bg(merge ? t.background : laneColor(t, row.lane))
+      .when(merge, (el) => el.border_1().border_color(laneColor(t, row.lane))));
+    return div().absolute().top(0).left(0).w(gwOf(g)).h(ROW).children(out);
   }
 
   // The diff under the list: hunk headers, then the lines, each side tinted. A fixed row

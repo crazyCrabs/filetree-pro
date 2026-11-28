@@ -136,11 +136,35 @@ nothing staged means `git add -A` first (the stock panel's rule). The message bo
 an `InputState` whose Enter commits; `commitTyping` keeps the tree's letters out of it,
 the same guard as `typing` for the filter box.
 
-**History.** `git log --pretty=%h%x1f%an%x1f%ar%x1f%s -n 200`, `\x1f` so a subject with
-spaces, `:` or tabs stays one field. `chg.log` replaces the list; picking a commit sets
-`chg.commit` and the rows become that commit's files (`show --name-status` + `--numstat`
-for the counts). Both are read-only: `commitBar()` returns null and the stage keys
-return early.
+**History.** `git log --pretty=%h%x1f%p%x1f%an%x1f%ar%x1f%s -n 200`, `\x1f` so a
+subject with spaces, `:` or tabs stays one field. `chg.log` replaces the list; picking a
+commit sets `chg.commit` and the rows become that commit's files (`show --name-status` +
+`--numstat` for the counts). Both are read-only: `commitBar()` returns null and the
+stage keys return early.
+
+**The lane graph.** `buildGraph(commits)` runs once per log read, not per frame: it
+walks the commits newest-first and keeps `lanes`, an array where each slot holds the sha
+that lane is waiting for. A commit takes the lane waiting for it, or the first free lane
+for a tip; its first parent inherits that lane (the "main line"), and each other parent
+claims or reuses a lane. Per row it records `{lane, edges, through}` — where the node
+goes, the edges leaving for the next row, and which lanes pass straight through.
+`laneColor()` cycles a six-colour palette by lane index, so a lane keeps its colour down
+the page and two neighbours never match. A commit with two parents draws as a ring
+(`bg` = background, `border_1` = its lane colour) rather than a filled dot.
+
+**Gotcha.** `paint_path` (the `PathBuilder` API) is **not legal inside a virtual list's
+renderer**. That renderer is called twice per frame — once to measure a representative
+row, once to place the visible ones — and a rejected `paint_path` drops every row with no
+error at all: the list just stays blank while `rows.length` is correct. The graph is
+therefore drawn with plain boxes: a 1.5 px `div` per vertical, and a merge's curve as ten
+short segments whose x follows `t²(3-2t)` (the ease-in-out that keeps the join with the
+straight parts flat). Ten boxes per curve is cheaper than one path call that silently
+fails, and it stays inside the renderer's rules.
+
+**Gotcha.** A lane graph is the one place the row's height matters to more than layout:
+`logRow` must be `h(ROW)` with an `h(ROW)` graph column, not `h_full()`. A `h_full()`
+column inside a flex row with no definite height collapses to zero, and the rows vanish
+the same way the `paint_path` failure looks — blank list, correct `rows.length`.
 
 **Gotcha.** `child(null)` is a render error, not a no-op: "child(value) expects an
 element, a string, or an entity". `diffPanel()` and `commitBar()` both return null when
@@ -258,9 +282,10 @@ its own `config.json`. No network.
   untracked ones.
 - Type a message, press `Enter`: the commit lands, the list empties, the branch row's
   totals drop to zero, and the tree's `Changes` count follows.
-- Press `l`: the history lists the branch's commits, newest first, with sha, subject
-  and age. Pick one: its files replace the list, and picking a file shows that
-  commit's diff. `Esc` goes back to the working tree.
+- Press `l`: the history lists the branch's commits, newest first, with a lane graph,
+  sha, subject and age. A merge shows a ring with a curve to the lane its second parent
+  took; two branches are two coloured columns. Pick one: its files replace the list, and
+  picking a file shows that commit's diff. `Esc` goes back to the working tree.
 - `Ctrl`+click three rows: each keeps a tint and the footer reads `3 selected`.
   Press `d`: the dialog says `Delete N items?` and lists them; confirm, and all three
   are in the Recycle Bin.
