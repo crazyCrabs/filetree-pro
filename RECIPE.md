@@ -135,6 +135,12 @@ its own `config.json`. No network.
   globally: a global binding would eat it from every terminal.
 - **The editor takes the keyboard only on focus.** A key handler that always treats
   letters as tree commands will steal `j`/`k` from the editor; check `this.editing`.
+- **`on_click` hands the handler `(event, cx)`, not `(cx)`.** Writing
+  `.on_click(act)` where `act` is `(cx) => this.remove(cx)` passes the **ClickEvent**
+  as `cx`; `ClickEvent` has only `click_count` and `modifiers`, so `cx.spawn` is
+  undefined and the click dies with an uncaught TypeError that looks like "the button
+  does nothing". Always write `.on_click((_e, cx) => act(cx))`. `on_key_down` is the
+  same shape, which is why `Enter` kept working while the buttons did not.
 - **Three states stay read-only**: over 400,000 characters (the read is truncated, so
   saving would destroy the tail), a folder on another machine (`writeTextFile` is
   local only), and a file with a NUL byte.
@@ -173,3 +179,7 @@ its own `config.json`. No network.
 - With a file over 400 KB open, the header says `read-only` and `Save` does nothing.
 - Change a file in another program while it is open here, then `Ctrl+S`: the toast
   refuses the write and names the reload key.
+- **Click, don't just press keys.** `Enter` and a button go through different handlers,
+  so a key-only test passes while every button is dead. For both dialogs: type a name,
+  then click **Create file**; open the delete dialog, then click **Delete file**. The
+  work must actually happen.

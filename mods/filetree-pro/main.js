@@ -1201,7 +1201,7 @@ export default class FileTree extends View {
     const button = (id, text, primary, act) => h_flex().id(id).h(32).px(14).items_center().rounded(8).border_1()
       .border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
       .text_color(primary ? t.solid_foreground : t.foreground).text_size(12.5).font_medium().cursor_pointer()
-      .hover((s) => s.opacity(0.88)).on_click(act).child(text);
+      .hover((s) => s.opacity(0.88)).on_click((_e, cx) => act(cx)).child(text);
     return v_flex().id("ft-new").size_full().min_h(0).p(18).gap(0).rounded(R).bg(t.popover).text_color(t.foreground)
       .track_focus(this.dlgHandle)
       .on_key_down((e, cx) => {
@@ -1257,7 +1257,7 @@ export default class FileTree extends View {
     const button = (id, text, primary, act) => h_flex().id(id).h(32).px(14).items_center().rounded(8).border_1()
       .border_color(primary ? t.ansi1 : t.input).bg(primary ? t.ansi1 : t.raised)
       .text_color(primary ? t.background : t.foreground).text_size(12.5).font_medium().cursor_pointer()
-      .hover((s) => s.opacity(0.88)).on_click(act).child(text);
+      .hover((s) => s.opacity(0.88)).on_click((_e, cx) => act(cx)).child(text);
     const what = d.dir ? "folder" : "file";
     const where = d.on ? "It will be removed for good: this folder is on another machine." : "It goes to the Recycle Bin, so it can be restored.";
     return v_flex().id("ft-del").size_full().min_h(0).p(18).gap(0).rounded(R).bg(t.popover).text_color(t.foreground)

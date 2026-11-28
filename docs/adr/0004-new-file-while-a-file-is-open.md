@@ -28,3 +28,11 @@ not in the key handler, so the header button and the key cannot drift apart.
 **Considered.** Drawing the filter row above the editor as well would have kept one
 entry point instead of three, but it costs vertical space on every file and implies
 the tree is still there behind the editor, which it is not.
+
+**Superseded in one respect.** Both dialogs shipped with `.on_click(act)` where `act`
+takes `(cx)`. `on_click` passes `(event, cx)`, so the handler received a `ClickEvent`
+as `cx` and `cx.spawn` threw, uncaught — every button in both dialogs was dead while
+`Enter` worked, because `on_key_down` passes a real context. The key-only tests missed
+it. Fixed by `.on_click((_e, cx) => act(cx))`; see
+[RECIPE.md](../../RECIPE.md#watch-out) for the rule.
+
