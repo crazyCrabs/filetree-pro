@@ -81,7 +81,9 @@ While the tree has the keyboard:
 |---|---|
 | `n` | new file |
 | `Shift+n` | new folder |
-| `d` | delete the selected file or folder |
+| `d` | delete the selection (all marked rows, else the cursor) |
+| `Ctrl`+`A` | select everything in the list |
+| `Shift`+`↑` `↓` | grow the selection |
 | `j` `k` / arrows | move |
 | `Enter` | open a file, toggle a folder |
 | `/` | filter (searches folders you haven't opened) |
@@ -94,10 +96,24 @@ While the tree has the keyboard:
 Right-click a row for the menu: New file here, New folder here, Preview, Open in
 default app, Show in folder, Copy path, Send to agent, Delete.
 
+## Select several
+
+| Do this | To |
+|---|---|
+| `Ctrl`+click (`Cmd` on macOS) | add or remove one row |
+| `Shift`+click | take the range from the last row you clicked |
+| `Shift`+`↑` `↓` | grow the selection with the keyboard |
+| `Ctrl`+`A` | select everything in the list |
+| `Esc` | clear the selection |
+
+Marked rows keep a tint, and the footer reads `N selected`. A plain click clears the
+set. Right-clicking a marked row acts on the whole selection; right-clicking outside
+it acts on the row under the pointer.
+
 ## Delete
 
 `d`, the right-click menu's **Delete**, or the `⌫` in the file-open header. A
-confirm dialog names the path before anything happens; `Esc` cancels, `Enter`
+confirm dialog names what will go before anything happens; `Esc` cancels, `Enter`
 confirms.
 
 - **Recoverable.** On Windows the file goes to the Recycle Bin and on macOS to the
@@ -107,6 +123,11 @@ confirms.
 - Deleting the file you are reading closes the preview and returns to the tree.
 - The row disappears at once, then the panel re-reads the folder so git counts and
   the summary follow.
+
+**Several at once.** With rows selected, `d` asks `Delete N items?`, lists the first
+three, and deletes them one by one. A folder that holds another selected path is
+dropped from the list, since deleting the parent takes the child anyway. If one fails
+the rest still go, and the dialog stays open with what did not.
 
 **On a folder on another machine** there is no Recycle Bin to use, so the delete is
 permanent. The dialog says so before you confirm.

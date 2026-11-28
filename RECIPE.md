@@ -65,17 +65,36 @@ there` — and nothing is emptied.
 in the Tree tab and opens a new file. `revealCreated()` closes an open preview first,
 so the tree has the panel again.
 
+**Selecting several.** `this.marks` is a `Set` of rels; `this.cursor` stays the
+anchor row and `this.anchor` is where a Shift range starts. `targets()` returns the
+marks, or `[cursor]` when the set is empty, so one delete path serves both. The
+modifiers come from the list **wrapper's** `on_mouse_down`, not from
+`on_item_click` (which reports only `(key, cx)`) — a press always precedes the click
+on the same row, so `this.pressMods` is current by the time the click lands. The
+wrapper matters: `on_mouse_down` on a `v_virtual_list` is not wired, and `check`
+warns about it. `Ctrl`/`Cmd` toggles one row, `Shift` ranges from the anchor, a plain
+click clears the set; `Ctrl+A` takes every row and `Esc` clears. Marked rows get
+`alpha(t.accent, 0.18)` so the set is visible when the cursor is elsewhere, and the
+footer reads `N selected`.
+
 **Deleting.** `d`, the right-click menu's "Delete…", or the header's `⌫` opens a
-second dialog copy (`props().confirm`, 400×200) naming the path. `Esc` cancels,
-`Enter` deletes. `removePath()` does the work and is **recoverable by default**:
+second dialog copy (`props().confirm`, 400×200, 420×260 for several) naming what
+will go. `Esc` cancels, `Enter` deletes. `removePath()` does the work and is
+**recoverable by default**:
 `[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile` / `DeleteDirectory` with
 `SendToRecycleBin` on Windows, `osascript` + Finder on macOS, plain `rm` on Linux.
 A folder takes its subtree; a symlink is unlinked rather than followed. A path on
 another machine has no trash to use, so it is `rm -rf` there and the dialog says it
-is permanent. On success the copy writes `filetree-pro.deleted` (`{root, rel, n}`);
-the panel calls `forget()`, which drops the path (and a folder's subtree) from
-`entries` / `folders` / `sizes`, closes a preview of it, then refreshes so git
-counts follow.
+is permanent.
+
+**Several at once.** `deleteThing(items)` takes a list. A folder that contains
+another item in the list is dropped first — deleting the parent takes the child, and
+asking twice for one tree is noise. `remove()` loops `removePath` over the list and
+does not stop on a failure: it collects what failed, deletes the rest, and leaves the
+dialog open naming the ones that did not go. On success the copy writes
+`filetree-pro.deleted` (`{root, rels, n}`); the panel calls `forget()`, which drops
+each path (and a folder's subtree) from `entries` / `folders` / `sizes` / `marks`,
+closes a preview of any of them, then refreshes so git counts follow.
 
 **Gotcha.** `DeleteFile` with `$p` unset reports success and deletes nothing: the
 .NET call throws inside PowerShell, and without `param($p)` plus
@@ -141,6 +160,10 @@ its own `config.json`. No network.
   undefined and the click dies with an uncaught TypeError that looks like "the button
   does nothing". Always write `.on_click((_e, cx) => act(cx))`. `on_key_down` is the
   same shape, which is why `Enter` kept working while the buttons did not.
+- **A virtual list carries no modifiers.** `on_item_click` reports `(key, cx)` only,
+  so `Ctrl`/`Shift`+click must read `e.modifiers` from an `on_mouse_down` on the
+  **wrapper**. Putting that handler on the `v_virtual_list` itself does nothing —
+  `check` warns "`on_mouse_down` is not wired on a `v_virtual_list`".
 - **Three states stay read-only**: over 400,000 characters (the read is truncated, so
   saving would destroy the tail), a folder on another machine (`writeTextFile` is
   local only), and a file with a NUL byte.
@@ -172,6 +195,12 @@ its own `config.json`. No network.
 - Select a folder with files in it, press `d`: the dialog says "Delete this folder?"
   and the whole subtree goes.
 - Open a file, press `d`: the preview closes and the tree is back, without the row.
+- `Ctrl`+click three rows: each keeps a tint and the footer reads `3 selected`.
+  Press `d`: the dialog says `Delete N items?` and lists them; confirm, and all three
+  are in the Recycle Bin.
+- `Ctrl`+`A` selects every visible row; `Esc` clears it; a plain click clears it too.
+- Right-click a marked row: the menu's item reads `Delete N items…` and deletes the
+  selection, not just the row under the pointer.
 - Open a file in `docs/`, then press `n`: the dialog says `In docs`, and creating
   lands there. The panel leaves the editor and shows the tree again.
 - Open a file, type in it, then press `n` or click the header's `+`: the toast says

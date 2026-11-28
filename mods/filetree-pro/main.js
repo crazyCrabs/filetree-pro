@@ -414,7 +414,7 @@ export default class FileTree extends View {
     const key = JSON.stringify([root, on]), s = this.saved.get(key);
     this.ctx = { key, root, on }; this.root = root; this.on = on;
     this.entries = new Map(); this.folders = new Set(s?.folders); this.pending = new Set();
-    this.cursor = s?.cursor ?? ""; this.git = emptyGit(); this.index = null; this.hits = null;
+    this.cursor = s?.cursor ?? ""; this.marks = new Set(); this.anchor = this.cursor; this.pressMods = {}; this.git = emptyGit(); this.index = null; this.hits = null;
     this.sizes = new Map(); this.sizing = new Set(); this.error = null; this.limited = false;
     this.loading = false; this.again = false; this.watched = null; this.scrollTo = this.cursor || null;
     if (this.query) { this.query = ""; this.input?.set_value(""); }
@@ -875,35 +875,60 @@ export default class FileTree extends View {
   openMenu(rel, dir, link) {
     const abs = join(this.root, rel);
     const local = !this.on;
+    // Right-clicking inside a multi-selection acts on the whole selection; outside it,
+    // on the row under the pointer. That is what a file manager does, and it is the
+    // only way to delete several from the menu.
+    const inMarks = this.marks.has(rel);
+    const byRel = new Map(this.rows().map((r) => [r.rel, r]));
+    const items = inMarks
+      ? [...this.marks].map((p) => ({ rel: p, dir: Boolean(byRel.get(p)?.e?.dir), link: Boolean(byRel.get(p)?.e?.link) }))
+      : [{ rel, dir: Boolean(dir), link: Boolean(link) }];
     const rows = (dir ? 3 : 5) + (local ? 1 : 0) + 3;
-    openOverlay({ mod: MOD, kind: "popup", width: 210, height: rows * 28 + 10, props: { menu: { root: this.root, rel, abs, dir, link: Boolean(link), local, on: this.on } } });
+    openOverlay({
+      mod: MOD, kind: "popup", width: 210, height: rows * 28 + 10,
+      props: { menu: { root: this.root, rel, abs, dir, link: Boolean(link), local, on: this.on, items, many: inMarks ? items.length : 0 } },
+    });
   }
 
-  // Asks before deleting. A file open in the editor can be deleted too; its preview
-  // is closed first so the panel does not sit on a path that is gone.
-  deleteThing(rel, dir, link) {
-    if (!this.root || !rel) return;
+  // Asks before deleting. `items` is [{rel, dir, link}], so one path and many take the
+  // same route. A folder that holds another marked path is dropped: deleting the
+  // parent takes the child anyway, and asking twice for the same tree is noise.
+  deleteThing(items) {
+    if (!this.root || !items.length) return;
+    const keep = items.filter((it) => !items.some((o) => o !== it && o.dir && it.rel.startsWith(o.rel + "/")));
     openOverlay({
-      mod: MOD, kind: "dialog", width: 400, height: 200,
-      props: { confirm: { root: this.root, rel, dir: Boolean(dir), link: Boolean(link), on: this.on } },
+      mod: MOD, kind: "dialog", width: 420, height: keep.length > 1 ? 260 : 200,
+      props: { confirm: { root: this.root, on: this.on, items: keep } },
     });
+  }
+
+  // Delete what is marked, or the cursor when nothing is.
+  deleteSelected() {
+    const rows = new Map(this.rows().map((r) => [r.rel, r]));
+    const items = this.targets().map((rel) => {
+      const r = rows.get(rel);
+      return { rel, dir: Boolean(r?.e?.dir), link: Boolean(r?.e?.link) };
+    });
+    this.deleteThing(items);
   }
 
   // Drops a deleted path from what the tree holds in memory, so the row goes at once
   // instead of waiting for the next refresh. A folder takes its whole subtree, and an
   // open preview of it is closed first.
-  forget(rel, cx) {
-    const under = (p) => p === rel || p.startsWith(rel + "/");
-    this.entries.forEach((list, dir) => {
+  forget(rels, cx) {
+    const list = Array.isArray(rels) ? rels : [rels];
+    const under = (p) => list.some((rel) => p === rel || p.startsWith(rel + "/"));
+    this.entries.forEach((rows, dir) => {
       if (under(dir)) this.entries.delete(dir);
-      else if (list.some((e) => under(dir ? `${dir}/${e.name}` : e.name))) {
-        this.entries.set(dir, list.filter((e) => !under(dir ? `${dir}/${e.name}` : e.name)));
+      else if (rows.some((e) => under(dir ? `${dir}/${e.name}` : e.name))) {
+        this.entries.set(dir, rows.filter((e) => !under(dir ? `${dir}/${e.name}` : e.name)));
       }
     });
     for (const d of [...this.folders]) if (under(d)) this.folders.delete(d);
     for (const d of [...this.sizes.keys()]) if (under(d)) this.sizes.delete(d);
+    for (const m of [...this.marks]) if (under(m)) this.marks.delete(m);
     if (this.file && under(this.file)) this.closePreview();
-    if (this.cursor && under(this.cursor)) this.cursor = dirOf(rel);
+    if (this.cursor && under(this.cursor)) this.cursor = dirOf(list[0]);
     this.refresh(cx);
   }
 
@@ -933,25 +958,73 @@ export default class FileTree extends View {
 
   // A virtual list's rows can't hold handlers, so the list reports the row and
   // a second press on the same row within 450 ms is the double-click.
-  press(rel, cx) {
+  //
+  // `mods` is the modifiers held when the press landed, captured by the list's own
+  // on_mouse_down because on_item_click does not carry them. Ctrl (or Cmd) toggles one
+  // row, Shift takes the range from the anchor, a plain press clears the set.
+  press(rel, cx, mods = {}) {
     const r = this.rows().find((x) => x.rel === rel);
     if (!r) return;
     const now = Date.now(), double = this.lastPress?.rel === rel && now - this.lastPress.at < 450;
     this.lastPress = double ? null : { rel, at: now };
     this.handle.focus();
-    this.cursor = rel;
+
+    const toggle = Boolean(mods.control || mods.platform);
+    const range = Boolean(mods.shift) && !toggle;
+    if (toggle) {
+      // Ctrl+Click adds or removes one row and keeps the anchor where it was.
+      if (this.marks.has(rel)) this.marks.delete(rel); else this.marks.add(rel);
+      this.cursor = rel;
+      if (!this.marks.size) this.anchor = rel;
+    } else if (range) {
+      // Shift+Click takes everything between the anchor and here, in the order the
+      // list shows it, so a range across a collapsed folder is exactly what is on screen.
+      const all = this.rows().map((x) => x.rel);
+      const to = all.indexOf(rel);
+      const from = all.indexOf(this.anchor ?? rel);
+      if (from >= 0 && to >= 0) {
+        this.marks = new Set(all.slice(Math.min(from, to), Math.max(from, to) + 1));
+        this.cursor = rel;
+      }
+    } else {
+      // A plain click clears the set; the cursor alone is then the selection.
+      this.marks = new Set();
+      this.anchor = rel;
+      this.cursor = rel;
+    }
+
     if (r.flat && r.e.dir) this.revealInTree(rel, cx);
-    else if (r.e.dir) { if (this.hits) this.jump(cx); else if (!double) this.toggle(rel, cx); }
-    else if (double) this.openFile(rel, cx);
+    else if (r.e.dir) { if (this.hits) this.jump(cx); else if (!double && !toggle && !range) this.toggle(rel, cx); }
+    else if (double && !toggle && !range) this.openFile(rel, cx);
     cx.notify();
   }
 
+  // What a delete acts on: every marked row, or just the cursor. The cursor alone is
+  // the single-selection case, so one code path serves both.
+  targets() {
+    if (this.marks.size) return [...this.marks];
+    return this.cursor ? [this.cursor] : [];
+  }
+
   // ── keyboard ─────────────────────────────────────────────────────────────────────────
-  move(rows, delta) {
+  // `extend` (Shift) grows the marked set from the anchor instead of moving the cursor
+  // alone, so Shift+arrow and Shift+Click mean the same thing.
+  move(rows, delta, extend = false) {
     if (!rows.length) return;
     const at = rows.findIndex((r) => r.rel === this.cursor);
     const next = Math.max(0, Math.min(rows.length - 1, at < 0 ? (delta > 0 ? 0 : rows.length - 1) : at + delta));
+    // Shift+arrow ranges from the anchor, which is where the last plain move landed.
+    // Without an anchor yet, the row the cursor is on becomes one.
+    const anchorRel = this.anchor ?? this.cursor ?? rows[next].rel;
     this.cursor = rows[next].rel;
+    if (extend) {
+      const all = rows.map((r) => r.rel);
+      const to = next, from = all.indexOf(anchorRel);
+      if (from >= 0) this.marks = new Set(all.slice(Math.min(from, to), Math.max(from, to) + 1));
+    } else {
+      this.marks = new Set();
+      this.anchor = this.cursor;
+    }
     this.scroll.scroll_to_item(next);
   }
 
@@ -1005,25 +1078,27 @@ export default class FileTree extends View {
       else if (k === "n") this.newThing(shift ? "folder" : "file", cx);
       // Deleting the file being read is a real thing to want; the confirm dialog is
       // the guard, so it does not need the tree on screen.
-      else if (k === "d") this.deleteThing(this.file, false, false);
+      else if (k === "d") this.deleteThing([{ rel: this.file, dir: false, link: false }]);
       else if (k === "o" && !this.on) openExternal(join(this.root, this.file)).catch(() => {});
       else if (k === "e" && this.base !== null) this.edit(cx);
       else if (k === "r" && this.base !== null) this.show(this.file, cx);
       else return;
       cx.stop_propagation(); cx.notify(); return;
     }
-    if (k === "up" || k === "k") this.move(rows, -1);
-    else if (k === "down" || k === "j") this.move(rows, 1);
-    else if (k === "pageup") this.move(rows, -10);
-    else if (k === "pagedown") this.move(rows, 10);
-    else if (k === "home") this.move(rows, -rows.length);
-    else if (k === "end") this.move(rows, rows.length);
+    if (k === "up" || k === "k") this.move(rows, -1, shift);
+    else if (k === "down" || k === "j") this.move(rows, 1, shift);
+    else if (k === "pageup") this.move(rows, -10, shift);
+    else if (k === "pagedown") this.move(rows, 10, shift);
+    else if (k === "home") this.move(rows, -rows.length, shift);
+    else if (k === "end") this.move(rows, rows.length, shift);
     else if (k === "/") { this.input.focus(); }
     else if (k === ".") { this.showHidden = !this.showHidden; this.savePrefs(); }
-    else if (k === "escape") { if (this.query) this.clearSearch(cx); else this.cursor = ""; }
+    else if (k === "escape") { if (this.query) this.clearSearch(cx); else if (this.marks.size) this.marks = new Set(); else this.cursor = ""; }
+    // Select all in the list, the way a file manager does.
+    else if (k === "a" && ctrl) { this.marks = new Set(rows.map((r) => r.rel)); if (this.cursor) this.anchor = this.cursor; }
     else if (/^[1-9]$/.test(k) && VIEWS[Number(k) - 1]) this.setView(VIEWS[Number(k) - 1][0], cx);
     else if (k === "n") { this.newThing(shift ? "folder" : "file", cx); cx.stop_propagation(); return; }
-    else if (k === "d") { if (cur) this.deleteThing(cur.rel, cur.e.dir, cur.e.link); cx.stop_propagation(); return; }
+    else if (k === "d") { if (this.targets().length) this.deleteSelected(); cx.stop_propagation(); return; }
     else if (!cur) return;
     else if (cur.flat && (k === "right" || k === "l")) this.revealInTree(cur.rel, cx);
     else if (cur.flat && (k === "left" || k === "h")) return;
@@ -1054,12 +1129,13 @@ export default class FileTree extends View {
 
   // A row of Recent: a status pill, the name, then what happened to it.
   flatRow(r, t, R, now) {
-    const { rel, e } = r, tone = tones(t), selected = rel === this.cursor;
+    const { rel, e } = r, tone = tones(t), selected = rel === this.cursor, marked = this.marks.has(rel);
     const fl = this.flashOf(rel, true, now), lit = fl ? tone[fl.tone] : null;
     const pulse = (el) => el.loop("opacity", { from: 0.35, to: 1, period: 900 });
     const h = r.recent, color = h.kind === "read" ? tone.purple : h.kind === "commit" ? tone.green : tone.orange;
     return h_flex().id(`ft-${rel}`).h(ROW).flex_none().pl(8).pr(10).gap(7).items_center().rounded(R).cursor_pointer()
-      .when(selected, (el) => el.bg(t.selected)).when(!selected, (el) => el.hover((s) => s.bg(t.hover)))
+      .when(marked && !selected, (el) => el.bg(alpha(t.accent, 0.18)))
+      .when(selected, (el) => el.bg(t.selected)).when(!selected && !marked, (el) => el.hover((s) => s.bg(t.hover)))
       .when(Boolean(fl?.bright), (el) => el.bg(alpha(lit, 0.13)))
       .child(this.pill(h.kind === "read" ? "R" : h.kind === "commit" ? "C" : "W", color, R))
       .child(div().flex_none().max_w(Math.max(80, this.width * 0.5)).truncate().text_color(lit ?? t.foreground).when(Boolean(fl?.bright), pulse).child(e.name))
@@ -1080,10 +1156,13 @@ export default class FileTree extends View {
     const meta = this.showSize
       ? (e.dir ? (this.sizes.has(rel) ? formatSize(this.sizes.get(rel)) : "…") : formatSize(e.size))
       : (!e.dir && !loc && this.width > 250 ? stamp(e.mtime) : "");
-    const selected = rel === this.cursor;
+    const selected = rel === this.cursor, marked = this.marks.has(rel);
     const pulse = (el) => el.loop("opacity", { from: 0.35, to: 1, period: 900 });
     return h_flex().id(`ft-${rel}`).h(ROW).flex_none().pl(6 + depth * 14).pr(10).gap(6).items_center().rounded(R).cursor_pointer()
-      .when(selected, (el) => el.bg(t.selected)).when(!selected, (el) => el.hover((s) => s.bg(t.hover)))
+      // A marked row keeps a tint even when the cursor is elsewhere, so a multi-selection
+      // is visible as a set rather than as one row plus a count in the footer.
+      .when(marked && !selected, (el) => el.bg(alpha(t.accent, 0.18)))
+      .when(selected, (el) => el.bg(t.selected)).when(!selected && !marked, (el) => el.hover((s) => s.bg(t.hover)))
       .when(Boolean(fl?.bright), (el) => el.bg(alpha(lit, 0.13)))
       .child(e.dir ? svg(ICON(`chevron-${open ? "down" : "right"}`)).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
       .child(image(fileIcon(rel, e.dir, open, settings().dark !== false)).size(16).flex_none().when(Boolean(fl?.bright), pulse))
@@ -1137,8 +1216,10 @@ export default class FileTree extends View {
     if (!this.cursor && !c) return null;
     const color = c ? (c.state === "failed" ? tone.red : tone[c.tone] ?? t.accent) : null;
     const hash = c?.state === "done" ? c.detail.split(" ")[0] : "";
+    const n = this.marks.size;
     return h_flex().h(24).flex_none().px(10).gap(8).items_center().text_size(11).border_t(1).border_color(t.border)
-      .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(this.cursor ? this.cursor : ""))
+      // With several marked, the count is the useful thing; the path alone would hide it.
+      .child(div().flex_1().min_w(0).truncate().text_color(n ? t.accent : t.dim).child(n > 1 ? `${n} selected` : this.cursor ? this.cursor : ""))
       .when(Boolean(c), (el) => el.child(h_flex().flex_none().gap(4).items_center().text_color(color)
         .child(div().when(c.state === "running", (d) => d.font_semibold().loop("opacity", { from: 0.4, to: 1, period: 1000 })).child(c.state === "running" ? `${c.label}…` : c.state === "done" ? `✓ ${c.label}` : c.label))
         .when(Boolean(hash), (d) => d.child(div().text_color(t.dim).child(hash)))));
@@ -1226,7 +1307,9 @@ export default class FileTree extends View {
   // { root, rel, dir, link, on } and does one thing. Esc cancels; Enter confirms.
   initConfirm(cx) {
     const p = props().confirm;
-    this.cfd = { root: p.root ?? "", rel: p.rel ?? "", dir: Boolean(p.dir), link: Boolean(p.link), on: p.on ?? null };
+    // `items` is the list form; a single {rel, dir} is accepted so an old caller still works.
+    const items = Array.isArray(p.items) ? p.items : [{ rel: p.rel, dir: p.dir, link: p.link }];
+    this.cfd = { root: p.root ?? "", on: p.on ?? null, items: items.map((it) => ({ rel: it.rel, dir: Boolean(it.dir), link: Boolean(it.link) })) };
     this.cfdHandle = cx.focus_handle();
     this.cfdHandle.focus();
     this.cfdError = null;
@@ -1236,19 +1319,31 @@ export default class FileTree extends View {
   // Deletes the confirmed path, then tells the panel to drop it from the tree.
   remove(cx) {
     if (this.cfdBusy) return;
-    const d = this.cfd, abs = join(d.root, d.rel);
+    const d = this.cfd;
     this.cfdBusy = true;
     cx.spawn(async (cx) => {
-      try {
-        await removePath(abs, d.on, d.dir, d.link);
-        closeOverlay(props().overlay);
-        notify({ title: d.dir ? "Folder deleted" : "File deleted", body: d.rel, level: "info", timeout: 1800 });
-        setShared(`${NAME}.deleted`, { root: d.root, rel: d.rel, n: Date.now() });
-      } catch (e) {
-        this.cfdBusy = false;
-        this.cfdError = String(e?.message ?? e);
-        cx.notify();
+      // One failure must not stop the rest: report what did not go, keep the ones that did.
+      const failed = [];
+      for (const it of d.items) {
+        try { await removePath(join(d.root, it.rel), d.on, it.dir, it.link); }
+        catch (e) { failed.push(`${it.rel}: ${String(e?.message ?? e)}`); }
       }
+      const done = d.items.length - failed.length;
+      if (failed.length) {
+        this.cfdBusy = false;
+        this.cfdError = failed.join(" · ");
+        if (done) setShared(`${NAME}.deleted`, { root: d.root, rels: d.items.filter((it) => !failed.some((f) => f.startsWith(it.rel + ":"))).map((it) => it.rel), n: Date.now() });
+        cx.notify();
+        return;
+      }
+      closeOverlay(props().overlay);
+      const one = d.items[0];
+      notify({
+        title: d.items.length === 1 ? (one.dir ? "Folder deleted" : "File deleted") : `${done} deleted`,
+        body: d.items.length === 1 ? one.rel : d.items.slice(0, 3).map((it) => it.rel).join(", ") + (d.items.length > 3 ? ` and ${d.items.length - 3} more` : ""),
+        level: "info", timeout: 1800,
+      });
+      setShared(`${NAME}.deleted`, { root: d.root, rels: d.items.map((it) => it.rel), n: Date.now() });
     });
   }
 
@@ -1258,8 +1353,14 @@ export default class FileTree extends View {
       .border_color(primary ? t.ansi1 : t.input).bg(primary ? t.ansi1 : t.raised)
       .text_color(primary ? t.background : t.foreground).text_size(12.5).font_medium().cursor_pointer()
       .hover((s) => s.opacity(0.88)).on_click((_e, cx) => act(cx)).child(text);
-    const what = d.dir ? "folder" : "file";
-    const where = d.on ? "It will be removed for good: this folder is on another machine." : "It goes to the Recycle Bin, so it can be restored.";
+    const many = d.items.length > 1;
+    const one = d.items[0] ?? { rel: "", dir: false };
+    const what = many ? `${d.items.length} items` : one.dir ? "folder" : "file";
+    const where = d.on ? "They will be removed for good: this folder is on another machine." : "They go to the Recycle Bin, so they can be restored.";
+    // Three names then a count: enough to see what is about to go without a scroll.
+    const list = many
+      ? d.items.slice(0, 3).map((it) => it.rel).join("\n") + (d.items.length > 3 ? `\n… and ${d.items.length - 3} more` : "")
+      : one.rel;
     return v_flex().id("ft-del").size_full().min_h(0).p(18).gap(0).rounded(R).bg(t.popover).text_color(t.foreground)
       .track_focus(this.cfdHandle)
       .on_key_down((e, cx) => {
@@ -1267,14 +1368,14 @@ export default class FileTree extends View {
         else if (e.key === "enter") { this.remove(cx); cx.stop_propagation(); }
       })
       .child(h_flex().items_center().pb(14)
-        .child(div().flex_1().text_size(15).font_semibold().child(`Delete this ${what}?`))
+        .child(div().flex_1().text_size(15).font_semibold().child(many ? `Delete ${d.items.length} items?` : `Delete this ${what}?`))
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
-      .child(div().pb(4).text_size(12.5).text_color(t.foreground).child(d.rel))
+      .child(div().pb(4).text_size(12.5).text_color(t.foreground).whitespace_normal().child(list))
       .child(div().pb(14).text_size(11.5).text_color(t.dim).child(where))
       .child(div().when(Boolean(this.cfdError), (el) => el.pb(10).text_size(11.5).text_color(t.ansi1).child(this.cfdError)))
       .child(h_flex().gap(8).justify_end()
         .child(button("ft-del-cancel", "Cancel", false, () => closeOverlay(props().overlay)))
-        .child(button("ft-del-ok", `Delete ${what}`, true, (cx) => this.remove(cx))));
+        .child(button("ft-del-ok", many ? `Delete ${d.items.length} items` : `Delete ${what}`, true, (cx) => this.remove(cx))));
   }
 
   renderMenu(cx) {
@@ -1291,7 +1392,7 @@ export default class FileTree extends View {
     items.push(item("m-rel", "Copy relative path", (cx) => copy(cx, m.rel)));
     items.push(item("m-abs", "Copy absolute path", (cx) => copy(cx, m.abs)));
     items.push(item("m-send", "Send to agent", (cx) => sendToAgent(cx, m.abs)));
-    items.push(item("m-delete", "Delete…", () => openOverlay({ mod: MOD, kind: "dialog", width: 400, height: 200, props: { confirm: { root: m.root, rel: m.rel, dir: m.dir, link: m.link, on: m.on } } })));
+    items.push(item("m-delete", m.many ? `Delete ${m.many} items…` : "Delete…", () => openOverlay({ mod: MOD, kind: "dialog", width: m.many ? 420 : 400, height: m.many ? 260 : 200, props: { confirm: { root: m.root, on: m.on, items: m.items } } })));
     return v_flex().id("ft-menu").size_full().p(5).gap(0).bg(t.popover ?? t.surface).text_color(t.foreground).children(items);
   }
 
@@ -1319,7 +1420,7 @@ export default class FileTree extends View {
     const gone = shared(`${NAME}.deleted`);
     if (gone && gone.n !== this.seenDeleted) {
       this.seenDeleted = gone.n;
-      if (gone.root === this.root) this.forget(gone.rel, cx);
+      if (gone.root === this.root) this.forget(gone.rels ?? gone.rel, cx);
     }
     const t = theme(), look = frameLook(), R = look.radius, now = Date.now();
     const rows = this.file ? [] : this.rows();
@@ -1344,7 +1445,7 @@ export default class FileTree extends View {
         .when(!this.on, (el) => el.child(btn("ft-ext", "↗", "Open in default app (o)", false, () => openExternal(join(this.root, this.file)).catch(() => {}))))
         .child(btn("ft-copy", "⧉", "Copy path", false, (cx) => copy(cx, this.file)))
         .child(btn("ft-send", "@", "Send to agent", false, (cx) => sendToAgent(cx, join(this.root, this.file)))
-        .child(btn("ft-del", "⌫", "Delete this file (d)", false, () => this.deleteThing(this.file, false, false)))))
+        .child(btn("ft-del", "⌫", "Delete this file (d)", false, () => this.deleteThing([{ rel: this.file, dir: false, link: false }])))))
       .when(!this.file, (el) => el.child(h_flex().flex_none().gap(2).items_center().children(VIEWS.map(([id, label, icon], i) => {
         const on = this.view === id;
         return h_flex().id(`ft-tab-${id}`).h(22).px(7).gap(5).flex_none().items_center().rounded(R).cursor_pointer().text_size(11.5)
@@ -1368,6 +1469,9 @@ export default class FileTree extends View {
 
     const root = v_flex().id(NAME).size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
+      // A click anywhere in the panel that no row claims (the summary, the gaps) still
+      // puts the keyboard here, so `d` / `n` work without pressing a row first.
+      .on_mouse_down("left", (_e, cx) => { this.handle.focus(); cx.notify(); })
       .on_size_change((size, cx) => { if (Math.abs(size.width - this.width) > 4) { this.width = size.width; cx.notify(); } })
       .child(header);
 
@@ -1391,12 +1495,16 @@ export default class FileTree extends View {
           .when(Boolean(this.query), (el) => el.child(div().id("ft-clear").flex_none().text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => this.clearSearch(cx)).child("×"))))
         .children(tools))
       .child(div().flex_1().min_h(0).relative().px(4)
+        // on_item_click reports only (key, cx), and on_mouse_down is not wired on a
+        // virtual list, so the modifiers are taken on the wrapper: a press always
+        // precedes the click on the same row.
+        .on_mouse_down("left", (e, _cx) => { this.pressMods = e.modifiers ?? {}; })
         .child(v_virtual_list("ft-rows", rows.length, ROW, (i) => rows[i]?.rel ?? String(i), (range) => {
           const shown = rows.slice(range.start, range.end);
           this.visible = shown.filter((r) => !r.flat && r.e?.dir).map((r) => r.rel);
           return shown.map((r) => this.row(r, t, R, now));
         }).track_scroll(this.scroll).size_full()
-          .on_item_click((rel, cx) => this.press(rel, cx))
+          .on_item_click((rel, cx) => this.press(rel, cx, this.pressMods))
           .on_item_secondary_click((rel, _e, cx) => { const r = this.rows().find((x) => x.rel === rel); if (!r) return; this.cursor = rel; this.openMenu(rel, r.e.dir, r.e.link); cx.notify(); }))
         .child(Scrollbar.vertical("ft-rows").viewport_from_layout().absolute().inset_0())
         .when(Boolean(note), (el) => el.child(div().absolute().top(4).left(0).right(0).px(10).text_size(12).text_color(t.dim).child(note))))

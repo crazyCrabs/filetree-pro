@@ -51,10 +51,12 @@ three-way merge has something to work with:
 2. `initDialog()`, `create()`, `renderDialog()` — one block before `renderMenu()`
 3. `initConfirm()`, `remove()`, `renderConfirm()` — the delete dialog, after `renderDialog()`
 4. `save()`, `edit()` — inside the preview section
-5. `newThing()`, `deleteThing()`, `forget()`, `revealCreated()` — next to `openMenu()` / `revealInTree()`
+5. `newThing()`, `deleteThing()`, `deleteSelected()`, `targets()`, `forget()`, `revealCreated()` — next to `openMenu()` / `revealInTree()`
 6. key branches — `n` (tree **and** with a file open), `d`, `e`, `r`, `Ctrl+S`
 7. header buttons — `+`, `Source`, `Save`, `✎`, `↺`, `⌫`
 8. the `created` / `deleted` blocks in `render()` and one `nextCommand()` loop in `init()`
+9. multi-select — `this.marks` / `this.anchor` / `pressMods`, the modifier capture on
+   the list **wrapper**, `move(..., extend)`, and the tint in `row()` / `flatRow()`
 
 To merge:
 
