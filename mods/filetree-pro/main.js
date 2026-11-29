@@ -326,6 +326,13 @@ function parseNumstat(stdout, git) {
 // per frame: `laneOf` walks the commits newest-first and keeps a table of which sha each
 // lane is waiting for.
 const LANE_W = 12, NODE_R = 3.4;
+// How many commits the history reads at a time, and how many more each scroll-to-end asks
+// for. `herdr-git-graph` uses 300; the extra commit past the page is what says there is
+// another page, so no second call is needed to know.
+const LOG_PAGE = 300;
+// A ref pill's text is cut here, not at the row's width: three branches on one commit
+// should stay three readable pills rather than one eating the subject.
+const REF_MAX = 22;
 
 // Colors cycle so two neighbours never read alike. Indexed by lane, not by branch: a
 // lane is a column on screen, and the same column should keep its colour down the page.
@@ -377,6 +384,45 @@ function buildGraph(commits) {
 
 // A commit's parents, as a set, from `%p` (space-separated short shas).
 const parentsOf = (p) => (p ? p.trim().split(" ").filter(Boolean) : []);
+
+// `%D` as refs: "HEAD -> refs/heads/main, refs/tags/v1, refs/remotes/origin/main".
+// Git writes full ref names with `--decorate=full`, which is what makes the prefixes
+// unambiguous; a plain `%D` gives bare names that cannot be told from each other.
+function parseRefs(text) {
+  const out = [];
+  for (let name of text ? text.split(", ") : []) {
+    const head = name.startsWith("HEAD -> ");
+    if (head) name = name.slice(8);
+    if (name === "HEAD") out.push({ kind: "detached", name: "HEAD" });
+    else if (name.startsWith("refs/heads/")) out.push({ kind: "branch", name: name.slice(11), head });
+    else if (name.startsWith("tag: refs/tags/")) out.push({ kind: "tag", name: name.slice(15) });
+    else if (name.startsWith("refs/remotes/") && !name.endsWith("/HEAD")) out.push({ kind: "remote", name: name.slice(13) });
+  }
+  return out;
+}
+
+// The pills a commit's row draws, in reading order: the checked-out branch first, then
+// branches, then tags, then remotes that are not already riding on a branch of the same
+// name. A remote whose name ends in a local branch's name is folded into that branch's
+// pill, the way Git Graph shows `main origin/main`, so a pushed branch is one pill.
+function refPills(refs) {
+  const pills = [], paired = new Set();
+  for (const r of refs) {
+    if (r.kind === "detached") pills.push({ kind: "detached", text: "HEAD", head: true });
+    else if (r.kind === "branch") pills.push({ kind: "branch", name: r.name, text: r.name, head: r.head });
+  }
+  for (const r of refs) {
+    if (r.kind !== "remote") continue;
+    const slash = r.name.indexOf("/"), short = slash < 0 ? r.name : r.name.slice(slash + 1);
+    const host = pills.find((p) => p.kind === "branch" && p.name === short);
+    if (host && !paired.has(r.name)) { paired.add(r.name); host.remote = r.name; }
+    else pills.push({ kind: "remote", name: r.name, text: r.name, head: false });
+  }
+  for (const r of refs) if (r.kind === "tag") pills.push({ kind: "tag", name: r.name, text: r.name, head: false });
+  // What is checked out comes first, whatever order git printed.
+  pills.sort((a, b) => Number(Boolean(b.head)) - Number(Boolean(a.head)));
+  return pills;
+}
 
 // The lane a row sits on, in pixels from the graph's left edge.
 const laneX = (lane) => lane * LANE_W + LANE_W / 2;
@@ -527,6 +573,11 @@ export default class FileTree extends View {
     // leaves. `height` is the panel's own height, recorded from layout because a drag has
     // to start from the height on screen rather than a guess.
     this.diffH = 0; this.diffDrag = null; this.height = 0;
+    // The history's page size and its scope. `logScope.all` reads every branch and tag,
+    // `remotes` adds the remote-tracking branches; both persist, because wanting all
+    // branches is not a per-session mood.
+    this.logLimit = LOG_PAGE; this.moreAsked = 0;
+    this.logScope = { all: Boolean(prefs.logAll), remotes: Boolean(prefs.logRemotes) };
     this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0;
     this.input = InputState.new({ placeholder: "Filter files" });
     this.input.on("change", (_e, cx) => this.search(this.input.value(), cx));
@@ -566,7 +617,7 @@ export default class FileTree extends View {
   }
 
   savePrefs() {
-    try { localStorage.setItem("prefs", JSON.stringify({ showHidden: this.showHidden, showSize: this.showSize, view: this.view })); } catch {}
+    try { localStorage.setItem("prefs", JSON.stringify({ showHidden: this.showHidden, showSize: this.showSize, view: this.view, logAll: this.logScope?.all ?? false, logRemotes: this.logScope?.remotes ?? false })); } catch {}
   }
 
   setView(view, cx) {
@@ -849,20 +900,41 @@ export default class FileTree extends View {
     // One commit opened: the History fold holds its files instead of the log, so its own
     // header is the way back, and the working tree stays below it.
     const hist = commit ? (commit.files ?? []).filter((f) => !q || f.rel.toLowerCase().includes(q)) : log;
+    // The fold's title carries the scope: a 20px button's on-state is easy to miss, and
+    // the header is where the consequence (what these rows are) is read.
+    const scopeNote = !commit && this.logScope?.all ? (this.logScope.remotes ? "all +remotes" : "all") : "";
     out.push({
       key: "fold:history", fold: "history", e: { name: "", dir: false },
       count: commit ? (commit.files ? hist.length : null) : log?.length ?? null,
       title: commit ? `Commit ${commit.sha.slice(0, 7)}` : "History",
+      scope: scopeNote,
     });
     if (!this.folded.history && hist) {
       if (commit) {
         for (const f of hist) out.push({ key: `cf:${f.rel}`, rel: f.rel, letter: f.letter, add: f.add, del: f.del, commitFile: true, e: { name: baseOf(f.rel), dir: false } });
       } else {
+        // The working tree as a pseudo-commit on top of HEAD, the way Git Graph draws it:
+        // one dashed row saying the changes hang off this commit, not off nothing.
+        const dirty = (this.git.xy?.size ?? 0);
+        if (dirty && !q) {
+          const head = hist[0]?.sha ?? "";
+          out.push({
+            key: "c:*", rel: "*", at: -1, dirty: true,
+            commit: { sha: "*", parents: head ? [head] : [], uncommitted: true, dashed: true,
+              subject: `Uncommitted changes (${dirty})`, author: "", when: "", refs: [] },
+            e: { name: "Uncommitted changes", dir: false },
+          });
+        }
         for (const [i, c] of hist.entries()) {
           if (q && !`${c.subject} ${c.sha} ${c.author}`.toLowerCase().includes(q)) continue;
           out.push({ key: `c:${c.sha}`, rel: c.sha, commit: c, at: i, e: { name: c.subject, dir: false } });
         }
       }
+    }
+    // More commits, if the last read filled its page. A row rather than a button above the
+    // list: it sits where the reading stops, which is where the next page is wanted.
+    if (!commit && !this.folded.history && !q && this.chg.hasMore) {
+      out.push({ key: "log:more", more: true, e: { name: "", dir: false } });
     }
     // The working tree's own groups (Conflicts / Staged / Changes) stay inside this fold.
     const all = changeRows(this.git);
@@ -1033,24 +1105,45 @@ export default class FileTree extends View {
   }
 
   // The history: `git log` for the branch, one row per commit, newest first.
+  // The history, one page at a time.
+  //
+  // `--branches --tags` are always read: an unmerged branch is exactly what a graph is
+  // for, and reading only HEAD is a commit list. Remotes are a toggle because a busy
+  // remote can double the list. `--all` is deliberately not used, because it also walks
+  // private refs of other tools (refs/t3/checkpoints/*) and those show as orphan rows.
+  //
+  // `-n limit + 1`: the commit past the page is how `hasMore` is known without a second
+  // call. `%D` is NUL-free and comma-space separated, so it survives the unit separator.
   readLog(cx) {
     if (!this.root) return;
-    const ctx = this.ctx;
+    const ctx = this.ctx, limit = this.logLimit ?? LOG_PAGE, scope = this.logScope ?? { all: false, remotes: false };
     cx.spawn(async (cx) => {
       try {
-        // `%p` gives the parents, which is what the lanes need; `%an`/`%ar`/`%s` are the
-        // row's text. `\x1f` so a subject with spaces or tabs stays one field.
-        const r = await exec("git", [...READ, "log", "--pretty=%h%x1f%p%x1f%an%x1f%ar%x1f%s", "-n", "200"], { cwd: ctx.root, on: ctx.on });
+        const args = ["log", "--date-order", "--decorate=full",
+          ...(scope.all ? ["--branches", "--tags", ...(scope.remotes ? ["--remotes"] : [])] : []),
+          "--pretty=%h%x1f%p%x1f%an%x1f%ar%x1f%s%x1f%D", "-n", String(limit + 1)];
+        const r = await exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
         if (!this.current(ctx)) return;
-        const commits = r.code === 0 ? r.stdout.split("\n").filter(Boolean).map((line) => {
-          const [sha, parents, author, when, subject] = line.split("\x1f");
-          return { sha, parents: parentsOf(parents), author, when, subject };
+        const rows = r.code === 0 ? r.stdout.split("\n").filter(Boolean).map((line) => {
+          const [sha, parents, author, when, subject, refs] = line.split("\x1f");
+          return { sha, parents: parentsOf(parents), author, when, subject, refs: parseRefs(refs) };
         }) : [];
         if (!this.current(ctx)) return;
-        this.chg = { ...this.chg, log: commits, graph: commits.length ? buildGraph(commits) : null, logAt: Date.now(), error: r.code === 0 ? null : (r.stderr || "").trim() };
+        const hasMore = rows.length > limit;
+        const commits = hasMore ? rows.slice(0, limit) : rows;
+        this.chg = { ...this.chg, log: commits, hasMore, graph: commits.length ? buildGraph(commits) : null, logAt: Date.now(), error: r.code === 0 ? null : (r.stderr || "").trim() };
       } catch (e) { if (this.current(ctx)) this.chg = { ...this.chg, error: String(e?.message ?? e) }; }
       finally { if (this.current(ctx)) cx.notify(); }
     });
+  }
+
+  // The next page: the limit grows and the log is read again. `moreAsked` is set before the
+  // read so a scroll that keeps landing on the last row asks once, not once per frame.
+  loadMoreLog(cx) {
+    if (!this.chg.hasMore || this.moreAsked === (this.logLimit ?? LOG_PAGE)) return;
+    this.moreAsked = this.logLimit ?? LOG_PAGE;
+    this.logLimit = (this.logLimit ?? LOG_PAGE) + LOG_PAGE;
+    this.readLog(cx);
   }
 
   // One commit's files and their diff, in the same list the working tree uses.
@@ -1498,6 +1591,17 @@ export default class FileTree extends View {
     // A fold's header is a control: pressing it folds or unfolds its rows and leaves the
     // selection alone, so the file under the cursor stays the file the keys act on.
     if (r?.fold) { this.folded = { ...this.folded, [r.fold]: !this.folded[r.fold] }; cx.notify(); return; }
+    // The next page is a control, like a fold: pressing it loads, it does not select.
+    if (r?.more) { this.loadMoreLog(cx); return; }
+    // The uncommitted row is not a commit: it opens the working tree's own fold rather
+    // than a second list of the same files.
+    if (r?.dirty) {
+      this.chg = { ...this.chg, commit: null };
+      this.folded = { ...this.folded, work: false };
+      const first = this.rows().find((x) => x.rel && !x.header && !x.fold && !x.commit && !x.dirty && !x.more);
+      if (first) { this.cursor = first.key ?? first.rel; this.scrollTo = first.rel; }
+      cx.notify(); return;
+    }
     // A section header is a label, not a row: pressing it clears the set instead of
     // selecting something that cannot be staged or deleted.
     if (!r || r.header) { this.marks = new Set(); this.cursor = ""; cx.notify(); return; }
@@ -1676,6 +1780,13 @@ export default class FileTree extends View {
       cx.stop_propagation(); return;
     }
     else if (this.view === "changes" && k === "r") { this.readChanges(cx); cx.stop_propagation(); return; }
+    // The history's scope, the same two toggles as the buttons. Plain `a` is free here;
+    // `Ctrl+A` stays select-all.
+    else if (this.view === "changes" && k === "a" && !ctrl) {
+      this.setLogScope(shift ? { all: this.logScope.all, remotes: this.logScope.all ? !this.logScope.remotes : false }
+        : { all: !this.logScope.all, remotes: this.logScope.all ? false : this.logScope.remotes }, cx);
+      cx.stop_propagation(); return;
+    }
     else if (this.view === "changes" && k === "enter") { if (cur && !cur.header) this.openFile(cur.rel, cx); cx.stop_propagation(); return; }
     else if (k === "n") { this.newThing(shift ? "folder" : "file", cx); cx.stop_propagation(); return; }
     else if (k === "d") { if (this.targets().length) this.deleteSelected(); cx.stop_propagation(); return; }
@@ -1692,6 +1803,27 @@ export default class FileTree extends View {
   }
 
   // ── drawing ──────────────────────────────────────────────────────────────────────────
+  // A text toggle for the history's scope. Same box as `button()` but wider, because two
+  // words carry meaning that a glyph cannot, and with the on-state filled rather than only
+  // recoloured: at 20px a colour change alone is easy to miss.
+  scopeBtn(id, label, tip, on, onClick, t, R) {
+    return div().id(id).h(20).px(5).flex_none().flex().items_center().justify_center().rounded(R).cursor_pointer()
+      .text_size(11).text_color(on ? t.foreground : t.dim).when(on, (el) => el.bg(t.raised))
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { onClick(cx); cx.notify(); })
+      .child(label);
+  }
+
+  // The scope changed: the page restarts, because page 2 of the old scope means nothing in
+  // the new one, and the log is read again.
+  setLogScope(next, cx) {
+    this.logScope = next; this.logLimit = LOG_PAGE; this.moreAsked = 0;
+    this.savePrefs();
+    if (this.view === "changes") this.readLog(cx);
+    cx.notify();
+  }
+
   button(id, label, tip, on, onClick, t, R) {
     return div().id(id).h(20).min_w(20).px(4).flex_none().flex().items_center().justify_center().rounded(R).cursor_pointer()
       .text_size(12).text_color(on ? t.foreground : t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
@@ -1710,8 +1842,19 @@ export default class FileTree extends View {
       .child(svg(ICON(folded ? "chevron-right" : "chevron-down")).size(11).flex_none().text_color(t.dim))
       .child(div().flex_none().font_semibold().text_color(t.foreground).child(r.title ?? (r.fold === "history" ? "History" : "Working tree")))
       .when(r.count !== null, (el) => el.child(div().flex_none().text_color(t.dim).child(String(r.count))))
+      .when(Boolean(r.scope), (el) => el.child(div().flex_none().text_size(10).text_color(t.accent).child(r.scope)))
       .child(div().flex_1())
       .when(folded, (el) => el.child(div().flex_none().text_color(t.dim).child("folded")));
+  }
+
+  // The end of a page: pressing it reads the next one. It sits at the bottom of the
+  // history, so it is also where a scroll-to-end lands.
+  moreRow(t, R) {
+    const busy = this.chg.loadingMore;
+    return h_flex().id("ft-log-more").h(24).flex_none().px(8).gap(6).items_center().rounded(R).cursor_pointer().text_size(11)
+      .text_color(busy ? t.dim : t.accent).hover((s) => s.bg(t.hover))
+      .child(svg(ICON("chevron-down")).size(11).flex_none())
+      .child(div().child(busy ? "Loading more commits…" : `Load ${LOG_PAGE} more commits`));
   }
 
   // A section label in the Changes view: the group's name, how many files, and the
@@ -1748,18 +1891,45 @@ export default class FileTree extends View {
   // A commit in the log: the short sha, the subject, and who and when.
   // A commit in the log, with the lane graph on its left. The graph is painted as paths
   // under the text, so the row is a plain h_flex with an absolute layer behind it.
+  // One ref as a pill. The checked-out branch is filled with the lane colour so "where am
+  // I" reads at a glance; a tag takes `ansi3`; a remote folded onto its branch is a second
+  // segment inside the same pill, which is how Git Graph shows `main origin/main`.
+  refPill(pill, lane, t) {
+    const mono = settings().font_family ?? "JetBrains Mono";
+    const current = pill.kind === "branch" && pill.head;
+    const edge = pill.kind === "tag" ? t.ansi3 ?? t.accent : pill.kind === "detached" ? t.accent : lane;
+    const fg = current || pill.kind === "detached" ? t.background : pill.kind === "tag" ? t.ansi3 ?? t.accent : t.foreground;
+    return h_flex().flex_none().h(16).rounded(4).border_1().border_color(edge).overflow_hidden()
+      .when(current, (el) => el.bg(lane)).when(pill.kind === "detached", (el) => el.bg(t.accent))
+      .child(h_flex().h_full().px(4).gap(3).items_center()
+        .when(pill.kind === "branch", (el) => el.child(svg(ICON("git-branch")).size(9).flex_none().text_color(fg)))
+        .child(div().max_w(REF_MAX * 6).truncate().font_family(mono).text_size(10).text_color(fg).child(pill.text)))
+      .when(Boolean(pill.remote), (el) => el.child(h_flex().h_full().px(4).gap(3).items_center()
+        .border_l(1).border_color(edge)
+        .when(current, (d) => d.bg(alpha(t.background, 0.25)))
+        .child(div().max_w(REF_MAX * 4).truncate().font_family(mono).text_size(10).text_color(current ? fg : t.muted)
+          .child(pill.remote.slice(pill.remote.indexOf("/") + 1)))));
+  }
+
   logRow(r, t, R) {
     const c = r.commit, selected = r.key === this.cursor, marked = this.marks.has(r.key);
-    const g = this.chg.graph, row = g?.rows?.[r.at];
+    const g = this.chg.graph, row = r.at >= 0 ? g?.rows?.[r.at] : null;
     const gw = gwOf(g);
-    return h_flex().id(`ft-${r.key}`).h(ROW).flex_none().pr(10).gap(7).items_center().rounded(R).cursor_pointer()
+    const pills = c.refs?.length ? refPills(c.refs) : [];
+    const lane = laneColor(t, row?.lane ?? 0);
+    const merge = (c.parents?.length ?? 0) > 1;
+    return h_flex().id(`ft-${r.key}`).h(ROW).flex_none().pr(10).gap(6).items_center().rounded(R).cursor_pointer()
       .when(marked && !selected, (el) => el.bg(alpha(t.accent, 0.18)))
       .when(selected, (el) => el.bg(t.selected)).when(!selected && !marked, (el) => el.hover((s) => s.bg(t.hover)))
       .child(div().w(gw).flex_none().h(ROW).relative().when(Boolean(row), (el) => el.child(this.laneGraph(row, g, t))))
-      .child(div().flex_none().text_size(11).font_family(settings().font_family ?? "JetBrains Mono").text_color(t.ansi6 ?? t.dim).child(c.sha))
-      .child(h_flex().flex_1().min_w(0)
-        .child(div().min_w(0).truncate().text_color(t.foreground).when(selected, (el) => el.font_medium()).child(c.subject || "(no subject)"))
-        .when(this.width > 300, (el) => el.child(div().flex_none().px(6).text_size(11).text_color(t.dim).child(c.when ?? ""))));
+      .child(div().flex_none().text_size(11).font_family(settings().font_family ?? "JetBrains Mono").text_color(c.uncommitted ? t.dim : t.ansi6 ?? t.dim).child(c.sha))
+      // Labels before the subject, both inside one clipping row: many labels never push
+      // the age off the end.
+      .child(h_flex().flex_1().min_w(0).gap(4).items_center().overflow_hidden()
+        .children(pills.slice(0, 3).map((p) => this.refPill(p, lane, t)))
+        .when(pills.length > 3, (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(`+${pills.length - 3}`)))
+        .child(div().flex_1().min_w(0).truncate().text_color(c.uncommitted ? t.muted : merge ? t.dim : t.foreground).when(selected, (el) => el.font_medium()).child(c.subject || "(no subject)")))
+      .when(this.width > 300, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(c.when ?? "")));
   }
 
   // The lane picture for one row. Drawn with plain boxes rather than `paint_path`: the
@@ -1845,6 +2015,7 @@ export default class FileTree extends View {
 
   row(r, t, R, now) {
     if (r.fold) return this.foldRow(r, t, R);
+    if (r.more) return this.moreRow(t, R);
     if (r.header) return this.sectionRow(r, t, R);
     if (r.commit) return this.logRow(r, t, R);
     if (r.section || r.commitFile) return this.changeRow(r, t, R);
@@ -2179,6 +2350,10 @@ export default class FileTree extends View {
     }
     const title = this.file ?? (this.root ? baseOf(this.root) : "Files");
     const btn = (id, label, tip, on, fn) => this.button(id, label, tip, on, fn, t, R);
+    // Same shape as `btn`: the theme and radius are the render's, not the caller's. Passing
+    // them from the array instead left `t` and `R` undefined and `rounded(R)` threw
+    // "expected a number, got nil".
+    const scopeBtn = (id, label, tip, on, fn) => this.scopeBtn(id, label, tip, on, fn, t, R);
     const header = h_flex().h(look.header).flex_none().px(8).gap(4).items_center().bg(t.chrome).border_b(1).border_color(t.border).text_size(12)
       .when(Boolean(this.file), (el) => el.child(btn("ft-back", svg(ICON("chevron-left")).size(12), "Back to the tree (Esc)", false, () => this.closePreview())))
       .when(Boolean(this.file), (el) => el.child(image(fileIcon(this.file, false, false, settings().dark !== false)).size(14).flex_none()))
@@ -2216,6 +2391,10 @@ export default class FileTree extends View {
       btn("ft-unstage", "−", "Unstage the selection (u)", false, (cx) => this.gitAct("unstage", cx)),
       btn("ft-discard", "↺", "Discard the changes in the selection (x)", false, (cx) => this.gitAct("discard", cx)),
       btn("ft-chg-refresh", "⟳", "Re-read the working tree (r)", false, (cx) => this.readChanges(cx)),
+      // The history's scope. Text rather than a glyph: "All" and "Rmt" say what they do,
+      // and there is no icon for "every branch" in the shipped set.
+      scopeBtn("ft-log-all", "All", "All branches (a)", Boolean(this.logScope.all), (cx) => this.setLogScope({ all: !this.logScope.all, remotes: this.logScope.all ? false : this.logScope.remotes }, cx)),
+      scopeBtn("ft-log-rmt", "Rmt", this.logScope.all ? "Include remote branches (Shift+A)" : "Turn All on first", Boolean(this.logScope.all && this.logScope.remotes), (cx) => { if (this.logScope.all) this.setLogScope({ ...this.logScope, remotes: !this.logScope.remotes }, cx); }),
     ] : [
     ];
 
@@ -2290,6 +2469,11 @@ export default class FileTree extends View {
         .child(v_virtual_list("ft-rows", rows.length, ROW, (i) => keyOf(rows[i]) || String(i), (range) => {
           const shown = rows.slice(range.start, range.end);
           this.visible = shown.filter((r) => r.e?.dir).map((r) => r.rel);
+          // Scrolling to the end reads the next page, the way Git Graph does. `loadMoreLog`
+          // guards on the limit so a frame that keeps landing here asks once.
+          if (this.view === "changes" && !this.folded.history && range.end >= rows.length && this.chg.hasMore) {
+            cx.spawn(async (cx) => this.loadMoreLog(cx));
+          }
           return shown.map((r) => this.row(r, t, R, now));
         }).track_scroll(this.scroll).size_full()
           .on_item_click((key, cx) => this.press(key, cx, this.pressMods))

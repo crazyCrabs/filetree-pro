@@ -66,7 +66,13 @@ three-way merge has something to work with:
 11. the lane graph — `LANE_W` / `NODE_R` / `LANE_TONES`, `buildGraph()`, `laneX()` /
     `gwOf()` / `laneColor()`, `parentsOf()`, and `laneGraph()`; `readLog()` asks for
     `%p` and stores `chg.graph`
-12. folds and the draggable diff — `this.folded` / `this.diffH` / `this.diffDrag` /
+12. the graph's scope and labels — `LOG_PAGE` / `REF_MAX`, `parseRefs()`, `refPills()`,
+    `refPill()`, `moreRow()`, `scopeBtn()`, `setLogScope()`, `loadMoreLog()`, the
+    `logScope` / `logLimit` / `moreAsked` fields, the `--branches --tags [--remotes]
+    --decorate=full` arguments and the `%D` field in `readLog()`, the uncommitted
+    pseudo-commit and the `log:more` row in `changeRowsFiltered()`, the `r.more` /
+    `r.dirty` branches in `row()` and `press()`, and the `a` / `Shift+A` keys
+13. folds and the draggable diff — `this.folded` / `this.diffH` / `this.diffDrag` /
     `this.diffActual` / `this.height`, `DIFF_DEFAULT` / `CHROME_H`, `foldRow()`,
     `diffArea()` / `diffAutoHeight()` / `clampDiffH()` / `moveDiffDrag()` /
     `endDiffDrag()`, `this.diffScroll`, the `fold:history` / `fold:work` rows in
@@ -75,7 +81,7 @@ three-way merge has something to work with:
     `on_mouse_up` / `on_hover` for the drag, `this.diffX` (a `ScrollHandle` on the
     horizontal scroll area), the wrapper's explicit `.w(need)` rather than
     `w_full().min_w()`, and `setView()` / `refresh()` loading the log
-13. fast listing — the `readdir` import and the native fast path in `listDir()`,
+14. fast listing — the `readdir` import and the native fast path in `listDir()`,
     `pumpSizes()` split into `pumpFileSizes()` / `pumpDirSizes()` and
     `this.sizedDirs`, `open()` loading ancestors with `Promise.all`,
     `refresh(cx, dirs)` and the `this.again` queue keeping its scope, `changed()`

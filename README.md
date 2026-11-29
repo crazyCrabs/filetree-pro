@@ -118,6 +118,8 @@ diff of the file you pick, and the four actions you need without leaving the pan
 | `x` | discard the selection's changes (asks first) |
 | `c` | focus the commit message box; `Enter` there commits |
 | `l` | fold or unfold the history |
+| `a` | all branches / current branch |
+| `Shift+A` | include remote branches |
 | `r` | re-read the working tree |
 | `Enter` | open the file itself |
 | `Esc` | back to the working tree, then clear the selection |
@@ -136,8 +138,13 @@ so there is always a way back. It always asks first.
 the stock Changes panel does. The message box is one line — a commit subject. A body
 belongs in `git commit -v` or the terminal.
 
-**History** is a fold of this view, not a mode: it lists the branch's last 200 commits
-with a **lane graph** down the left, the way VS Code's Git Graph draws one. Each commit
+**History** is a fold of this view, not a mode: it lists commits with a **lane graph**
+down the left, the way VS Code's Git Graph draws one. `All` in the filter box reads every
+branch and tag (`Rmt` adds the remote-tracking branches), so an unmerged branch is
+visible; 300 commits at a time, more as you scroll. Each row carries its **ref pills** —
+the checked-out branch filled, tags in yellow, and a remote folded onto its branch as
+`main origin/main`. On top sits `* Uncommitted changes (n)` when the tree is dirty;
+pressing it opens the Working tree fold rather than a second copy of the same files. Each commit
 sits on a lane, a merge is a ring with a curve to the lane its other parent took, and
 lanes keep their colour down the page so a branch is one line to follow. Picking a
 commit shows its files inside the fold, with the working tree still listed below it;

@@ -115,25 +115,39 @@ When the working tree is not clean, a pseudo-commit is prepended to the log:
 - Dashes are drawn as a column of 1.5px divs with gaps (a 3px dash, 3px gap), because a
   `div` has no dash style and `paint_path` is illegal inside a virtual list (RECIPE).
   Lanes passing *through* the row stay solid.
-- Its node is a hollow ring in `t.dim`, and it is selected like any other row: pressing
-  it opens the working tree's file list, which is what `showCommit` already does for the
-  `chg.commit` path. If that is awkward, pressing it clears `chg.commit` and folds
-  History open — decide at implementation and record it in the ADR.
+- Its node is a hollow ring in `t.dim`.
+- **Pressing it unfolds and focuses the Working tree fold** rather than opening a second
+  copy of the changed files. `herdr-git-graph` lists the files inside its details pane,
+  but that panel has no working-tree fold; this one does, and two lists of the same files
+  would be two places to look. Concretely: `this.folded.work = false`, close any open
+  commit (`chg.commit = null`), move the cursor to the first file row, and scroll to it.
+  If the working tree is already unfolded and the cursor is already on a file, the press
+  does nothing — it is not a toggle.
 
-### 5. Scope controls
+### 5. Scope controls: two buttons in the filter box
 
-The tools row in a 372px panel already holds four buttons plus the filter box; two more
-would not fit. Scope is therefore **keyboard-first**, with the state shown where the
-history is:
+The filter box now holds the view's tools (spec 0005), so two more buttons go there
+rather than into a second row:
 
-- `a` in the Changes view toggles All branches / Current branch. (Plain `a` is unbound;
-  `Ctrl+A` remains select-all.)
-- `Shift+A` toggles Remotes.
-- The History fold header appends `all` / `all +remotes` in `t.dim` when either is on, so
-  the state is visible without a control.
-- The footer's key hints gain `a all`.
-- Both flags live in `this.logScope = { all: false, remotes: false }` and are persisted
-  through `savePrefs()`, because a person who wants all branches wants them next launch.
+- **`All`** — a 20px text button, toggles All branches / Current branch. Off is the
+  default and reads dim; on reads `t.foreground` with `t.raised` behind it, the same
+  treatment as the tree's `Σ` / `◉` toggles.
+- **`Rmt`** — toggles remotes. Only meaningful with `All` on, so it is disabled (dim, no
+  hover) while `All` is off, and turning `All` off turns remotes off with it.
+
+Both sit after the existing tools, on the far side of the divider, so the box reads
+`[ 🔍 field | + − ↺ ⟳ | All Rmt ]`. They are `flex_none` at their natural text width, so
+on a narrow panel the `Input` gives way — the same rule as spec 0005.
+
+The History fold header still appends `all` / `all +remotes` in `t.dim` when either is
+on: a button's own on-state is easy to miss at 20px, and the header is where the
+consequence is read.
+
+`a` and `Shift+A` remain as shortcuts for the same two toggles — plain `a` is unbound in
+this view (`Ctrl+A` stays select-all), and the footer's hints gain `a all`.
+
+Both flags live in `this.logScope = { all: false, remotes: false }` and are persisted
+through `savePrefs()`, because a person who wants all branches wants them next launch.
 
 Default is `{ all: false, remotes: false }` — the current behaviour, so nothing changes
 until asked.

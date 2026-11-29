@@ -142,8 +142,14 @@ nothing staged means `git add -A` first (the stock panel's rule). The message bo
 an `InputState` whose Enter commits; `commitTyping` keeps the tree's letters out of it,
 the same guard as `typing` for the filter box.
 
-**History.** `git log --pretty=%h%x1f%p%x1f%an%x1f%ar%x1f%s -n 200`, `\x1f` so a
-subject with spaces, `:` or tabs stays one field. The log is **a fold of the Changes
+**History.** `git log --date-order --decorate=full --branches --tags [--remotes]
+--pretty=%h%x1f%p%x1f%an%x1f%ar%x1f%s%x1f%D -n <limit + 1>`. `\x1f` so a subject with
+spaces, `:` or tabs stays one field; `%D` is NUL-free and comma-space separated, so it
+survives the same framing. `--decorate=full` gives `refs/heads/main` rather than `main`,
+which is what tells the three kinds apart. `--all` is **not** used: it walks private
+refs of other tools (`refs/t3/checkpoints/*`) and those appear as unlabelled orphans.
+The extra commit past the limit is how `hasMore` is known without a second call.
+The log is **a fold of the Changes
 view, not a mode**: `changeRowsFiltered()` always emits a `fold:history` row and a
 `fold:work` row, then the rows under each unless `this.folded` hides them. So the list
 is never empty, folding is a filter on the array rather than a second render path, and
@@ -232,7 +238,37 @@ as the panel holds it, so `relTo()` returned null for every changed path and the
 fell back to everything. It strips the `\\?\` prefix first. Verified with five cases
 (plain, long-form, root itself, nested, outside the root).
 
-**The lane graph.** `buildGraph(commits)` runs once per log read, not per frame: it
+**Ref pills.** `parseRefs()` turns `%D` into `{kind, name, head}`, and `refPills()`
+orders them: the checked-out branch first, then branches, then tags, then remotes. A
+remote whose name ends in a local branch's name is folded into that branch's pill as a
+second segment (`main origin/main`), so a pushed branch is one pill and not two.
+`refPill()` draws one: 16px tall, 1px border, monospace 10px, the current branch filled
+with its lane colour. **Pills are not clickable** — no width table, no hit test; the
+virtual list's `on_item_click` keeps reporting the whole row.
+
+**The uncommitted row.** `changeRowsFiltered()` prepends `{ key: "c:*", dirty: true }`
+with a pseudo-commit `{ sha: "*", uncommitted: true, parents: [head] }` when
+`git.xy.size` is non-zero. Pressing it unfolds the Working tree fold and moves the cursor
+to its first file, rather than listing the same files a second time: this panel already
+has that fold, and `herdr-git-graph` does not. Its lane edge is **not** dashed —
+`laneGraph()` draws solid lines only, and a dashed edge would need a second drawing pass
+for one row; the `*` in place of a sha and the muted subject carry the meaning instead.
+
+**Paging.** `LOG_PAGE` is 300. `readLog()` reads `limit + 1` and sets
+`chg.hasMore = rows.length > limit`. When `hasMore`, `changeRowsFiltered()` appends a
+`{ key: "log:more", more: true }` row inside the history fold; pressing it, or scrolling
+to the end of the list, calls `loadMoreLog()`, which raises `logLimit` by one page and
+re-reads. `moreAsked` is set **before** the read so a frame that keeps landing on the
+last row asks once, not once per frame.
+
+**The scope.** `logScope = { all, remotes }`, persisted in `prefs`. `all` adds
+`--branches --tags`, `remotes` adds `--remotes`; turning `all` off turns `remotes` off
+with it. Two buttons sit in the filter box (`scopeBtn`, a text toggle with a filled
+on-state) and `a` / `Shift+A` do the same from the keyboard. The History fold's title
+appends `all` / `all +remotes` — a 20px button's on-state is easy to miss, and the
+header is where the consequence is read.
+
+**The lane graph.** `buildGraph(commits)`` runs once per log read, not per frame: it
 walks the commits newest-first and keeps `lanes`, an array where each slot holds the sha
 that lane is waiting for. A commit takes the lane waiting for it, or the first free lane
 for a tip; its first parent inherits that lane (the "main line"), and each other parent
