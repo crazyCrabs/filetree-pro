@@ -9,6 +9,35 @@ A fork of [cybertron288/herdr-mods](https://github.com/cybertron288/herdr-mods)
 tracks its parent, [docs/specs/](docs/specs/) for what is being built next, and
 [docs/adr/](docs/adr/) for why the decisions were made.
 
+## Compared with Herdr's own Files and Changes panels
+
+Herdr ships two side panels, `files` and `changes`, wired into its default `main` layout.
+Both are **read-only** — Herdr rewrites its own mods on every start — so an editable tree
+or a two-column diff cannot be added to them; it has to be a mod of its own. That is what
+this one is, and it is why the comparison that matters is against those two, not only
+against the upstream `filetree` it forked.
+
+Measured from the shipped code: `files` is 285 lines and `changes` is 331.
+
+| | Herdr `files` + `changes` | `filetree-pro` |
+|---|---|---|
+| Edit a file in place | — (preview is `readonly: true`) | **yes**, `Ctrl+S` with a snapshot check |
+| New file / folder | — | `n` / `Shift+n`, `+` button, right-click menu |
+| Delete | — | `d`, **to the Recycle Bin** |
+| Keyboard-driven list | — (every row is `on_click`) | `j`/`k`, `Enter`, `Space`, `Ctrl+A`, `Shift`+arrows |
+| Filter / search | — | one box, across folders not yet opened |
+| Stage / unstage | — (commit runs `git add -A`) | per file, in bulk, and only what the action can reach |
+| Discard | — | per file, with a confirmation |
+| Diff | one column, whole-file | **two columns**, side-by-side, per-pane horizontal scroll |
+| Character-level highlighting | — | **yes**, within a changed line |
+| History | — | **lane graph**, all branches, refs, paging |
+| Commit | `git add -A` then commit | commits what is staged; stages everything only when nothing is |
+| Folder list limit | 500 per folder, 5,000 total | 2,000 per folder |
+
+**Nothing on disk is replaced.** Herdr's `files` and `changes` stay exactly where they are;
+this is a third panel, and the layout points at it (see [Install](#install)). Both can be
+open at once — they read the same folder and the same repository.
+
 ## What it adds over upstream
 
 | | upstream `filetree` | `filetree-pro` |
