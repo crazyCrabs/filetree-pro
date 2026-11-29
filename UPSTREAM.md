@@ -102,6 +102,12 @@ three-way merge has something to work with:
     narrowing the reload to the folders the watch named, and `relTo()` stripping the
     `\\?\` long-path prefix; `stamp()` and `MONTHS` are deleted and the date column
     with them
+15. the diff's two bars — `BAR`, and in `diffPanel()` the `ft-diff-x` scroller is closed
+    **before** `Scrollbar.vertical("ft-diff")` / `Scrollbar.horizontal("ft-diff-x")`, so
+    both are siblings of the scroller rather than children of its content (a bar inside
+    it translated with the content and drifted). The content wrapper also carries
+    `on_scroll_wheel((_e, cx) => cx.stop_propagation())`, so the wheel scrolls the rows
+    and does not reach the x-scroller: sideways movement is the bar's job alone
 
 **Deleted from upstream** (ADR 0008), so a merge must not bring them back:
 

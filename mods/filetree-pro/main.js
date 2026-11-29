@@ -24,6 +24,11 @@ const ROW = 26;
 // the chrome. An earlier 150 was taken while the commit box was hidden by a bug, and the
 // two rows it cost showed as a list cut off mid-row.
 const DIFF_DEFAULT = 320, CHROME_H = 200;
+// A scrollbar's thickness, and the strip each of the diff's two bars gets. The bars are
+// placed by hand (see `diffPanel`), and each must be given a box that is only its own
+// strip: a `Scrollbar` fills whatever element it is put in, so two bars sharing one box
+// measure their thumbs against each other's space and one drifts when the other moves.
+const BAR = 8;
 const PER_FOLDER = 2000;
 const FIND_LIMIT = 200;
 const FLASH_MS = 2700, TINT_MS = 45000, RUNNING_MS = 600000, CHIP_MS = 45000;
@@ -2114,28 +2119,55 @@ export default class FileTree extends View {
           cx.notify();
         }).child("×")))
       .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
-        // The list is given the width it needs rather than being asked to fill its parent
-        // and be at least `need` wide. `v_virtual_list` takes its width from its content
-        // and reports that back as the viewport, so a `w_full()` + `min_w()` wrapper gave
-        // content == viewport and nothing to scroll; measured 814 against a 444px panel
-        // with an 88-character longest line. An explicit width overflows the scroll area
-        // and the bar has somewhere to go.
-        .child(div().id("ft-diff-x").size_full().overflow_x_scroll().track_scroll(this.diffX).pb(8)
-          .child(div().w(Math.max(260, longest * size * 0.62 + gutter * size * 0.62 + 24)).h_full()
-            .child(v_virtual_list("ft-diff", d.diff.length, h, (i) => String(i), (range) => d.diff.slice(range.start, range.end).map((r) => {
-              if (r.kind === "@") return div().w_full().px(10).h(h).flex_none().truncate().bg(t.raised).text_color(t.dim).child(r.text);
-              const tint = diffTint(t, r.kind);
-              return h_flex().w_full().h(h).flex_none().gap(8).when(Boolean(tint), (el) => el.bg(alpha(tint, 0.12)))
-                .child(div().w(Math.ceil(gutter * size * 0.62) + 8).flex_none().text_right().text_color(t.dim).child(r.number === undefined ? "" : String(r.number)))
-                .child(div().flex_1().min_w(0).truncate().text_color(r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : t.foreground).child(r.text));
-            })).track_scroll(this.diffScroll).size_full()))
-        .child(Scrollbar.vertical("ft-diff").viewport_from_layout().absolute().inset_0())
+        // Both bars must be *siblings* of the scroller, never its children. A `Scrollbar`
+        // "has no size or position of its own — it fills the element it is put in"
+        // (`gpui-kit.d.ts`), so a bar written inside `ft-diff-x` becomes part of the
+        // scrolled content and translates with it: the vertical bar then slid left as the
+        // content scrolled right, and dragging the horizontal bar dragged it along. That
+        // was one missing `)` — the scroller's `.child(...)` used to run past both bars.
+        // While they were inside it, giving either one a box of its own made the whole
+        // panel blank, because a full-size box laid out as scrollable content has nothing
+        // to measure against.
+        //
+        // The list is given the width it needs rather than being asked to fill its
+        // parent and be at least `need` wide. `v_virtual_list` takes its width from its
+        // content and reports that back as the viewport, so a `w_full()` + `min_w()`
+        // wrapper gave content == viewport and nothing to scroll; measured 814 against a
+        // 444px panel with an 88-character longest line. An explicit width overflows the
+        // scroll area and the bar has somewhere to go.
+        .child(div().id("ft-diff-x").size_full().overflow_x_scroll().track_scroll(this.diffX)
+            .child(div().w(Math.max(260, longest * size * 0.62 + gutter * size * 0.62 + 24)).h_full()
+              // The wheel stops here, before it reaches `ft-diff-x`. That scroller owns
+              // horizontal wheel scrolling for its children, so without this one turn
+              // moved both axes: the list scrolled down and the content slid sideways.
+              // `stop_propagation` only blocks the handlers *above* this element, so the
+              // list below still scrolls vertically; sideways movement is the bar's job.
+              .on_scroll_wheel((_e, cx) => cx.stop_propagation())
+              .child(v_virtual_list("ft-diff", d.diff.length, h, (i) => String(i), (range) => d.diff.slice(range.start, range.end).map((r) => {
+                if (r.kind === "@") return div().w_full().px(10).h(h).flex_none().truncate().bg(t.raised).text_color(t.dim).child(r.text);
+                const tint = diffTint(t, r.kind);
+                return h_flex().w_full().h(h).flex_none().gap(8).when(Boolean(tint), (el) => el.bg(alpha(tint, 0.12)))
+                  .child(div().w(Math.ceil(gutter * size * 0.62) + 8).flex_none().text_right().text_color(t.dim).child(r.number === undefined ? "" : String(r.number)))
+                  .child(div().flex_1().min_w(0).truncate().text_color(r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : t.foreground).child(r.text));
+              })).track_scroll(this.diffScroll).size_full())))
+        // The vertical bar's thumb is measured against `scroll_size`, not against its own
+        // box: `v_virtual_list` paints only the rows on screen, so a bar that asked it for
+        // the content height got the viewport back and drew a thumb covering the whole
+        // track — which is why the vertical bar could not be found at all. The height here
+        // is the row count times the row height, the number the list itself is built from.
+        //
+        // `inset_0` is right for it: it sits on the panel, which is what it measures.
+        .child(Scrollbar.vertical("ft-diff").viewport_from_layout()
+          .scroll_size(1, d.diff.length * h).absolute().inset_0())
         // A bar of its own rather than `overflow_x_scrollbar()`'s: that one follows the
         // theme and defaults to showing only while scrolling, which is indistinguishable
         // from having no bar. `always` is the point — the area was scrollable and the bar
         // could not be found. The two halves match by name, and the area must be a plain
         // `overflow_x_scroll`; an `overflow_x_scrollbar` paints its own and shares nothing.
-        .child(Scrollbar.horizontal("ft-diff-x").mode("always").absolute().inset_0())));
+        // Stopping `BAR` short of the right keeps the two strips from overlapping in the
+        // corner.
+        .child(Scrollbar.horizontal("ft-diff-x").mode("always")
+          .absolute().left(0).right(BAR).bottom(0).h(BAR)));
   }
 
   row(r, t, R, now) {

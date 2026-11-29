@@ -483,6 +483,29 @@ its own `config.json`. No network.
 - **A delete reports success while deleting nothing** if `$p` is unset in the
   PowerShell one-liner. The .NET call throws, but the shell exits 0, so the mod thinks
   it worked. `param($p)` and `$ErrorActionPreference='Stop'` are both required.
+- **A `Scrollbar` placed "beside" a scroller may be inside it.** `Scrollbar` "has no
+  size or position of its own — it fills the element it is put in" (`gpui-kit.d.ts`), so
+  if its `.child(...)` sits inside the scroll area's own `.child(...)` chain it becomes
+  part of the scrolled content and **translates with the content** — a vertical bar then
+  drifts left as you scroll right, and dragging the other bar drags it along. It looks
+  like a box-model bug and is a paren bug. Check with a scanner that skips strings and
+  comments (a naive counter is fooled by `"ft-diff-x"` and by `(` in comments), or let
+  `herdr-app check` name the line.
+- **"Adding a wrapper makes the panel blank" means the element is not where you think.**
+  A full-size box (`top(0).bottom(0)`, `h_full()`, `absolute().inset_0()`) laid out as
+  part of scrollable content has nothing to measure against and collapses. Before
+  blaming GPUI's box model, confirm the element's real parent in the tree.
+- **A hand-rolled paren counter is not a parser.** It must skip `"…"`, `'…'`, `` `…` ``,
+  `//` and `/* … */`; otherwise the depth it reports is meaningless and you will "prove"
+  a nesting that is not there. `herdr-app check` reports the exact line and column for
+  real syntax errors.
+- **`overflow_x_scroll()` also takes the wheel for the vertical axis.** The element "owns
+  horizontal wheel and touch scrolling for overflowing children", and a wheel event is
+  delivered along the whole element path — so a `v_virtual_list` inside an
+  `overflow_x_scroll` scrolls **and** the outer scroller moves sideways on the same turn.
+  Put `on_scroll_wheel((_e, cx) => cx.stop_propagation())` on the content wrapper: it
+  stops the event at that element, above the list (which has already scrolled) and below
+  the x-scroller.
 
 ## Done when
 
