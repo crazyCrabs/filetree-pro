@@ -82,9 +82,9 @@ cheap.
 **Each pane takes exactly half the panel, always.** Two columns side by side is the point;
 a pane that grew to fit its longest line pushed its partner off screen — a 170-character
 line in a 620px panel asked for ~1300px, and the left pane alone filled the viewport, so
-the right one could not be seen at all. A long line therefore truncates inside its pane,
-and the **unified view is where a long line is read whole**. The content is one panel wide
-in split mode, so the horizontal bar stays inert until the panel itself is too narrow.
+the right one could not be seen at all. A long line is revealed instead by **that pane's own
+bar**, which scrolls only that pane (spec 0014). The panes therefore stay side by side while
+either one moves sideways.
 
 This was the user's choice after seeing both: panes that fit their content made the diff
 horizontally scrollable but never showed both sides at once, which defeats two columns.
@@ -112,9 +112,8 @@ not a new measurement. The unified renderer stays in the file, called when
 
 - **No folding of unchanged regions** (above).
 - **No syntax highlighting** (ADR 0007).
-- **No per-pane horizontal scroll.** Both panes share one scroller, and since the content
-  is one panel wide in split mode the bar stays inert. Two independent x-scrollers would
-  let the panes drift apart, which is exactly what a diff must not do.
+- **No per-pane horizontal scroll in this spec** — added by 0014, which puts a bar under
+  each pane.
 - **No inline-vs-split toggle button.** Width decides. A toggle can come later if the
   width rule reads wrong.
 

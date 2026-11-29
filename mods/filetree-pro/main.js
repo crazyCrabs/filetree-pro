@@ -549,8 +549,10 @@ const diffTint = (t, kind) => (kind === "+" ? t.ansi2 : kind === "-" ? t.ansi1 :
 // way VS Code's diff editor does.
 //
 // A plain LCS over characters. Capped at `INLINE_MAX` a side: a minified line is thousands
-// of characters, the table is quadratic, and the renderer must not stall on one line.
-const INLINE_MAX = 400;
+// of characters, the table is quadratic, and this runs inside a frame. 200 a side is a
+// 40,000-cell table, which is a fraction of a millisecond; past it the row keeps only its
+// whole-line tint, which is what a very long line shows anyway.
+const INLINE_MAX = 200;
 function inlineDiff(a, b) {
   if (a === b) return null;
   const n = Math.min(a.length, INLINE_MAX), m = Math.min(b.length, INLINE_MAX);
@@ -717,6 +719,10 @@ export default class FileTree extends View {
     // leaves. `height` is the panel's own height, recorded from layout because a drag has
     // to start from the height on screen rather than a guess.
     this.diffH = 0; this.diffDrag = null; this.height = 0;
+    // The two-column diff's sideways offsets, one per pane, in logical px. Separate because
+    // the panes are read independently: scrolling the old side must not move the new one.
+    // `paneDrag` is the bar being dragged, with the geometry the press measured.
+    this.paneX = { left: 0, right: 0 }; this.paneDrag = null;
     // The history's page size and its scope. `logScope.all` reads every branch and tag,
     // `remotes` adds the remote-tracking branches; both persist, because wanting all
     // branches is not a per-session mood.
@@ -1173,6 +1179,10 @@ export default class FileTree extends View {
         if (!this.current(ctx) || this.chg.diffOf !== row.key) return;
         const cut = lines.slice(0, 1500).map((l) => (l.length > 4000 ? l.slice(0, 4000) + "… (line truncated)" : l));
         this.chg = { ...this.chg, diff: diffRows(cut), diffNote: lines.length > 1500 ? `First 1,500 of ${lines.length} diff lines` : null };
+        // Pair the sides here, off the frame, so the first paint of a wide diff finds them
+        // ready. `diffSides()` runs an LCS per changed pair; doing it in `render` stalled the
+        // frame badly enough that the view was interrupted.
+        if (this.chg.diff.length) this.diffSidesFor(this.chg);
       } catch (e) {
         if (this.current(ctx) && this.chg.diffOf === row.key) this.chg = { ...this.chg, diff: [], diffNote: String(e?.message ?? e) };
       } finally { if (this.current(ctx)) cx.notify(); }
@@ -2218,8 +2228,12 @@ export default class FileTree extends View {
     const size = settings().font_size ?? 12, h = Math.ceil(size * 1.65);
     const gutter = Math.max(3, String(Math.max(0, ...d.diff.map((r) => r.number ?? r.o ?? r.n ?? 0))).length);
     const split = this.width >= SPLIT_MIN;
-    // Paired once per render of the panel, not per row: the sides are what the list indexes.
-    const sides = split ? diffSides(d.diff) : null;
+    // Paired **once per diff**, not once per frame: `render` runs on every notify and the
+    // pairing runs an O(n·m) LCS on each changed pair. Doing that inside `render` stalled
+    // the frame and the view was interrupted ("This view could not be re-rendered").
+    // `this.sides` is keyed by the diff's identity, so a repaint reuses it and a new diff
+    // replaces it.
+    const sides = split ? this.diffSidesFor(d) : null;
     const longest = sides ? Math.max(sides.leftLongest, sides.rightLongest)
       : d.diff.reduce((n, r) => Math.max(n, r.text.length), 0);
     const count = sides ? sides.left.length : d.diff.length;
@@ -2228,16 +2242,24 @@ export default class FileTree extends View {
     // the 1px divider; when that exceeds the panel the horizontal bar has somewhere to go
     // and the pane keeps its full line instead of truncating it.
     const charW = size * 0.62, gutterW = Math.ceil(gutter * charW) + 12;
-    // Each pane takes half the panel, always. Two columns side by side is the whole point,
-    // and a pane that grew to fit its longest line would push its partner off screen — a
-    // 170-character line in a 620px panel asked for ~1300px, and the left pane alone filled
-    // the viewport. A long line truncates inside its pane instead; the unified view is
-    // where a long line is read whole. The content is therefore one panel wide in split
-    // mode, so the horizontal bar stays inert until the panel itself is too narrow.
-    const paneW = (this.width - 1) / 2;
-    const leftW = sides ? paneW : 0;
-    const rightW = sides ? paneW : 0;
-    const needW = sides ? this.width - BAR
+    // Each pane is half the panel wide — that is what keeps both columns on screen — but the
+    // *content* inside it is as wide as that side's longest line needs. The pane clips, and
+    // its own bar scrolls the content sideways. So `paneW` is the window, `needL` / `needR`
+    // are what may be behind it.
+    //
+    // `this.width` comes from `on_size_change`, which reports window px; `w()` takes layout
+    // px, so the zoom is divided out before any of this is used as a size.
+    const zoom = settings().zoom ?? 1;
+    const panelW = this.width / zoom;
+    const paneW = Math.max(80, (panelW - 1) / 2);
+    const needL = sides ? Math.max(paneW, sides.leftLongest * charW + gutterW) : paneW;
+    const needR = sides ? Math.max(paneW, sides.rightLongest * charW + gutterW) : paneW;
+    // Clamp a stored offset to the range the current widths allow: a diff that replaces a
+    // long one must not leave a pane scrolled past its own end.
+    const maxL = Math.max(0, needL - paneW), maxR = Math.max(0, needR - paneW);
+    if (this.paneX.left > maxL) this.paneX = { ...this.paneX, left: maxL };
+    if (this.paneX.right > maxR) this.paneX = { ...this.paneX, right: maxR };
+    const needW = sides ? panelW - BAR
       : Math.max(260, longest * charW + Math.ceil(gutter * charW) + 24);
     // `flex_1`, not `h_full`: the parent has a definite height and a 22px grip above, so
     // filling it outright would overflow by exactly the grip.
@@ -2276,7 +2298,7 @@ export default class FileTree extends View {
               // list below still scrolls vertically; sideways movement is the bar's job.
               .on_scroll_wheel((_e, cx) => cx.stop_propagation())
               .child(v_virtual_list("ft-diff", count, h, (i) => String(i), (range) => (split
-                ? sides.left.slice(range.start, range.end).map((l, k) => this.splitRow(l, sides.right[range.start + k], t, size, h, gutter, leftW, rightW))
+                ? sides.left.slice(range.start, range.end).map((l, k) => this.splitRow(l, sides.right[range.start + k], t, size, h, gutter, paneW, needL, needR))
                 : d.diff.slice(range.start, range.end).map((r) => this.unifiedRow(r, t, size, h, gutter))
               )).track_scroll(this.diffScroll).size_full())))
         // The vertical bar's thumb is measured against `scroll_size`, not against its own
@@ -2288,15 +2310,37 @@ export default class FileTree extends View {
         // `inset_0` is right for it: it sits on the panel, which is what it measures.
         .child(Scrollbar.vertical("ft-diff").viewport_from_layout()
           .scroll_size(1, count * h).absolute().inset_0())
-        // A bar of its own rather than `overflow_x_scrollbar()`'s: that one follows the
-        // theme and defaults to showing only while scrolling, which is indistinguishable
-        // from having no bar. `always` is the point — the area was scrollable and the bar
-        // could not be found. The two halves match by name, and the area must be a plain
-        // `overflow_x_scroll`; an `overflow_x_scrollbar` paints its own and shares nothing.
-        // Stopping `BAR` short of the right keeps the two strips from overlapping in the
-        // corner.
-        .child(Scrollbar.horizontal("ft-diff-x").mode("always")
-          .absolute().left(0).right(BAR).bottom(0).h(BAR)));
+        // The horizontal bar belongs to the unified view: there it is one pane and one
+        // scroller, so `ft-diff-x` really does overflow. In split mode the content is one
+        // panel wide and the two per-pane bars below do the work instead.
+        .when(!split, (el) => el.child(
+          // A bar of its own rather than `overflow_x_scrollbar()`'s: that one follows the
+          // theme and defaults to showing only while scrolling, which is indistinguishable
+          // from having no bar. `always` is the point — the area was scrollable and the bar
+          // could not be found. The two halves match by name, and the area must be a plain
+          // `overflow_x_scroll`; an `overflow_x_scrollbar` paints its own and shares nothing.
+          // Stopping `BAR` short of the right keeps the two strips from overlapping in the
+          // corner.
+          Scrollbar.horizontal("ft-diff-x").mode("always")
+            .absolute().left(0).right(BAR).bottom(0).h(BAR))))
+      // One bar per pane in split mode, in a footer strip of their own so they cannot cover
+      // the last row.
+      .when(split, (el) => {
+        const bars = this.paneBars(t, paneW, needL, needR);
+        return bars ? el.child(bars) : el;
+      });
+  }
+
+  // `diffSides()` is expensive — one LCS per changed pair — and `render` runs on every
+  // notify, so it is computed once per diff and reused. The key is the diff's own identity:
+  // a new file, a new commit, or a re-read replaces `d.diff` with a new array, which misses
+  // the cache. Only the last one is kept; a panel shows one diff at a time.
+  diffSidesFor(d) {
+    const cache = this.sidesCache;
+    if (cache && cache.of === d.diff && cache.rows === d.diff.length) return cache.sides;
+    const sides = diffSides(d.diff);
+    this.sidesCache = { of: d.diff, rows: d.diff.length, sides };
+    return sides;
   }
 
   // One row of the unified view: a gutter, then the text, the whole line tinted by side.
@@ -2313,23 +2357,22 @@ export default class FileTree extends View {
   // green on the right — the same row, which is what makes a replaced line read as one
   // change rather than two unrelated ones.
   //
-  // A changed line's changed *characters* are tinted darker than the rest of the line
-  // (`inlineDiff()`), so a one-word edit shows which word moved.
-  //
-  // `paneW` gives each pane its own width, measured from that side's longest line. Fixed
-  // widths rather than `flex_1` on both: with two flexible panes the divider sits wherever
-  // the content happens to end, and a wide diff would have no width to scroll to.
-  splitRow(l, g, t, size, h, gutter, leftW, rightW) {
+  // A pane is a fixed-width clip holding content that may be wider, shifted left by that
+  // pane's own offset. One offset per pane, applied to every row, so the pane scrolls as a
+  // whole — the same way the vertical list moves all rows together. Two panes with two
+  // offsets is the only way to keep both columns on screen *and* let either one reveal a
+  // long line; a single shared scroller would slide one pane off to show the other.
+  splitRow(l, g, t, size, h, gutter, paneW, needL, needR) {
     const head = (r) => r && r.kind === "@";
     if (head(l) || head(g)) {
       // A hunk header spans the whole row: it is about the pair, not about either side.
       const text = (l && l.text) || (g && g.text) || "";
       return div().w_full().px(10).h(h).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
     }
-    const pane = (r, width) => {
+    const pane = (r, need, x) => {
       const tint = r ? diffTint(t, r.kind) : null;
       const fg = r?.kind === "+" ? t.ansi2 : r?.kind === "-" ? t.ansi1 : t.foreground;
-      return h_flex().w(width).h(h).flex_none().gap(6)
+      const inner = h_flex().w(need).h(h).flex_none().gap(6)
         .when(Boolean(tint), (el) => el.bg(alpha(tint, 0.12)))
         .child(div().w(Math.ceil(gutter * size * 0.62) + 6).flex_none().text_right().text_color(t.dim)
           .child(r && r.number !== undefined ? String(r.number) : ""))
@@ -2341,11 +2384,52 @@ export default class FileTree extends View {
           ? h_flex().flex_1().min_w(0).truncate().text_color(fg)
               .children(spanRuns(r.text, r.inline, alpha(tint, 0.34)).map((run) => typeof run === "string" ? run : div().bg(run.color).child(run.text)))
           : div().flex_1().min_w(0).truncate().text_color(fg).child(r ? r.text : ""));
+      // `overflow_hidden` is the clip; `ml(-x)` is the scroll. A negative margin rather than
+      // a transform: the runtime has no `translate`, and the row is laid out fresh each frame
+      // anyway.
+      return div().w(paneW).h(h).flex_none().overflow_hidden()
+        .child(div().ml(-x).child(inner));
     };
     return h_flex().w_full().h(h).flex_none()
-      .child(pane(l, leftW))
+      .child(pane(l, needL, this.paneX.left))
       .child(div().w(1).flex_none().h(h).bg(t.border))
-      .child(pane(g, rightW));
+      .child(pane(g, needR, this.paneX.right));
+  }
+
+  // The two bars under the panes, one per pane, drawn only when that pane overflows. Not
+  // `Scrollbar`: that pairs with a scroll area by name, and there is no area here — the
+  // offset is script state. A thumb is a dozen lines and keeps the panes independent.
+  //
+  // A press anywhere on a track jumps the thumb there and starts a drag; the move is
+  // followed on the panel root, because `on_mouse_move` only fires while its own element is
+  // hovered and the pointer leaves the bar immediately.
+  paneBars(t, paneW, needL, needR) {
+    const maxL = Math.max(0, needL - paneW), maxR = Math.max(0, needR - paneW);
+    if (!maxL && !maxR) return null;
+    const bar = (side, need, max) => {
+      const trackW = paneW, thumbW = max ? Math.max(24, trackW * trackW / need) : trackW;
+      const travel = Math.max(1, trackW - thumbW);
+      const x = max ? (this.paneX[side] / max) * travel : 0;
+      // The thumb is drawn by hand: `Scrollbar` pairs with a scroll area by name and there is
+      // no area here — the offset is script state. A thumb is cheaper than a fake scroller,
+      // and it keeps the two panes independent.
+      const thumb = div().absolute().top(0).left(x).w(thumbW).h(BAR).rounded(3).bg(t.muted);
+      const track = div().w(paneW).h(BAR).flex_none().relative().bg(t.raised).child(thumb);
+      if (!max) return track;
+      return track.on_mouse_down("left", (e, cx) => {
+        cx.stop_propagation();
+        const z = settings().zoom ?? 1;
+        // `local_position` is already relative to the bar, which is what the thumb's
+        // geometry is in. `position` is window px and would need the bounds subtracted.
+        const at = (e.local_position?.x ?? 0) / z;
+        this.paneDrag = { side, travel, max, grab: at >= x && at <= x + thumbW ? at - x : thumbW / 2 };
+        this.movePaneDrag(e, cx);
+      });
+    };
+    return h_flex().w_full().h(BAR).flex_none()
+      .child(bar("left", needL, maxL))
+      .child(div().w(1).flex_none().h(BAR).bg(t.border))
+      .child(bar("right", needR, maxR));
   }
 
   row(r, t, R, now) {
@@ -2747,11 +2831,11 @@ export default class FileTree extends View {
       // The diff's drag lives here, not on the bar: `on_mouse_move` is delivered only while
       // its own element is hovered, so a bar-mounted handler stops the moment the pointer
       // reaches the diff below it. The root hears every move in the panel.
-      .on_mouse_move((e, cx) => this.moveDiffDrag(e, cx))
-      .on_mouse_up("left", (_e, cx) => this.endDiffDrag(cx))
+      .on_mouse_move((e, cx) => { this.moveDiffDrag(e, cx); this.movePaneDrag(e, cx); })
+      .on_mouse_up("left", (_e, cx) => { this.endDiffDrag(cx); this.endPaneDrag(cx); })
       // A pointer that leaves the panel mid-drag ends it, so the height does not keep
       // following once the button is released outside.
-      .on_hover((hovered, cx) => { if (!hovered) this.endDiffDrag(cx); })
+      .on_hover((hovered, cx) => { if (!hovered) { this.endDiffDrag(cx); this.endPaneDrag(cx); } })
       // Layout sizes are window px; `height` is compared against the heights `h()` takes,
       // so it is divided by the zoom. Width stays as reported because nothing but a
       // threshold compares it.
@@ -2896,6 +2980,34 @@ export default class FileTree extends View {
   endDiffDrag(cx) {
     if (!this.diffDrag) return;
     this.diffDrag = null; cx.notify();
+  }
+
+  // A press on a pane's bar jumps the thumb to the pointer and starts a drag. The move is
+  // followed on the panel root, for the same reason `moveDiffDrag` is: `on_mouse_move`
+  // only fires while its own element is hovered, and the pointer leaves the bar at once.
+  movePaneDrag(e, cx) {
+    const d = this.paneDrag;
+    if (!d) return;
+    if (e.pressed_button === undefined) { this.paneDrag = null; cx.notify(); return; }
+    const z = settings().zoom ?? 1;
+    // A move reports window px plus the element's bounds; a press reports `local_position`
+    // already relative to it. Prefer the local one and fall back to subtracting the origin.
+    const localX = e.local_position !== undefined
+      ? e.local_position.x
+      : e.position.x - (e.bounds?.x ?? 0);
+    // Where the thumb's left edge wants to be, in the bar's own px, then back to an offset.
+    const want = localX / z - d.grab;
+    const at = Math.max(0, Math.min(d.travel, want));
+    const next = Math.round((at / d.travel) * d.max);
+    if (next !== this.paneX[d.side]) {
+      this.paneX = { ...this.paneX, [d.side]: next };
+      cx.notify();
+    }
+  }
+
+  endPaneDrag(cx) {
+    if (!this.paneDrag) return;
+    this.paneDrag = null; cx.notify();
   }
 
   // The commit box: one line, Enter commits. Shift+Enter would need a textarea; a commit

@@ -506,6 +506,14 @@ its own `config.json`. No network.
   Put `on_scroll_wheel((_e, cx) => cx.stop_propagation())` on the content wrapper: it
   stops the event at that element, above the list (which has already scrolled) and below
   the x-scroller.
+- **`render` is not a place for quadratic work.** Anything O(n·m) there — a per-pair LCS,
+  a nested scan — stalls the frame and the panel reports **"This view could not be
+  re-rendered / interrupted"**, which looks like a crash but is a timeout. Compute it once
+  per diff in the `showDiff()` task and cache it keyed by the array's identity
+  (`this.sidesCache`); `render` then only reads. A repaint must never recompute.
+- **A 400-character LCS cap is too generous when it runs per pair.** 227 rows × a 400²
+  table inside one frame is enough to be interrupted. 200 a side (40,000 cells) is a
+  fraction of a millisecond, and a line longer than that reads as one tinted block anyway.
 
 ## Done when
 
