@@ -31,10 +31,22 @@ menu:
 
 | Row | Items |
 |---|---|
-| a commit | **Open changes** · **Add commit to chat** · Copy commit hash · Copy subject |
-| a file inside a commit | **View diff** · **Open file at this commit** · Copy relative path · Add to chat |
+| a commit | **Add commit to chat** · Copy commit hash · Copy subject |
+| a file inside a commit | **Open file at this commit** · Copy relative path · Add to chat |
 | a changed file | **Stage** / **Unstage** (by section) · **Discard…** · **Open file** · Copy relative path · Add to chat |
 | a section header, a fold, "load more" | no menu |
+| `* Uncommitted changes` | no menu — pressing the row already opens the working tree |
+
+**No "Open changes" and no "View diff".** A single click already does both: a commit row
+runs `showCommit()`, a file inside one runs `showCommitDiff()`. A menu item that repeats
+the click is the same mistake as the key-hint strip (section 3) — it advertises something
+the panel already answers to. The uncommitted row is the same case: its only possible item
+would be "Open working tree", which is what clicking it does.
+
+**Copy relative path stays.** It is the one item here that the panel cannot do otherwise:
+the diff, the commit and the row all show the path, but none of them hands it to you as
+text. It is also what makes "Add to chat" useful for a path the agent's folder is not
+inside of.
 
 Deliberately absent, matching the rest of this mod: checkout, branch, tag, cherry-pick,
 reset, revert, drop. ADR 0007 scopes this panel to reading and to stage/unstage/discard/
@@ -99,8 +111,11 @@ The footer is computed once into a local and the guard tests *that*.
 - `herdr-app check mods/filetree-pro` passes.
 - The first tab reads **Files**; `1` and `2` still switch views, and the view survives a
   restart (the id did not change).
-- Right-clicking a commit in Changes offers the four commit items and **no** "New file
-  here" / "Delete".
+- Right-clicking a commit in Changes offers Add commit to chat and the two copy items,
+  and **no** "New file here" / "Delete" / "Open changes".
+- Right-clicking a file inside an open commit offers Open file at this commit, Copy
+  relative path and Add to chat, and **no** "View diff".
+- Right-clicking `* Uncommitted changes` opens no menu at all.
 - Right-clicking a changed file offers Stage (under Changes) or Unstage (under Staged),
   Discard…, Open file, Copy relative path, Add to chat.
 - "Open file at this commit" on a file from an older commit shows the old text, the title

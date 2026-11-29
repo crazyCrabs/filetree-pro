@@ -1760,23 +1760,21 @@ export default class FileTree extends View {
     let items, title;
     if (row.commit) {
       const c = row.commit;
-      // The uncommitted pseudo-row is not a commit: it has no sha to copy and no changes to
-      // open, so it only offers the working tree — the same thing pressing the row does.
-      if (c.uncommitted) { title = "Working tree"; items = [{ id: "g-work", label: "Open working tree", act: "work" }]; }
-      else {
-        title = short(c.sha);
-        items = [
-          { id: "g-open", label: "Open changes", act: "commit", sha: c.sha },
-          { id: "g-chat", label: "Add commit to chat", act: "chat", text: `commit ${short(c.sha)} "${c.subject ?? ""}" ` },
-          { id: "g-hash", label: "Copy commit hash", act: "copy", text: c.sha },
-          { id: "g-subj", label: "Copy subject", act: "copy", text: c.subject ?? "" },
-        ];
-      }
+      // The uncommitted pseudo-row has nothing of its own: pressing it already opens the
+      // working tree, so a menu with that one item repeated would be a menu with nothing.
+      if (c.uncommitted) return;
+      title = short(c.sha);
+      // No "Open changes": a click on the row already opens the commit.
+      items = [
+        { id: "g-chat", label: "Add commit to chat", act: "chat", text: `commit ${short(c.sha)} "${c.subject ?? ""}" ` },
+        { id: "g-hash", label: "Copy commit hash", act: "copy", text: c.sha },
+        { id: "g-subj", label: "Copy subject", act: "copy", text: c.subject ?? "" },
+      ];
     } else if (row.commitFile) {
       const sha = this.chg.commit?.sha;
       title = row.rel;
+      // No "View diff": a click on the row already shows it.
       items = [
-        { id: "g-diff", label: "View diff", act: "commitdiff", rel: row.rel },
         // A file the commit deleted has no version to open.
         ...(row.letter === "D" ? [] : [{ id: "g-file", label: "Open file at this commit", act: "showrev", rel: row.rel, sha }]),
         { id: "g-rel", label: "Copy relative path", act: "copy", text: row.rel },
@@ -1811,13 +1809,6 @@ export default class FileTree extends View {
     // menu was opened on.
     if (req.act === "stage" || req.act === "unstage" || req.act === "discard") this.marks = new Set();
     switch (req.act) {
-      case "work": {
-        this.chg = { ...this.chg, commit: null };
-        this.folded = { ...this.folded, work: false };
-        cx.notify(); return;
-      }
-      case "commit": this.showCommit(req.sha, cx); cx.notify(); return;
-      case "commitdiff": this.showCommitDiff(req.rel, cx); cx.notify(); return;
       case "showrev": this.show(req.rel, cx, false, false, req.sha); return;
       case "show": this.show(req.rel, cx); return;
       case "stage": this.gitAct("stage", cx); return;

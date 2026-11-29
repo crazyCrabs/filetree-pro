@@ -105,11 +105,12 @@ While the tree has the keyboard:
 
 Right-click a row for the menu: New file here, New folder here, Preview, Open in
 default app, Show in folder, Copy path, Send to agent, Delete. The **Changes** view has
-its own menu, built the way Git Graph's is: a commit offers Open changes, Add commit to
-chat and the two copy items; a file inside a commit offers View diff, Open file at this
-commit, Copy relative path and Add to chat; a changed file offers Stage or Unstage,
-Discard…, Open file, Copy relative path and Add to chat. Nothing there rewrites history —
-no checkout, branch, tag, cherry-pick or reset.
+its own menu, built the way Git Graph's is: a commit offers Add commit to chat and the
+two copy items; a file inside a commit offers Open file at this commit, Copy relative path
+and Add to chat; a changed file offers Stage or Unstage, Discard…, Open file, Copy
+relative path and Add to chat. Nothing there repeats what a click already does — there is
+no "Open changes" or "View diff" — and nothing rewrites history: no checkout, branch, tag,
+cherry-pick or reset.
 
 ## Changes
 
