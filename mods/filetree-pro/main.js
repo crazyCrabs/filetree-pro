@@ -357,6 +357,11 @@ function buildGraph(commits) {
     // tip, or a branch not in the log) takes the first free lane.
     let lane = at(c.sha);
     if (lane < 0) lane = claim(c.sha);
+    // Any *other* lane still waiting for this commit has just been drawn, and nothing will
+    // arrive to clear it. Two branches that converge on one parent leave that parent in two
+    // slots; `at()` only finds the first, so the second would keep drawing to the bottom of
+    // the list. Free it here, before `through` is read, so the line stops on this row.
+    for (let j = 0; j < lanes.length; j++) if (j !== lane && lanes[j] === c.sha) lanes[j] = null;
     const parents = c.parents ?? [];
     // Edges: the first parent continues on this lane; each other parent needs a lane,
     // reusing one already waiting for it if it has one.
@@ -2001,7 +2006,7 @@ export default class FileTree extends View {
   // once to measure, once to place), and a rejected call there drops every row silently.
   // A vertical is a 1.5px box, and a merge is a stack of short segments stepping across.
   laneGraph(row, g, t) {
-    const out = [], mid = ROW / 2, STEPS = 10;
+    const out = [], mid = ROW / 2, STEPS = 24;
     // Lines through the row: each lane still waiting for something.
     for (const lane of row.through) {
       out.push(div().absolute().top(0).left(laneX(lane) - 0.75).w(1.5).h(ROW).bg(laneColor(t, lane)));
@@ -2014,11 +2019,17 @@ export default class FileTree extends View {
       } else {
         // A curve is approximated by short vertical steps whose x follows a smooth ramp:
         // `t²(3-2t)` is the ease-in-out that keeps the join with the straight parts flat.
+        //
+        // 24 steps over a 13px fall is one box every 0.54px, and each box is taller than
+        // its step by 1.2px so consecutive boxes overlap. At 10 steps with a 0.6px overlap
+        // the boxes were separated by the anti-aliasing and the diagonal read as a dotted
+        // staircase on a rendered panel. `paint_path` would draw it as one bezier, but it
+        // is not legal inside a virtual list's renderer: tried, and every row vanished.
+        const ease = (u) => u * u * (3 - 2 * u);
         for (let i = 0; i < STEPS; i++) {
           const a = i / STEPS, b = (i + 1) / STEPS;
-          const ease = (u) => u * u * (3 - 2 * u);
           const xa = x1 + (x2 - x1) * ease(a), ya = mid + (ROW - mid) * a;
-          out.push(div().absolute().top(ya).left(xa - 0.75).w(1.5).h((ROW - mid) / STEPS + 0.6).bg(color));
+          out.push(div().absolute().top(ya).left(xa - 0.75).w(1.5).h((ROW - mid) / STEPS + 1.2).bg(color));
         }
       }
     }

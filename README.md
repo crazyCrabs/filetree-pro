@@ -151,7 +151,9 @@ the checked-out branch filled, tags in yellow, and a remote folded onto its bran
 `main origin/main`. On top sits `* Uncommitted changes (n)` when the tree is dirty;
 pressing it opens the Working tree fold rather than a second copy of the same files. Each commit
 sits on a lane, a merge is a ring with a curve to the lane its other parent took, and
-lanes keep their colour down the page so a branch is one line to follow. Picking a
+lanes keep their colour down the page so a branch is one line to follow. A branch's line
+ends on the commit where the branch ends — two branches meeting at one parent leave one
+line, not two. Picking a
 commit shows its files inside the fold, with the working tree still listed below it;
 `Esc` or the breadcrumb goes back to the log. Both the log and a commit are read-only:
 no stage or commit buttons there.

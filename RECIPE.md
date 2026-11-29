@@ -303,14 +303,33 @@ goes, the edges leaving for the next row, and which lanes pass straight through.
 the page and two neighbours never match. A commit with two parents draws as a ring
 (`bg` = background, `border_1` = its lane colour) rather than a filled dot.
 
+**A lane must be released when its commit arrives, on every slot.** `at()` is
+`lanes.indexOf(sha)`, so it finds **one** lane. Two branches that converge on the same
+parent leave that parent in two slots — `[d85612b, d85612b]` — and the second is never
+cleared, so its line draws to the bottom of the list. On `agent_cli_settings` that was a
+second vertical from the merge down to the last row, seven rows past where the branch
+ended. The fix is one loop before the parents are assigned:
+
+```js
+for (let j = 0; j < lanes.length; j++) if (j !== lane && lanes[j] === c.sha) lanes[j] = null;
+```
+
+It must run **before** `through` is read, so the line stops on the commit's own row.
+Trailing `null` slots are not popped (upstream does); a stale index costs one slot and
+keeps the lane's colour, since `laneColor()` cycles by index.
+
 **Gotcha.** `paint_path` (the `PathBuilder` API) is **not legal inside a virtual list's
 renderer**. That renderer is called twice per frame — once to measure a representative
 row, once to place the visible ones — and a rejected `paint_path` drops every row with no
 error at all: the list just stays blank while `rows.length` is correct. The graph is
-therefore drawn with plain boxes: a 1.5 px `div` per vertical, and a merge's curve as ten
+therefore drawn with plain boxes: a 1.5 px `div` per vertical, and a merge's curve as 24
 short segments whose x follows `t²(3-2t)` (the ease-in-out that keeps the join with the
-straight parts flat). Ten boxes per curve is cheaper than one path call that silently
-fails, and it stays inside the renderer's rules.
+straight parts flat). The step count and the overlap matter: at 10 steps with a 0.6px
+overlap the boxes were separated by anti-aliasing and the diagonal read as a **dotted
+staircase** on a rendered panel. 24 steps over a 13px fall is one box every 0.54px, and
+each is 1.2px taller than its step so consecutive boxes overlap. Re-tried `paint_path`
+here in 0.1.18 and it still blanks the whole list — the note above is current, not
+historical.
 
 **Gotcha.** A lane graph is the one place the row's height matters to more than layout:
 `logRow` must be `h(ROW)` with an `h(ROW)` graph column, not `h_full()`. A `h_full()`

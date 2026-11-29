@@ -65,7 +65,10 @@ three-way merge has something to work with:
     `commitBar()`; `remove()` grew the `discard` branch; `git.xy` is new
 11. the lane graph — `LANE_W` / `NODE_R` / `LANE_TONES`, `buildGraph()`, `laneX()` /
     `gwOf()` / `laneColor()`, `parentsOf()`, and `laneGraph()`; `readLog()` asks for
-    `%p` and stores `chg.graph`
+    `%p` and stores `chg.graph`. `buildGraph()` frees every other lane still waiting
+    for the commit it just drew (two branches converging on one parent leave that
+    parent in two slots, and `at()` only finds the first), and `laneGraph()` steps a
+    merge curve 24 times with a 1.2px overlap instead of 10 with 0.6px
 12. the graph's scope and labels — `LOG_PAGE` / `REF_MAX`, `parseRefs()`, `refPills()`,
     `refPill()`, `moreRow()`, `scopeBtn()`, `setLogScope()`, `loadMoreLog()`, the
     `logScope` / `logLimit` / `moreAsked` fields, the `--branches --tags [--remotes]
