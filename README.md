@@ -145,17 +145,17 @@ the message body (up to four lines), and `n files · +A −D` above the file lis
 
 **History** is a fold of this view, not a mode: it lists commits with a **lane graph**
 down the left, the way VS Code's Git Graph draws one. `All` in the filter box reads every
-branch and tag (`Rmt` adds the remote-tracking branches), so an unmerged branch is
-visible; 300 commits at a time, more as you scroll. Each row carries its **ref pills** —
+branch, tag and remote-tracking branch, so an unmerged branch is visible; 300 commits at a
+time, more as you scroll. Each row carries its **ref pills** —
 the checked-out branch filled, tags in yellow, and a remote folded onto its branch as
 `main origin/main`. On top sits `* Uncommitted changes (n)` when the tree is dirty;
 pressing it opens the Working tree fold rather than a second copy of the same files. Each commit
 sits on a lane and lanes keep their colour down the page so a branch is one line to
 follow. The checked-out commit is a **ring**; a merge is read from its curve, which
 crosses to the lane its other parent took. The geometry — lane pitch, node size, line
-width, and the twelve colours starting at blue — is VS Code Git Graph's own. A branch's line
-ends on the commit where the branch ends — two branches meeting at one parent leave one
-line, not two. Picking a
+width, and the twelve colours starting at blue — is VS Code Git Graph's own. A branch that
+merges back closes a **loop**: its line bends into the commit it joins, in the branch's own
+colour, instead of stopping at the row. Picking a
 commit shows its files inside the fold, with the working tree still listed below it;
 `Esc` or the breadcrumb goes back to the log. Both the log and a commit are read-only:
 no stage or commit buttons there.

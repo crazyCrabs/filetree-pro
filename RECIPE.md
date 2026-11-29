@@ -320,6 +320,27 @@ background at 0.75, Git Graph's halo.
 so two crossing lines show a gap in the lower one instead of blending. It doubles the
 element count per row and is still cheaper than a path call that silently fails.
 
+**A loop needs an edge, not just a freed lane.** A branch rejoining at a commit was handled
+by setting `lanes[j] = null` and nothing else, so its line **stopped dead at the row** — the
+loop Git Graph draws was missing entirely. The fix records the edge:
+
+```js
+converge.push({ from: j, to: lane, kind: "converge" }); lanes[j] = null;
+```
+
+and `laneGraph()` draws it from `y = 0` (the top of the row) to `y = mid` (the dot), while
+parent edges run `mid → ROW`. Git Graph's `lanes.js` emits the same segment
+(`[j, 0, lane, 0.5, j, …]`), and the fifth element is `j`: a converge segment keeps the
+**source** lane's colour, so the branch is one colour from its tip to the join.
+
+**`--remotes` is always on with `All`, and there is no `Rmt` button.** `--remotes` only adds
+commits reachable *solely* from a remote-tracking ref. Measured on all three repositories
+here — `cute_pet` 24→24, `agent_cli_settings` 16→16, `exam` 22→22 — the difference is
+**zero** on a synced repo, so the button was a no-op that looked broken. It is additive
+(`git log` lists a commit once however many refs reach it), so always passing it costs
+nothing and reveals commits when a remote is ahead. `%D` decorates `origin/master` either
+way, so the pills never needed the flag.
+
 **The lane graph.** `buildGraph(commits)`` runs once per log read, not per frame: it
 walks the commits newest-first and keeps `lanes`, an array where each slot holds the sha
 that lane is waiting for. A commit takes the lane waiting for it, or the first free lane

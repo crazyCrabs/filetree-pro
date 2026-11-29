@@ -365,15 +365,19 @@ function buildGraph(commits) {
     // tip, or a branch not in the log) takes the first free lane.
     let lane = at(c.sha);
     if (lane < 0) lane = claim(c.sha);
-    // Any *other* lane still waiting for this commit has just been drawn, and nothing will
-    // arrive to clear it. Two branches that converge on one parent leave that parent in two
-    // slots; `at()` only finds the first, so the second would keep drawing to the bottom of
-    // the list. Free it here, before `through` is read, so the line stops on this row.
-    for (let j = 0; j < lanes.length; j++) if (j !== lane && lanes[j] === c.sha) lanes[j] = null;
     const parents = c.parents ?? [];
+    // A branch that rejoins here closes a loop: its lane is freed, and the line bends from
+    // that lane's top into this commit's dot. Without the edge the line just stops at the
+    // row, which is what "no loop" looked like. Git Graph emits the same segment
+    // (`lanes.js`: `segments.push([j, 0, lane, 0.5, j, …])`), and it keeps the source
+    // lane's colour so the branch is one colour from its tip to the join.
+    const converge = [];
+    for (let j = 0; j < lanes.length; j++) {
+      if (j !== lane && lanes[j] === c.sha) { converge.push({ from: j, to: lane, kind: "converge" }); lanes[j] = null; }
+    }
     // Edges: the first parent continues on this lane; each other parent needs a lane,
     // reusing one already waiting for it if it has one.
-    const edges = [];
+    const edges = [...converge];
     if (parents.length) {
       lanes[lane] = parents[0];
       edges.push({ from: lane, to: lane, kind: "down" });
@@ -591,7 +595,7 @@ export default class FileTree extends View {
     // `remotes` adds the remote-tracking branches; both persist, because wanting all
     // branches is not a per-session mood.
     this.logLimit = LOG_PAGE; this.moreAsked = 0;
-    this.logScope = { all: Boolean(prefs.logAll), remotes: Boolean(prefs.logRemotes) };
+    this.logScope = { all: Boolean(prefs.logAll) };
     this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0;
     this.input = InputState.new({ placeholder: "Filter files" });
     this.input.on("change", (_e, cx) => this.search(this.input.value(), cx));
@@ -631,7 +635,7 @@ export default class FileTree extends View {
   }
 
   savePrefs() {
-    try { localStorage.setItem("prefs", JSON.stringify({ showHidden: this.showHidden, showSize: this.showSize, view: this.view, logAll: this.logScope?.all ?? false, logRemotes: this.logScope?.remotes ?? false })); } catch {}
+    try { localStorage.setItem("prefs", JSON.stringify({ showHidden: this.showHidden, showSize: this.showSize, view: this.view, logAll: this.logScope?.all ?? false })); } catch {}
   }
 
   setView(view, cx) {
@@ -916,7 +920,7 @@ export default class FileTree extends View {
     const hist = commit ? (commit.files ?? []).filter((f) => !q || f.rel.toLowerCase().includes(q)) : log;
     // The fold's title carries the scope: a 20px button's on-state is easy to miss, and
     // the header is where the consequence (what these rows are) is read.
-    const scopeNote = !commit && this.logScope?.all ? (this.logScope.remotes ? "all +remotes" : "all") : "";
+    const scopeNote = !commit && this.logScope?.all ? "all" : "";
     out.push({
       key: "fold:history", fold: "history", e: { name: "", dir: false },
       count: commit ? (commit.files ? hist.length : null) : log?.length ?? null,
@@ -1130,11 +1134,13 @@ export default class FileTree extends View {
   // call. `%D` is NUL-free and comma-space separated, so it survives the unit separator.
   readLog(cx) {
     if (!this.root) return;
-    const ctx = this.ctx, limit = this.logLimit ?? LOG_PAGE, scope = this.logScope ?? { all: false, remotes: false };
+    const ctx = this.ctx, limit = this.logLimit ?? LOG_PAGE, scope = this.logScope ?? { all: false };
     cx.spawn(async (cx) => {
       try {
         const args = ["log", "--date-order", "--decorate=full",
-          ...(scope.all ? ["--branches", "--tags", ...(scope.remotes ? ["--remotes"] : [])] : []),
+          // `--remotes` always rides with `--branches --tags`: it is additive, so it costs
+          // nothing on a synced repository and reveals commits on an unsynced one.
+          ...(scope.all ? ["--branches", "--tags", "--remotes"] : []),
           "--pretty=%h%x1f%p%x1f%an%x1f%ar%x1f%s%x1f%D", "-n", String(limit + 1)];
         const r = await exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
         if (!this.current(ctx)) return;
@@ -1814,11 +1820,10 @@ export default class FileTree extends View {
       cx.stop_propagation(); return;
     }
     else if (this.view === "changes" && k === "r") { this.readChanges(cx); cx.stop_propagation(); return; }
-    // The history's scope, the same two toggles as the buttons. Plain `a` is free here;
+    // The history's scope, the same toggle as the button. Plain `a` is free here;
     // `Ctrl+A` stays select-all.
     else if (this.view === "changes" && k === "a" && !ctrl) {
-      this.setLogScope(shift ? { all: this.logScope.all, remotes: this.logScope.all ? !this.logScope.remotes : false }
-        : { all: !this.logScope.all, remotes: this.logScope.all ? false : this.logScope.remotes }, cx);
+      this.setLogScope({ all: !this.logScope.all }, cx);
       cx.stop_propagation(); return;
     }
     else if (this.view === "changes" && k === "enter") { if (cur && !cur.header) this.openFile(cur.rel, cx); cx.stop_propagation(); return; }
@@ -2030,20 +2035,24 @@ export default class FileTree extends View {
     };
     // Lines through the row: each lane still waiting for something.
     for (const lane of row.through) seg(laneX(lane), 0, ROW, laneColor(t, lane));
-    // Edges leaving this row.
+    // Edges leaving this row. A `converge` edge is a branch rejoining: it runs from the
+    // top of its own lane into this commit's dot, so the two halves of the loop meet.
     for (const e of row.edges) {
-      const x1 = laneX(e.from), x2 = laneX(e.to), color = laneColor(t, e.to);
+      const x1 = laneX(e.from), x2 = laneX(e.to);
+      // A converging branch keeps its own colour, so it is one colour from tip to join.
+      const color = laneColor(t, e.kind === "converge" ? e.from : e.to);
+      const y0 = e.kind === "converge" ? 0 : mid, y1 = e.kind === "converge" ? mid : ROW;
       if (e.from === e.to) {
-        seg(x1, mid, ROW - mid, color);
+        seg(x1, y0, y1 - y0, color);
       } else {
-        // 24 steps over a 13px fall is one box every 0.54px, and each is taller than its
-        // step by 1.2px so consecutive boxes overlap. At 10 steps with a 0.6px overlap the
-        // boxes were separated by anti-aliasing and the diagonal read as a dotted staircase.
+        // 24 steps over the fall, each taller than its step by 1.2px so consecutive boxes
+        // overlap. At 10 steps with a 0.6px overlap the boxes were separated by
+        // anti-aliasing and the diagonal read as a dotted staircase.
         const ease = (u) => u * u * (3 - 2 * u);
         for (let i = 0; i < STEPS; i++) {
           const a = i / STEPS;
-          const xa = x1 + (x2 - x1) * ease(a), ya = mid + (ROW - mid) * a;
-          seg(xa, ya, (ROW - mid) / STEPS + 1.2, color);
+          const xa = x1 + (x2 - x1) * ease(a), ya = y0 + (y1 - y0) * a;
+          seg(xa, ya, (y1 - y0) / STEPS + 1.2, color);
         }
       }
     }
@@ -2482,10 +2491,16 @@ export default class FileTree extends View {
       btn("ft-unstage", "−", "Unstage the selection (u)", false, (cx) => this.gitAct("unstage", cx)),
       btn("ft-discard", "↺", "Discard the changes in the selection (x)", false, (cx) => this.gitAct("discard", cx)),
       btn("ft-chg-refresh", "⟳", "Re-read the working tree (r)", false, (cx) => this.readChanges(cx)),
-      // The history's scope. Text rather than a glyph: "All" and "Rmt" say what they do,
-      // and there is no icon for "every branch" in the shipped set.
-      scopeBtn("ft-log-all", "All", "All branches (a)", Boolean(this.logScope.all), (cx) => this.setLogScope({ all: !this.logScope.all, remotes: this.logScope.all ? false : this.logScope.remotes }, cx)),
-      scopeBtn("ft-log-rmt", "Rmt", this.logScope.all ? "Include remote branches (Shift+A)" : "Turn All on first", Boolean(this.logScope.all && this.logScope.remotes), (cx) => { if (this.logScope.all) this.setLogScope({ ...this.logScope, remotes: !this.logScope.remotes }, cx); }),
+      // The history's scope. Text rather than a glyph: "All" says what it does, and there
+      // is no icon for "every branch" in the shipped set.
+      //
+      // There is no separate "Rmt" button. `--remotes` only adds commits reachable solely
+      // from a remote-tracking ref (someone pushed, you have not pulled), and it is
+      // additive — `git log` lists each commit once however many refs reach it. So it is
+      // always passed with `All`: a synced repository gets the same rows, an unsynced one
+      // gets the commits the narrower list hid. A button that is a no-op on every synced
+      // repository reads as broken, which is how it read.
+      scopeBtn("ft-log-all", "All", "All branches, tags and remotes (a)", Boolean(this.logScope.all), (cx) => this.setLogScope({ all: !this.logScope.all }, cx)),
     ] : [
     ];
 
