@@ -1299,11 +1299,39 @@ export default class FileTree extends View {
     return keys.map((k) => byKey.get(k)).filter(Boolean);
   }
 
+  // The rows a given action can actually act on. The selection is not the plan: an
+  // untracked file is a legal mark but `git restore --staged` on it fails with
+  // "pathspec did not match any file(s) known to git", so marking one modification and
+  // one new file — the ordinary case — lit the error strip for a failure that was not
+  // the user's fault. A fully staged row likewise has nothing to add.
+  //
+  // A file that is both (`MM`) has two rows with two keys, so this keeps the index half
+  // for `unstage` and the working-tree half for `stage` — which is what the two rows
+  // meant all along.
+  actTargets(kind) {
+    const targets = this.changeTargets();
+    if (kind === "stage") return targets.filter((r) => r.section === "changed" || r.section === "conflict");
+    if (kind === "unstage") return targets.filter((r) => r.section === "staged");
+    return targets;
+  }
+
   // `git add`, `git restore --staged`, or a discard. A discard throws work away, so it
   // is the one that asks first; stage and unstage are one keypress and undoable.
   gitAct(kind, cx) {
-    const targets = this.changeTargets();
-    if (!targets.length || this.chg.busy) return;
+    if (this.chg.busy) return;
+    const targets = this.actTargets(kind);
+    // Nothing this action can reach. Saying so once is better than a button that looks
+    // broken: pressing "unstage" on a selection of only untracked files is a real thing
+    // to do, and it should answer.
+    if (!targets.length) {
+      const all = this.changeTargets();
+      if (all.length) {
+        notify({ title: kind === "unstage" ? "Nothing to unstage" : "Nothing to stage",
+          body: kind === "unstage" ? "Those files are not in the index" : "Those files are already staged",
+          level: "info", timeout: 1800 });
+      }
+      return;
+    }
     if (kind === "discard") {
       const items = targets.map((r) => ({ rel: r.rel, dir: false, link: false, git: r.xy === "??" ? "untracked" : "tracked" }));
       openOverlay({ mod: MOD, kind: "dialog", width: 440, height: 260, props: { confirm: { root: this.root, on: this.on, items, discard: true } } });
@@ -3074,6 +3102,17 @@ export default class FileTree extends View {
       }))));
 
     // Tools sit beside the filter box and change with the view.
+    //
+    // The Changes view's three git buttons count what they would act on, not what is
+    // marked: a selection of one modification and one untracked file gives stage 1 and
+    // unstage 0, which is the truth about what each will do. Counted from the `rows` this
+    // render already built — calling `changeTargets()` here would rebuild the whole tree
+    // three times per frame, and `render` must stay cheap.
+    const selKeys = this.marks.size ? this.marks : new Set(this.cursor ? [this.cursor] : []);
+    const selFiles = this.view === "changes" ? rows.filter((r) => r.section && !r.commitFile && selKeys.has(r.key)) : [];
+    const stageN = selFiles.filter((r) => r.section === "changed" || r.section === "conflict").length;
+    const unstageN = selFiles.filter((r) => r.section === "staged").length;
+    const discardN = selFiles.length;
     const tools = this.view === "tree" ? [
       btn("ft-newfile", "+", "New file (n) · Shift+n for a folder", false, (cx) => this.newThing("file", cx)),
       btn("ft-up", "↑", "Up a folder", false, () => { if (!this.root) return; this.follow = false; this.pinned = this.root.replace(/[\\/][^\\/]+[\\/]?$/, "") || "/"; this.pinnedOn = this.on; }),
@@ -3082,9 +3121,21 @@ export default class FileTree extends View {
       btn("ft-size", "Σ", this.showSize ? "Hide sizes" : "Show sizes", Boolean(this.showSize), () => { this.showSize = !this.showSize; this.savePrefs(); }),
       btn("ft-collapse", "⊟", "Collapse all", false, (cx) => this.collapseAll(cx)),
     ] : this.view === "changes" ? [
-      btn("ft-stage", "+", "Stage the selection (s)", false, (cx) => this.gitAct("stage", cx)),
-      btn("ft-unstage", "−", "Unstage the selection (u)", false, (cx) => this.gitAct("unstage", cx)),
-      btn("ft-discard", "↺", "Discard the changes in the selection (x)", false, (cx) => this.gitAct("discard", cx)),
+      // `✓` and `−`, not `+` and `−`. The Files view's first button is `+` for "new
+      // file", and this row's first button was `+` for "stage the selection" — same
+      // place, same glyph, opposite meanings, and neither mistake is undone by the key
+      // that made it. Only `+` collided: Files has no `−`, so unstage keeps it.
+      //
+      // `↥` was tried for unstage and rejected on a screenshot: at 12px it renders as
+      // `↑`, which is the Files view's "up a folder" — the same collision, moved.
+      //
+      // The count is in the tooltip and the button lights up when several rows are
+      // marked. A tooltip alone only reaches someone already hovering the button they
+      // were unsure about; the question this answers is "one file or nine?", and colour
+      // answers it without spending a pixel of the width the file name needs.
+      btn("ft-stage", "✓", `Stage ${stageN === 1 ? "the selection" : `${stageN} files`} (s)`, stageN > 1, (cx) => this.gitAct("stage", cx)),
+      btn("ft-unstage", "−", `Unstage ${unstageN === 1 ? "the selection" : `${unstageN} files`} (u)`, unstageN > 1, (cx) => this.gitAct("unstage", cx)),
+      btn("ft-discard", "↺", `Discard the changes in ${discardN === 1 ? "the selection" : `${discardN} files`} (x)`, discardN > 1, (cx) => this.gitAct("discard", cx)),
       btn("ft-chg-refresh", "⟳", "Re-read the working tree (r)", false, (cx) => this.readChanges(cx)),
       // The history's scope. Text rather than a glyph: "All" says what it does, and there
       // is no icon for "every branch" in the shipped set.
