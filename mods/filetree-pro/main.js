@@ -1958,8 +1958,11 @@ export default class FileTree extends View {
       .when(Boolean(pill.remote), (el) => el.child(h_flex().h_full().px(4).gap(3).items_center()
         .border_l(1).border_color(edge)
         .when(current, (d) => d.bg(alpha(t.background, 0.25)))
+        // The remote's own name, not the branch: the branch is the left half, so repeating
+        // it here read as two branches called master. `origin/master` → `origin`, which is
+        // the question this half answers — where the branch is.
         .child(div().max_w(REF_MAX * 4).truncate().font_family(mono).text_size(10).text_color(current ? fg : t.muted)
-          .child(pill.remote.slice(pill.remote.indexOf("/") + 1)))));
+          .child(pill.remote.slice(0, pill.remote.indexOf("/"))))));
   }
 
   logRow(r, t, R) {

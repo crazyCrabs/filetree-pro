@@ -138,7 +138,8 @@ so there is always a way back. It always asks first.
 the stock Changes panel does. The message box is one line — a commit subject. A body
 belongs in `git commit -v` or the terminal.
 
-The commit you are on is **tinted in its lane colour** with a medium subject, so "where am
+A branch that has a remote shows one pill with two halves: the branch, then **where** it
+is (`master | origin`). The commit you are on is **tinted in its lane colour** with a medium subject, so "where am
 I" survives a list of 300. Picking a commit shows who wrote it: subject, `author · age`,
 the message body (up to four lines), and `n files · +A −D` above the file list.
 

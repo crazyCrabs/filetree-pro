@@ -73,7 +73,8 @@ three-way merge has something to work with:
     pseudo-commit and the `log:more` row in `changeRowsFiltered()`, the `r.more` /
     `r.dirty` branches in `row()` and `press()`, the `a` / `Shift+A` keys, the `here`
     tint in `logRow()`, and `commitMeta()` with the `%an%x1f%ae%x1f%ar%x1f%P%x1f%B`
-    read in `showCommit()`
+    read in `showCommit()`. `refPill()`'s remote half reads the remote's own name
+    (`origin/master` → `origin`), where upstream's is the branch name repeated
 13. folds and the draggable diff — `this.folded` / `this.diffH` / `this.diffDrag` /
     `this.diffActual` / `this.height`, `DIFF_DEFAULT` / `CHROME_H`, `foldRow()`,
     `diffArea()` / `diffAutoHeight()` / `clampDiffH()` / `moveDiffDrag()` /

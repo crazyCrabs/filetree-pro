@@ -268,6 +268,15 @@ on-state) and `a` / `Shift+A` do the same from the keyboard. The History fold's 
 appends `all` / `all +remotes` — a 20px button's on-state is easy to miss, and the
 header is where the consequence is read.
 
+**A pill's two halves answer two questions.** The left half is the branch, the right half
+is **where** that branch is — the remote's name, not the branch name again.
+`pill.remote` holds `origin/master`, and the renderer must slice **before** the slash
+(`slice(0, indexOf("/"))`). Slicing after it draws `master | master`, which reads as two
+branches of the same name; that is exactly the bug reported from `D:\WORK\cute_pet`.
+`refPills()` keeps only one remote per branch (`host.remote = r.name` is a single
+assignment), and a second remote falls through to a pill of its own — deliberate, because
+`origin | upstream` would eat a 372px row.
+
 **The HEAD row.** `logRow()` tints the row HEAD sits on with `alpha(lane, 0.10)` — its own
 lane colour, so the tint reads as part of the line. `here` is
 `pills.some((p) => p.head) || refs.some((x) => x.kind === "detached")`: a detached HEAD is
