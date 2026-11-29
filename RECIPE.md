@@ -1,10 +1,12 @@
 # filetree-pro
 
-An IDE-style file tree for the side panel of any Herdr layout, forked from
-[cybertron288/herdr-mods](https://github.com/cybertron288/herdr-mods)'s `filetree`
-(MIT). It follows the folder of the focused terminal, shows git colours and line
-counts, filters across folders you have not opened — and, unlike upstream, lets you
-**edit a file in place and create files and folders**.
+An IDE-style file tree for Herdr side panels, forked from
+[cybertron288/herdr-mods](https://github.com/cybertron288/herdr-mods)'s filetree (MIT).
+It follows the focused terminal's folder, shows git colours and line counts, and unlike
+upstream edits files in place, creates files and folders, and deletes to the Recycle Bin.
+A Changes view stages, unstages, discards and commits, with a two-column diff that
+highlights changed characters like VS Code's editor, and a History fold draws the log as
+a Git Graph style lane graph.
 
 ![filetree-pro](preview.png)
 
