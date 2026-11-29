@@ -2263,13 +2263,19 @@ export default class FileTree extends View {
       // upstream, and what the working tree totals. The tree already colours its rows
       // and its job is opening files, so there it was only eating 60px.
       .when(chg, (el) => el.child(this.summary(t)))
-      .child(h_flex().flex_none().mx(6).mt(6).mb(4).gap(2).items_center()
-        .child(h_flex().flex_1().min_w(0).h(26).px(8).gap(6).items_center().rounded(R).bg(t.canvas ?? t.background).border_1().border_color(this.typing ? t.accent : t.input ?? t.border).cursor_text()
+      // One box: the field and its tools share a background and a border, so the row is
+      // one object. The tools used to sit beside the box and took the width the field
+      // needed — on a 372px panel that made the typed-into control the narrowest thing on
+      // the row. `Input` is the `flex_1`, so what gives way is the text area.
+      .child(h_flex().flex_none().mx(6).mt(6).mb(4).items_center()
+        .child(h_flex().flex_1().min_w(0).h(26).pl(8).pr(4).gap(4).items_center().rounded(R).bg(t.canvas ?? t.background).border_1().border_color(this.typing ? t.accent : t.input ?? t.border).cursor_text()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .child(svg(ICON("search")).size(12).flex_none().text_color(t.dim))
           .child(Input.new(this.input).flex_1().h_full().text_size(12).text_color(t.foreground))
-          .when(Boolean(this.query), (el) => el.child(div().id("ft-clear").flex_none().text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => this.clearSearch(cx)).child("×"))))
-        .children(tools))
+          .when(Boolean(this.query), (el) => el.child(div().id("ft-clear").flex_none().text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => this.clearSearch(cx)).child("×")))
+          // The divider says where the text stops and the actions start.
+          .when(tools.length > 0, (el) => el.child(div().flex_none().w(1).h(14).bg(t.border)))
+          .children(tools)))
       .when(Boolean(crumb), (el) => el.child(h_flex().flex_none().mx(6).mb(2).h(20).px(8).gap(6).items_center().rounded(R).bg(alpha(t.accent, 0.12)).text_size(11)
         // Only the open commit closes. The log stays: it is a fold of this view (ADR 0009),
         // so dropping it left the history empty until the 10-second refresh re-read it.
