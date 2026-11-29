@@ -48,8 +48,19 @@ only when its pane overflows:
   on the panel root keeps following the pointer (the same reason `diffDrag` lives on the root
   — `on_mouse_move` only fires while its own element is hovered).
 
-`this.paneDrag = { pane, trackX, trackW, thumbW }` while dragging, cleared by
-`on_mouse_up` / `on_hover(false)` exactly like `diffDrag`.
+**The drag is driven by the pointer's travel, not by its position.** A press reports
+`local_position` relative to the bar; the move arrives on the panel root, whose coordinates
+are a different origin. Deriving a position from the move therefore compared two frames and
+the thumb did not move. So the press records `fromX` (window px) and `fromOffset` (the
+current offset), and each move applies the *delta*:
+
+```js
+const dx = (e.position.x - d.fromX) / zoom;
+const next = d.fromOffset + (dx / d.travel) * d.max;   // clamped to [0, d.max]
+```
+
+A delta is the same in both frames, which is why this works where the absolute version did
+not. `this.paneDrag` is cleared by `on_mouse_up` / `on_hover(false)` exactly like `diffDrag`.
 
 `Scrollbar` is not used for these: it pairs with a scroll *area* by name, and there is no
 area here — the offset is script state, not a scroller's. Drawing the thumb is a dozen lines
@@ -100,3 +111,11 @@ as a threshold, where the distinction did not matter.)
   interruption. Before the cache — and with `INLINE_MAX = 400` — the same diff reported
   "This view could not be re-rendered / interrupted at inlineDiff", because the LCS ran on
   every changed pair inside `render`.
+- `inlineDiff` cost, measured on a 278-pair diff: **13.8 ms before** the common
+  prefix/suffix trim, **1.8 ms after**. A worst case of 99 fully-rewritten 200-character
+  pairs went from 29 ms to **0.15 ms** once a wholesale rewrite (`MID_MAX`) skips the table.
+  Caching alone was not enough: `render` can run before the pre-compute, so the function
+  itself had to be cheap.
+- Drag arithmetic, checked by driving `movePaneDrag` directly with `travel=200, max=400`:
+  pointer `100 → 0`, `160 → 120`, `220 → 240`, `400 → 400` (clamped). A 60 px move scrolls
+  120 px, the ratio `max / travel`.

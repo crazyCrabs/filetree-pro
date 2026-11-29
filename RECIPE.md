@@ -512,8 +512,20 @@ its own `config.json`. No network.
   per diff in the `showDiff()` task and cache it keyed by the array's identity
   (`this.sidesCache`); `render` then only reads. A repaint must never recompute.
 - **A 400-character LCS cap is too generous when it runs per pair.** 227 rows × a 400²
-  table inside one frame is enough to be interrupted. 200 a side (40,000 cells) is a
-  fraction of a millisecond, and a line longer than that reads as one tinted block anyway.
+  table inside one frame is enough to be interrupted. Trim the common prefix and suffix
+  before building the table — a typical one-word edit then costs a 1×1 table instead of
+  400×400 — and skip the table entirely when both middles are long (`MID_MAX`), because a
+  wholesale rewrite reads as one tinted block anyway. Measured on a 278-pair diff: 13.8 ms
+  before the trim, 1.8 ms after; worst case 29 ms → 0.15 ms.
+- **Caching a slow function is not a fix on its own.** `render` can run before the
+  pre-compute that fills the cache (a width change, a theme change, a notify from anywhere),
+  so the slow path is still reachable. Make the function cheap *and* cache it.
+- **`on_mouse_down` and `on_mouse_move` may not share an origin.** A press on a bar reports
+  `local_position` relative to that bar; the move arrives on whatever element holds
+  `on_mouse_move` — here the panel root — so `position` is relative to a different frame.
+  Mixing them makes a drag that does not move, or jumps. Record the press's `position` and
+  the starting value, then drive the drag by the **delta**; a delta is the same in both
+  frames. This is what `diffDrag` already did, and what `paneDrag` now does.
 
 ## Done when
 

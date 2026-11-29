@@ -548,26 +548,47 @@ const diffTint = (t, kind) => (kind === "+" ? t.ansi2 : kind === "-" ? t.ansi1 :
 // offsets into each text. Used to tint the changed characters inside a changed line, the
 // way VS Code's diff editor does.
 //
-// A plain LCS over characters. Capped at `INLINE_MAX` a side: a minified line is thousands
-// of characters, the table is quadratic, and this runs inside a frame. 200 a side is a
-// 40,000-cell table, which is a fraction of a millisecond; past it the row keeps only its
-// whole-line tint, which is what a very long line shows anyway.
-const INLINE_MAX = 200;
+// A plain LCS over characters, but only over the part that actually differs: the common
+// prefix and suffix are trimmed first, so `const a = f(x, y)` vs `const a = g(x, y)` costs a
+// table over one character instead of two hundred. Without the trim a 278-row diff measured
+// 14 ms and its worst case 29 ms — enough to blow a frame budget when `render` ran it, which
+// is what reported "This view could not be re-rendered / interrupted".
+//
+// What remains is capped at `INLINE_MAX` a side. Past that the row keeps only its whole-line
+// tint, which is all a very long line shows anyway.
+const INLINE_MAX = 400;
+// A whole-diff budget, not just a per-line one. Even with the prefix/suffix trim, a diff made
+// of many fully-rewritten long lines costs a table each; 100 such pairs measured 35 ms, which
+// blows a frame. The first `INLINE_BUDGET` pairs are compared character by character and the
+// rest keep only their line tint — which is what a wholesale rewrite shows anyway.
+const INLINE_BUDGET = 400;
 function inlineDiff(a, b) {
   if (a === b) return null;
   const n = Math.min(a.length, INLINE_MAX), m = Math.min(b.length, INLINE_MAX);
   if (!n || !m) return null;
-  // Truncated to the cap the two sides can come out equal — `long` and `long + "y"`. There
-  // is nothing to tint then, and an empty span list would make the renderer paint nothing.
   if (a.slice(0, n) === b.slice(0, m)) return null;
-  // LCS lengths, one row at a time, then a walk back to collect the differing spans.
-  // `table[i]` is the row for the first `i` characters of `a`, so `table[i - 1][j]` and
-  // `table[i][j - 1]` are the two neighbours the walk compares.
-  const table = [new Uint16Array(m + 1)];
-  for (let i = 1; i <= n; i++) {
-    const prev = table[i - 1], cur = new Uint16Array(m + 1);
-    for (let j = 1; j <= m; j++) {
-      cur[j] = a[i - 1] === b[j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], cur[j - 1]);
+  // Common prefix, then common suffix of what is left. `head + tail <= n` keeps the two
+  // from overlapping on a short line.
+  let head = 0;
+  while (head < n && head < m && a[head] === b[head]) head++;
+  let tail = 0;
+  while (tail < n - head && tail < m - head && a[n - 1 - tail] === b[m - 1 - tail]) tail++;
+  const aMid = n - head - tail, bMid = m - head - tail;
+  if (!aMid && !bMid) return null;
+  // One side is wholly contained in the other: a pure insert or delete, no table needed.
+  if (!aMid) return { left: [], right: [[head, head + bMid]] };
+  if (!bMid) return { left: [[head, head + aMid]], right: [] };
+  // A wholesale rewrite of a long line: the middles are both long and share nothing, so the
+  // table would be quadratic for a result that reads as "the whole line changed". Past
+  // `MID_MAX` a side the row keeps only its line tint — which is what it would look like.
+  const MID_MAX = 60;
+  if (aMid > MID_MAX && bMid > MID_MAX) return null;
+  // LCS over the middles only.
+  const table = [new Uint16Array(bMid + 1)];
+  for (let i = 1; i <= aMid; i++) {
+    const prev = table[i - 1], cur = new Uint16Array(bMid + 1);
+    for (let j = 1; j <= bMid; j++) {
+      cur[j] = a[head + i - 1] === b[head + j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], cur[j - 1]);
     }
     table.push(cur);
   }
@@ -578,14 +599,14 @@ function inlineDiff(a, b) {
     const last = arr[arr.length - 1];
     if (last && last[0] === at + 1) last[0] = at; else arr.push([at, at + 1]);
   };
-  let i = n, j = m;
+  let i = aMid, j = bMid;
   while (i > 0 && j > 0) {
-    if (a[i - 1] === b[j - 1]) { i--; j--; }
-    else if (table[i - 1][j] >= table[i][j - 1]) { push(left, i - 1); i--; }
-    else { push(right, j - 1); j--; }
+    if (a[head + i - 1] === b[head + j - 1]) { i--; j--; }
+    else if (table[i - 1][j] >= table[i][j - 1]) { push(left, head + i - 1); i--; }
+    else { push(right, head + j - 1); j--; }
   }
-  while (i > 0) { push(left, --i); }
-  while (j > 0) { push(right, --j); }
+  while (i > 0) { push(left, head + --i); }
+  while (j > 0) { push(right, head + --j); }
   // The walk collected runs back to front; the renderer wants them in reading order.
   left.reverse(); right.reverse();
   return { left, right };
@@ -601,6 +622,9 @@ function inlineDiff(a, b) {
 // also widen the old side.
 function diffSides(rows) {
   const left = [], right = [];
+  // Pairs still allowed to be compared character by character. Decremented per paired row,
+  // so a diff of many fully-rewritten long lines stops tinting instead of stalling a frame.
+  let budget = INLINE_BUDGET;
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
     if (r.kind === "-" || r.kind === "+") {
@@ -613,7 +637,7 @@ function diffSides(rows) {
       i--;
       for (let k = 0; k < Math.max(del.length, add.length); k++) {
         const l = del[k], g = add[k];
-        const inline = l && g ? inlineDiff(l.text, g.text) : null;
+        const inline = l && g && budget > 0 ? (budget--, inlineDiff(l.text, g.text)) : null;
         left.push(l ? { text: l.text, kind: "-", number: l.o, inline: inline?.left ?? null } : { text: "", kind: "" });
         right.push(g ? { text: g.text, kind: "+", number: g.n, inline: inline?.right ?? null } : { text: "", kind: "" });
       }
@@ -2418,12 +2442,16 @@ export default class FileTree extends View {
       if (!max) return track;
       return track.on_mouse_down("left", (e, cx) => {
         cx.stop_propagation();
-        const z = settings().zoom ?? 1;
-        // `local_position` is already relative to the bar, which is what the thumb's
-        // geometry is in. `position` is window px and would need the bounds subtracted.
-        const at = (e.local_position?.x ?? 0) / z;
-        this.paneDrag = { side, travel, max, grab: at >= x && at <= x + thumbW ? at - x : thumbW / 2 };
-        this.movePaneDrag(e, cx);
+        // `grab` is the pointer's distance from the thumb's left edge, in bar px. The move is
+        // reported on the panel root (where `on_mouse_move` lives), whose coordinates are a
+        // *different* origin — so the drag is driven by the pointer's delta from here rather
+        // than by re-deriving a position from the move event.
+        const at = (e.local_position?.x ?? 0) / (settings().zoom ?? 1);
+        this.paneDrag = {
+          side, travel, max,
+          grab: at >= x && at <= x + thumbW ? at - x : thumbW / 2,
+          fromX: e.position.x, fromOffset: this.paneX[side],
+        };
       });
     };
     return h_flex().w_full().h(BAR).flex_none()
@@ -2990,15 +3018,13 @@ export default class FileTree extends View {
     if (!d) return;
     if (e.pressed_button === undefined) { this.paneDrag = null; cx.notify(); return; }
     const z = settings().zoom ?? 1;
-    // A move reports window px plus the element's bounds; a press reports `local_position`
-    // already relative to it. Prefer the local one and fall back to subtracting the origin.
-    const localX = e.local_position !== undefined
-      ? e.local_position.x
-      : e.position.x - (e.bounds?.x ?? 0);
-    // Where the thumb's left edge wants to be, in the bar's own px, then back to an offset.
-    const want = localX / z - d.grab;
-    const at = Math.max(0, Math.min(d.travel, want));
-    const next = Math.round((at / d.travel) * d.max);
+    // Driven by the pointer's travel since the press, not by its position within the bar.
+    // The press is reported relative to the bar and the move relative to the panel root, so
+    // mixing the two origins made the thumb jump or not move at all. A delta is the same in
+    // both frames. `travel` is in bar px and `max` in content px, so the ratio maps one to
+    // the other: dragging the thumb across its travel covers the whole overflow.
+    const dx = (e.position.x - d.fromX) / z;
+    const next = Math.max(0, Math.min(d.max, Math.round(d.fromOffset + (dx / d.travel) * d.max)));
     if (next !== this.paneX[d.side]) {
       this.paneX = { ...this.paneX, [d.side]: next };
       cx.notify();
