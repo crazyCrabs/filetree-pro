@@ -293,6 +293,33 @@ same `Promise.all` as the two file reads. `%ar` is git's relative date, so no fo
 is needed. The body is capped by `max_h(66)` — four lines of 11px at 1.5 line height —
 because the API has no line clamp.
 
+**The graph's numbers are Git Graph's, read from its source.** Not estimated from a
+screenshot — `mhutchie/vscode-git-graph` publishes them:
+
+| | value | where |
+|---|---|---|
+| lane pitch | 16 | `src/config.ts:279` `grid.x` |
+| first lane offset | 16 | same line, `grid.offsetX` |
+| node radius | 4 | `web/graph.ts`, `circle.setAttribute('r', '4')` |
+| line width | 2 | `web/styles/main.css`, `path.line` |
+| halo width | 4 | same file, `path.shadow` |
+| colours | 12, `#0085d9` first | `src/config.ts:274` |
+
+`laneX()` is `lane * LANE_W + LANE_W`, not `+ LANE_W / 2`: `offsetX: 16` is a **whole
+lane's worth** of lead-in, which is why Git Graph's graph never touches the panel edge.
+`ROW` stays 26 rather than their 24 — it is shared with every file row.
+
+**The ring means HEAD, not merge.** Git Graph rings `isCurrent` and fills everything else
+(`if (this.isCurrent) { class 'current'; stroke } else { fill }`). We had it on
+`edges.length > 1`, so every merge got a ring and the checked-out commit did not. A merge
+is read from its curve now, which is where Git Graph reads it from. The ring is
+`border_2` with the panel background inside; a filled node gets `border_1` in the
+background at 0.75, Git Graph's halo.
+
+**Every segment is painted twice** — a 4px background-coloured box, then the 2px colour —
+so two crossing lines show a gap in the lower one instead of blending. It doubles the
+element count per row and is still cheaper than a path call that silently fails.
+
 **The lane graph.** `buildGraph(commits)`` runs once per log read, not per frame: it
 walks the commits newest-first and keeps `lanes`, an array where each slot holds the sha
 that lane is waiting for. A commit takes the lane waiting for it, or the first free lane

@@ -325,7 +325,13 @@ function parseNumstat(stdout, git) {
 // lane ends and a line where it continues. The lanes are computed once per log read, not
 // per frame: `laneOf` walks the commits newest-first and keeps a table of which sha each
 // lane is waiting for.
-const LANE_W = 12, NODE_R = 3.4;
+// The graph's geometry is VS Code Git Graph's, read from its source rather than estimated
+// from a screenshot: `src/config.ts` has `grid: { x: 16, y: 24, offsetX: 16, offsetY: 12 }`
+// and `web/graph.ts` draws the node with `r = 4`. `offsetX` is a whole lane's worth, which
+// is why their graph never touches the panel edge. Our row height stays 26 — it is shared
+// with every file row in the list, and 24 would re-densify the panel for one column.
+const LANE_W = 16, NODE_R = 4;
+const LINE_W = 2, HALO_W = 4;
 // How many commits the history reads at a time, and how many more each scroll-to-end asks
 // for. `herdr-git-graph` uses 300; the extra commit past the page is what says there is
 // another page, so no second call is needed to know.
@@ -334,9 +340,11 @@ const LOG_PAGE = 300;
 // should stay three readable pills rather than one eating the subject.
 const REF_MAX = 22;
 
-// Colors cycle so two neighbours never read alike. Indexed by lane, not by branch: a
-// lane is a column on screen, and the same column should keep its colour down the page.
-const LANE_TONES = ["ansi5", "ansi6", "ansi2", "ansi4", "ansi3", "ansi1"];
+// Git Graph's own twelve, in its order (`src/config.ts:274`), so lane 0 is the same blue
+// it starts with. Literals rather than theme keys because the point is to match a picture
+// that does not follow our theme; they are picked to survive a light theme too.
+const LANE_TONES = ["#0085d9", "#d9008f", "#00d90a", "#d98500", "#a300d9", "#ff0000",
+  "#00d9cc", "#e138e8", "#85d900", "#dc5b23", "#6f24d6", "#ffcc00"];
 
 // One pass over the log. `parent` lists a commit's parents in order, so the first parent
 // stays on the same lane (that is the "main line" Git Graph draws) and the rest branch off.
@@ -429,13 +437,14 @@ function refPills(refs) {
   return pills;
 }
 
-// The lane a row sits on, in pixels from the graph's left edge.
-const laneX = (lane) => lane * LANE_W + LANE_W / 2;
-// The graph column's width: at least one lane, plus a little air on the right.
-const gwOf = (g) => Math.max(LANE_W, (g?.width ?? 1) * LANE_W) + 4;
-// The theme colour for a lane. Lanes beyond the palette wrap, which is fine: they are far
-// apart by then.
-const laneColor = (t, lane) => t[LANE_TONES[lane % LANE_TONES.length]] ?? t.dim;
+// The lane a row sits on, in pixels from the graph's left edge. The first lane is a full
+// pitch in, matching Git Graph's `offsetX: 16`, which is why its graph clears the edge.
+const laneX = (lane) => lane * LANE_W + LANE_W;
+// The graph column's width: the leading offset, one pitch per lane, and a little air.
+const gwOf = (g) => (Math.max(1, g?.width ?? 1) + 1) * LANE_W + 4;
+// The colour for a lane. Lanes beyond the palette wrap, which is fine: they are far apart
+// by then. The tones are literals (Git Graph's), not theme keys, so no `t` is consulted.
+const laneColor = (t, lane) => LANE_TONES[lane % LANE_TONES.length];
 
 // ── the Changes view ───────────────────────────────────────────────────────────────────
 // A file's two status letters, as git writes them: X is the index, Y the working tree.
@@ -1988,7 +1997,7 @@ export default class FileTree extends View {
       // The selection wins over the tint: the cursor is what the keys act on.
       .when(here && !selected && !marked, (el) => el.bg(alpha(lane, 0.10)))
       .when(selected, (el) => el.bg(t.selected)).when(!selected && !marked, (el) => el.hover((s) => s.bg(t.hover)))
-      .child(div().w(gw).flex_none().h(ROW).relative().when(Boolean(row), (el) => el.child(this.laneGraph(row, g, t))))
+      .child(div().w(gw).flex_none().h(ROW).relative().when(Boolean(row), (el) => el.child(this.laneGraph(row, g, t, here))))
       .child(div().flex_none().text_size(11).font_family(settings().font_family ?? "JetBrains Mono").text_color(c.uncommitted ? t.dim : t.ansi6 ?? t.dim).child(c.sha))
       // Labels before the subject, both inside one clipping row: many labels never push
       // the age off the end.
@@ -2004,41 +2013,48 @@ export default class FileTree extends View {
   // The lane picture for one row. Drawn with plain boxes rather than `paint_path`: the
   // path API is not legal inside a virtual list's renderer (it is called twice per frame,
   // once to measure, once to place), and a rejected call there drops every row silently.
-  // A vertical is a 1.5px box, and a merge is a stack of short segments stepping across.
-  laneGraph(row, g, t) {
+  //
+  // Every segment is painted twice, the way Git Graph does it: a background-coloured halo
+  // 4px wide, then the 2px colour on top. Where two lines cross, the halo cuts a gap so the
+  // upper one reads as passing over. A merge's curve is a stack of short segments whose x
+  // follows `t²(3-2t)`, the ease-in-out that keeps the join with the straight parts flat.
+  //
+  // `here` is HEAD, not "is a merge": Git Graph rings `isCurrent` and fills everything else
+  // (`web/graph.ts`), so a merge is read from its curve rather than from its dot.
+  laneGraph(row, g, t, here) {
     const out = [], mid = ROW / 2, STEPS = 24;
+    // A segment is a halo box and a colour box, both centred on `x`.
+    const seg = (x, y, h, color) => {
+      out.push(div().absolute().top(y).left(x - HALO_W / 2).w(HALO_W).h(h).bg(t.background));
+      out.push(div().absolute().top(y).left(x - LINE_W / 2).w(LINE_W).h(h).bg(color));
+    };
     // Lines through the row: each lane still waiting for something.
-    for (const lane of row.through) {
-      out.push(div().absolute().top(0).left(laneX(lane) - 0.75).w(1.5).h(ROW).bg(laneColor(t, lane)));
-    }
+    for (const lane of row.through) seg(laneX(lane), 0, ROW, laneColor(t, lane));
     // Edges leaving this row.
     for (const e of row.edges) {
       const x1 = laneX(e.from), x2 = laneX(e.to), color = laneColor(t, e.to);
       if (e.from === e.to) {
-        out.push(div().absolute().top(mid).left(x1 - 0.75).w(1.5).h(ROW - mid).bg(color));
+        seg(x1, mid, ROW - mid, color);
       } else {
-        // A curve is approximated by short vertical steps whose x follows a smooth ramp:
-        // `t²(3-2t)` is the ease-in-out that keeps the join with the straight parts flat.
-        //
-        // 24 steps over a 13px fall is one box every 0.54px, and each box is taller than
-        // its step by 1.2px so consecutive boxes overlap. At 10 steps with a 0.6px overlap
-        // the boxes were separated by the anti-aliasing and the diagonal read as a dotted
-        // staircase on a rendered panel. `paint_path` would draw it as one bezier, but it
-        // is not legal inside a virtual list's renderer: tried, and every row vanished.
+        // 24 steps over a 13px fall is one box every 0.54px, and each is taller than its
+        // step by 1.2px so consecutive boxes overlap. At 10 steps with a 0.6px overlap the
+        // boxes were separated by anti-aliasing and the diagonal read as a dotted staircase.
         const ease = (u) => u * u * (3 - 2 * u);
         for (let i = 0; i < STEPS; i++) {
-          const a = i / STEPS, b = (i + 1) / STEPS;
+          const a = i / STEPS;
           const xa = x1 + (x2 - x1) * ease(a), ya = mid + (ROW - mid) * a;
-          out.push(div().absolute().top(ya).left(xa - 0.75).w(1.5).h((ROW - mid) / STEPS + 1.2).bg(color));
+          seg(xa, ya, (ROW - mid) / STEPS + 1.2, color);
         }
       }
     }
-    // The node: filled on its own lane, a ring when the commit has more than one parent.
-    const nx = laneX(row.lane), merge = (row.edges?.length ?? 0) > 1;
-    const d = NODE_R * 2;
-    out.push(div().absolute().top(mid - NODE_R).left(nx - NODE_R).w(d).h(d).rounded(d)
-      .bg(merge ? t.background : laneColor(t, row.lane))
-      .when(merge, (el) => el.border_1().border_color(laneColor(t, row.lane))));
+    // The node. A ring for HEAD with a 2px stroke and the panel showing through; otherwise
+    // a filled dot with a 1px background-coloured halo, which is Git Graph's
+    // `circle:not(.current) { stroke: background; stroke-width: 1; stroke-opacity: 0.75 }`.
+    const nx = laneX(row.lane), d = NODE_R * 2, color = laneColor(t, row.lane);
+    const dot = div().absolute().top(mid - NODE_R).left(nx - NODE_R).w(d).h(d).rounded(d);
+    out.push(here
+      ? dot.bg(t.background).border_2().border_color(color)
+      : dot.bg(color).border_1().border_color(alpha(t.background, 0.75)));
     return div().absolute().top(0).left(0).w(gwOf(g)).h(ROW).children(out);
   }
 

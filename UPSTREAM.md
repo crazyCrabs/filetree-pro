@@ -68,7 +68,11 @@ three-way merge has something to work with:
     `%p` and stores `chg.graph`. `buildGraph()` frees every other lane still waiting
     for the commit it just drew (two branches converging on one parent leave that
     parent in two slots, and `at()` only finds the first), and `laneGraph()` steps a
-    merge curve 24 times with a 1.2px overlap instead of 10 with 0.6px
+    merge curve 24 times with a 1.2px overlap instead of 10 with 0.6px. `LANE_W` 12 → 16,
+    `NODE_R` 3.4 → 4, a new `LINE_W` / `HALO_W`, `LANE_TONES` is Git Graph's twelve hex
+    values instead of six theme keys, `laneX()` leads in a whole lane, `laneGraph()`
+    takes `here` and rings HEAD rather than a merge, and every segment is painted twice
+    (halo, then colour)
 12. the graph's scope and labels — `LOG_PAGE` / `REF_MAX`, `parseRefs()`, `refPills()`,
     `refPill()`, `moreRow()`, `scopeBtn()`, `setLogScope()`, `loadMoreLog()`, the
     `logScope` / `logLimit` / `moreAsked` fields, the `--branches --tags [--remotes]

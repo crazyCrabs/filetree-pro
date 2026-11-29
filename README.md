@@ -150,8 +150,10 @@ visible; 300 commits at a time, more as you scroll. Each row carries its **ref p
 the checked-out branch filled, tags in yellow, and a remote folded onto its branch as
 `main origin/main`. On top sits `* Uncommitted changes (n)` when the tree is dirty;
 pressing it opens the Working tree fold rather than a second copy of the same files. Each commit
-sits on a lane, a merge is a ring with a curve to the lane its other parent took, and
-lanes keep their colour down the page so a branch is one line to follow. A branch's line
+sits on a lane and lanes keep their colour down the page so a branch is one line to
+follow. The checked-out commit is a **ring**; a merge is read from its curve, which
+crosses to the lane its other parent took. The geometry — lane pitch, node size, line
+width, and the twelve colours starting at blue — is VS Code Git Graph's own. A branch's line
 ends on the commit where the branch ends — two branches meeting at one parent leave one
 line, not two. Picking a
 commit shows its files inside the fold, with the working tree still listed below it;
