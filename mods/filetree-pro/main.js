@@ -1220,7 +1220,11 @@ export default class FileTree extends View {
         // `diff` relative to the repo root, so both are stripped to the panel's folder.
         const [dir, prefix = ""] = top.stdout.split("\n");
         const root = dir.trim();
-        const status = await g(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);
+        // `-b` because `parseStatus()` fills `git.branch` from the `## branch` record, and
+        // that record only exists when `git status` is asked for it. Without the flag this
+        // read produced `branch: null`, and the summary row's "not read yet" placeholder
+        // (`…`) became a permanent state — the Changes view never named its branch.
+        const status = await g(["status", "--porcelain=v1", "-z", "-b", "--no-renames", "--untracked-files=all"]);
         if (!this.current(ctx)) return;
         if (status.code !== 0) throw new Error((status.stderr || status.stdout).trim());
         const git = emptyGit();
