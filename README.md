@@ -133,10 +133,20 @@ list them is gone — it only says `N selected` when more than one row is marked
 | `Enter` | open the file itself |
 | `Esc` | back to the working tree, then clear the selection |
 
-Files are grouped **Conflicts**, **Staged**, **Changes**, each with its own `+A −D`.
-A file that is both staged and changed (`MM`) appears under both, because the two
-halves are different diffs — staging under Staged, the rest under Changes. Picking a
-row shows its diff below: a hunk header, line numbers, `−` lines red, `+` lines green.
+Files are shown as a **file tree**, the way Git Graph's commit details draws them: folders
+before files, a chain of folders holding one folder collapses into one row (`docs/specs`),
+and each folder carries the whole subtree's count and `+A −D`. Click a folder (or press
+`Enter` / `Space` on it) to fold it. A file row is just its name — the folder is the row
+above, so repeating the directory would only push the name off the edge of a narrow panel.
+
+The status letter sits on the **right**, beside `+A −D`. Its colour says which side of the
+index the row is on: green staged, yellow not, red a delete or a conflict. A file that is
+both staged and changed (`MM`) appears twice, because the two halves are different diffs —
+the staged row has a **green dot** before its name. Picking a row shows its diff below: a
+hunk header, line numbers, `−` lines red, `+` lines green.
+
+The **working tree comes first**, above the history: it is what the tab is opened for, and
+the commit box is right below it.
 
 **Stage and unstage** act on every marked row, else the cursor. Both are undoable, so
 neither asks. **Discard** is the destructive one: tracked files go back to their last

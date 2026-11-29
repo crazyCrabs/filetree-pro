@@ -476,8 +476,8 @@ const laneColor = (t, lane) => LANE_TONES[lane % LANE_TONES.length];
 // ── the Changes view ───────────────────────────────────────────────────────────────────
 // A file's two status letters, as git writes them: X is the index, Y the working tree.
 // "M " is staged, " M" is not, "MM" is both, "??" is untracked, "UU" is a conflict.
-const SECTION = { conflict: "Conflicts", staged: "Staged", changed: "Changes" };
-const SECTION_ORDER = ["conflict", "staged", "changed"];
+// There are no group names any more: the letter and the colour say which side a row is
+// on, and a header row to repeat that was the thing a narrow panel could least spare.
 
 // What the Changes view keeps: the diff of the row it is showing, the commit message
 // being typed, the log (or one commit's files), and any error. Kept apart from `git`,
@@ -654,24 +654,80 @@ function diffSides(rows) {
   return { left, right, leftLongest: widest(left), rightLongest: widest(right) };
 }
 
-// The Changes view's rows: a section header per group, then its files. Rows carry `key`
-// (section + path) because one path can be in two sections, and `rel` so the tree's
-// handlers (preview, copy, send to agent) work unchanged.
+// The Changes view's file rows, one per (file, section). "MM" is two different diffs —
+// the index's and the working tree's — so it yields two rows, each carrying its own
+// `section`, which is what `showDiff()` and `gitAct()` dispatch on. `key` keeps the
+// `section:path` form for the same reason.
+//
+// There are no section headers any more: the row's colour says which side it is on
+// (green = in the index, yellow = not), and a 24px header to say what the letter and the
+// colour already say was the thing the panel could least spare.
 function changeRows(git) {
-  const out = [], groups = new Map(SECTION_ORDER.map((id) => [id, []]));
-  for (const [rel, xy] of git.xy) for (const id of sectionsOf(xy)) groups.get(id).push({ rel, xy });
-  for (const id of SECTION_ORDER) {
-    const files = groups.get(id);
-    if (!files.length) continue;
-    const add = files.reduce((n, f) => n + (git.diff.get(f.rel)?.[0] ?? 0), 0);
-    const del = files.reduce((n, f) => n + (git.diff.get(f.rel)?.[1] ?? 0), 0);
-    out.push({ key: `h:${id}`, header: id, section: id, title: SECTION[id], count: files.length, add, del });
-    files.sort((a, b) => collator.compare(a.rel, b.rel));
-    for (const f of files) {
-      const [a, d] = git.diff.get(f.rel) ?? [0, 0];
-      out.push({ key: `${id}:${f.rel}`, rel: f.rel, section: id, xy: f.xy, letter: letterOf(f.xy, id), add: a, del: d, e: { name: baseOf(f.rel), dir: false } });
-    }
+  const out = [];
+  for (const [rel, xy] of git.xy) for (const id of sectionsOf(xy)) {
+    const [add, del] = git.diff.get(rel) ?? [0, 0];
+    out.push({ key: `${id}:${rel}`, rel, section: id, xy, letter: letterOf(xy, id), add, del });
   }
+  return out;
+}
+
+// The working tree as a tree, the way Git Graph's commit details draws its files.
+//
+// A flat list of paths splits a folder's files apart — `docs/a.md`, `docs/b.md` and a file
+// in `docs/` that sorts between them — and repeats the directory on every row, which is
+// what pushed the file name off the right edge of a 620px panel. In a tree the directory
+// is the row above, so a file row is just its name.
+//
+// A chain of folders that each hold one folder and no files collapses into one row
+// (`docs/specs`), which is Git Graph's `compactFolders` default and what keeps a deep
+// repository readable. `closed` is the set of collapsed folders; a folder row folds by
+// click, Enter or Space.
+function workTree(files, closed) {
+  const root = { dirs: new Map(), files: [] };
+  for (const f of files) {
+    const parts = f.rel.split("/");
+    let node = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const name = parts[i];
+      if (!node.dirs.has(name)) node.dirs.set(name, { dirs: new Map(), files: [] });
+      node = node.dirs.get(name);
+    }
+    node.files.push(f);
+  }
+  const out = [];
+  const total = (node) => {
+    let n = 0;
+    for (const f of node.files) n++;
+    for (const c of node.dirs.values()) n += total(c);
+    return n;
+  };
+  const sum = (node, key) => {
+    let n = 0;
+    for (const f of node.files) n += f[key] ?? 0;
+    for (const c of node.dirs.values()) n += sum(c, key);
+    return n;
+  };
+  const walk = (node, prefix, depth) => {
+    // Folders before files, each in `collator` order — the rule the Files view uses, so
+    // the two views sort alike.
+    const dirs = [...node.dirs.entries()].sort((a, b) => collator.compare(a[0], b[0]));
+    for (const [name, child] of dirs) {
+      let label = name, cur = child, dir = prefix ? `${prefix}/${name}` : name;
+      // Collapse the chain: a folder holding exactly one folder and no files of its own.
+      while (!cur.files.length && cur.dirs.size === 1) {
+        const [onlyName, onlyChild] = [...cur.dirs.entries()][0];
+        label += `/${onlyName}`; dir += `/${onlyName}`; cur = onlyChild;
+      }
+      const isClosed = closed.has(dir);
+      out.push({ key: `d:${dir}`, folder: true, rel: dir, dir, label, depth,
+        count: total(cur), add: sum(cur, "add"), del: sum(cur, "del"), closed: isClosed,
+        e: { name: label, dir: true } });
+      if (!isClosed) walk(cur, dir, depth + 1);
+    }
+    const here = [...node.files].sort((a, b) => collator.compare(baseOf(a.rel), baseOf(b.rel)));
+    for (const f of here) out.push({ ...f, depth, e: { name: baseOf(f.rel), dir: false } });
+  };
+  walk(root, "", 0);
   return out;
 }
 
@@ -759,6 +815,9 @@ export default class FileTree extends View {
     // The diff's height is a number of pixels the person set; 0 means "automatic", where the
     // list and the diff share what is left.
     this.folded = { history: false, work: false, diff: false };
+    // Folders of the working tree's file tree that are collapsed. Separate from `folded`
+    // because these are per-folder and there can be any number of them.
+    this.closedWork = new Set();
     // `diffH` is 0 until the bar is dragged; the diff's height is then the room the list
     // leaves. `height` is the panel's own height, recorded from layout because a drag has
     // to start from the height on screen rather than a guess.
@@ -1089,14 +1148,26 @@ export default class FileTree extends View {
     // The history and the working tree are two folds of one list, not two modes: a commit
     // is read while the changes stay in sight. A fold's header is always a row, so the
     // list is never empty, and folding is a filter on this array rather than a re-render.
+    //
+    // The working tree comes first. It is what the tab is opened for — the commit box is
+    // below it — and the history is what you scroll past to get there. Git Graph draws its
+    // working tree as a row on top of HEAD for the same reason.
     const out = [];
     const log = this.chg.log, commit = this.chg.commit;
     // One commit opened: the History fold holds its files instead of the log, so its own
-    // header is the way back, and the working tree stays below it.
+    // header is the way back, and the working tree stays above it.
     const hist = commit ? (commit.files ?? []).filter((f) => !q || f.rel.toLowerCase().includes(q)) : log;
     // The fold's title carries the scope: a 20px button's on-state is easy to miss, and
     // the header is where the consequence (what these rows are) is read.
     const scopeNote = !commit && this.logScope?.all ? "all" : "";
+
+    // ── the working tree ──
+    const all = changeRows(this.git);
+    const shown = q ? all.filter((r) => r.rel.toLowerCase().includes(q)) : all;
+    out.push({ key: "fold:work", fold: "work", count: shown.length, title: "Working tree", e: { name: "", dir: false } });
+    if (!this.folded.work) out.push(...workTree(shown, this.closedWork));
+
+    // ── the history ──
     out.push({
       key: "fold:history", fold: "history", e: { name: "", dir: false },
       count: commit ? (commit.files ? hist.length : null) : log?.length ?? null,
@@ -1130,22 +1201,6 @@ export default class FileTree extends View {
     if (!commit && !this.folded.history && !q && this.chg.hasMore) {
       out.push({ key: "log:more", more: true, e: { name: "", dir: false } });
     }
-    // The working tree's own groups (Conflicts / Staged / Changes) stay inside this fold.
-    const all = changeRows(this.git);
-    let work = all;
-    if (q) {
-      work = [];
-      for (let i = 0; i < all.length; i++) {
-        const r = all[i];
-        if (!r.header) continue;
-        const under = [];
-        for (let j = i + 1; j < all.length && !all[j].header; j++) if (all[j].rel.toLowerCase().includes(q)) under.push(all[j]);
-        if (under.length) work.push(r, ...under);
-        while (i + 1 < all.length && !all[i + 1].header) i++;
-      }
-    }
-    out.push({ key: "fold:work", fold: "work", count: all.filter((r) => !r.header).length, title: "Working tree", e: { name: "", dir: false } });
-    if (!this.folded.work) out.push(...work);
     return out;
   }
 
@@ -1235,7 +1290,10 @@ export default class FileTree extends View {
 
   // What a Changes action acts on: every marked row, else the cursor row.
   changeTargets() {
-    const rows = this.rows().filter((r) => !r.header);
+    // Only a changed file can be staged, unstaged or discarded. A folder row, a commit
+    // row and the fold titles are all in the same list, so they are filtered out here
+    // rather than at each call site.
+    const rows = this.rows().filter((r) => !r.header && !r.fold && !r.folder && !r.commit && !r.commitFile && !r.more && !r.dirty && r.section);
     const byKey = new Map(rows.map((r) => [r.key, r]));
     const keys = this.marks.size ? [...this.marks] : this.cursor ? [this.cursor] : [];
     return keys.map((k) => byKey.get(k)).filter(Boolean);
@@ -1268,7 +1326,7 @@ export default class FileTree extends View {
       this.chg = { ...this.chg, busy: null, error: failed.length ? failed.join(" · ") : null };
       const n = targets.length - failed.length;
       if (n) notify({ title: kind === "stage" ? `Staged ${n}` : `Unstaged ${n}`, body: targets.slice(0, 3).map((r) => r.rel).join(", "), level: "info", timeout: 1600 });
-      this.readChanges(cx, () => { if (this.cursor && !this.rows().some((r) => r.key === this.cursor)) this.cursor = this.rows().find((r) => !r.header)?.key ?? ""; });
+      this.readChanges(cx, () => { if (this.cursor && !this.rows().some((r) => r.key === this.cursor)) this.cursor = this.rows().find((r) => r.section)?.key ?? ""; });
     });
   }
 
@@ -1755,7 +1813,7 @@ export default class FileTree extends View {
   // this mod and `props()` carries data, so the press goes back through `shared()` the way
   // the Files menu's Preview does, and `gitMenuAct()` performs it on the panel.
   openGitMenu(row) {
-    if (!row || row.header || row.fold || row.more) return;
+    if (!row || row.header || row.fold || row.more || row.folder) return;
     const short = (sha) => String(sha ?? "").slice(0, 7);
     let items, title;
     if (row.commit) {
@@ -1895,6 +1953,13 @@ export default class FileTree extends View {
     // A fold's header is a control: pressing it folds or unfolds its rows and leaves the
     // selection alone, so the file under the cursor stays the file the keys act on.
     if (r?.fold) { this.folded = { ...this.folded, [r.fold]: !this.folded[r.fold] }; cx.notify(); return; }
+    // A folder of the working tree's file tree is a control too: it folds, and it leaves
+    // the selection alone so the file under the cursor stays the one the keys act on.
+    if (r?.folder) {
+      const next = new Set(this.closedWork);
+      if (next.has(r.dir)) next.delete(r.dir); else next.add(r.dir);
+      this.closedWork = next; cx.notify(); return;
+    }
     // The next page is a control, like a fold: pressing it loads, it does not select.
     if (r?.more) { this.loadMoreLog(cx); return; }
     // The uncommitted row is not a commit: it opens the working tree's own fold rather
@@ -1902,7 +1967,7 @@ export default class FileTree extends View {
     if (r?.dirty) {
       this.chg = { ...this.chg, commit: null };
       this.folded = { ...this.folded, work: false };
-      const first = this.rows().find((x) => x.rel && !x.header && !x.fold && !x.commit && !x.dirty && !x.more);
+      const first = this.rows().find((x) => x.section && !x.header && !x.fold && !x.folder && !x.commit && !x.dirty && !x.more);
       if (first) { this.cursor = first.key ?? first.rel; this.scrollTo = first.rel; }
       cx.notify(); return;
     }
@@ -1924,7 +1989,8 @@ export default class FileTree extends View {
     } else if (range) {
       // Shift+Click takes everything between the anchor and here, in the order the
       // list shows it, so a range across a collapsed folder is exactly what is on screen.
-      const all = rows.filter((x) => !x.header).map(keyOf);
+      // Only files are marked: the folder, fold and commit rows in between are controls.
+      const all = rows.filter((x) => !x.header && !x.fold && !x.folder && !x.commit && !x.more).map(keyOf);
       const to = all.indexOf(rel);
       const from = all.indexOf(this.anchor ?? rel);
       if (from >= 0 && to >= 0) {
@@ -1985,7 +2051,7 @@ export default class FileTree extends View {
     const anchorRel = this.anchor ?? this.cursor ?? keyOf(pick[next]);
     this.cursor = keyOf(pick[next]);
     if (extend) {
-      const all = pick.map(keyOf);
+      const all = pick.filter((r) => !r.fold && !r.folder && !r.commit && !r.more).map(keyOf);
       const to = all.indexOf(this.cursor), from = all.indexOf(anchorRel);
       if (from >= 0) this.marks = new Set(all.slice(Math.min(from, to), Math.max(from, to) + 1));
     } else {
@@ -1994,6 +2060,9 @@ export default class FileTree extends View {
     }
     if (this.view === "changes") {
       const row = pick[next];
+      // A folder row is a control: moving onto it selects it (so Enter/Space can fold it)
+      // but does not open a diff — it has no file behind it.
+      if (row.folder) { this.scroll.scroll_to_item(rows.indexOf(row)); return; }
       if (row.commit) this.showCommit(row.commit.sha, cx);
       else if (row.commitFile) this.showCommitDiff(row.rel, cx);
       else this.showDiff(row, cx);
@@ -2067,8 +2136,14 @@ export default class FileTree extends View {
       else if (this.marks.size) this.marks = new Set();
       else this.cursor = "";
     }
-    // Select all in the list, the way a file manager does.
-    else if (k === "a" && ctrl) { this.marks = new Set(rows.filter((r) => !r.header).map(keyOf)); if (this.cursor) this.anchor = this.cursor; }
+    // Select all in the list, the way a file manager does. In the Changes view only files
+    // are selectable: the folder rows, the fold titles and the commit rows are controls,
+    // and marking them would put things in `marks` that no git action can act on.
+    else if (k === "a" && ctrl) {
+      const sel = this.view === "changes" ? rows.filter((r) => r.section && !r.commitFile) : rows.filter((r) => !r.header);
+      this.marks = new Set(sel.map(keyOf));
+      if (this.cursor) this.anchor = this.cursor;
+    }
     else if (/^[1-9]$/.test(k) && VIEWS[Number(k) - 1]) this.setView(VIEWS[Number(k) - 1][0], cx);
     // ── the Changes view's own keys ──
     else if (this.view === "changes" && k === "s") { this.gitAct("stage", cx); cx.stop_propagation(); return; }
@@ -2096,8 +2171,16 @@ export default class FileTree extends View {
     else if (!cur || cur.header) return;
     else if ((k === "right" || k === "l") && cur.e.dir && !cur.open) this.toggle(cur.rel, cx);
     else if (k === "left" || k === "h") { if (cur.e.dir && cur.open && !this.hits) this.toggle(cur.rel, cx); else if (dirOf(cur.rel) || cur.depth) { this.cursor = dirOf(cur.rel); this.scrollTo = this.cursor; } }
-    else if (k === "enter") { if (cur.fold) this.folded = { ...this.folded, [cur.fold]: !this.folded[cur.fold] }; else if (this.hits) this.jump(cx); else if (cur.e.dir) this.toggle(cur.rel, cx); else this.openFile(cur.rel, cx); }
-    else if (k === "space") { if (cur.fold) this.folded = { ...this.folded, [cur.fold]: !this.folded[cur.fold] }; else if (cur.e.dir) this.toggle(cur.rel, cx); else this.show(cur.rel, cx); }
+    else if (k === "enter") {
+      if (cur.fold) this.folded = { ...this.folded, [cur.fold]: !this.folded[cur.fold] };
+      else if (cur.folder) this.press(cur.key, cx);
+      else if (this.hits) this.jump(cx); else if (cur.e.dir) this.toggle(cur.rel, cx); else this.openFile(cur.rel, cx);
+    }
+    else if (k === "space") {
+      if (cur.fold) this.folded = { ...this.folded, [cur.fold]: !this.folded[cur.fold] };
+      else if (cur.folder) this.press(cur.key, cx);
+      else if (cur.e.dir) this.toggle(cur.rel, cx); else this.show(cur.rel, cx);
+    }
     else if (k === "p" && !cur.e.dir) this.show(cur.rel, cx);
     else if (k === "y") copy(cx, shift ? join(this.root, cur.rel) : cur.rel);
     else if (k === "a") sendToAgent(cx, join(this.root, cur.rel));
@@ -2193,33 +2276,54 @@ export default class FileTree extends View {
 
   // A section label in the Changes view: the group's name, how many files, and the
   // group's +A −D. It is not selectable, so it carries no cursor or mark.
-  sectionRow(r, t, R) {
-    const tone = tones(t), color = r.section === "conflict" ? tone.red : r.section === "staged" ? tone.green : tone.yellow;
-    return h_flex().id(`ft-${r.key}`).h(24).flex_none().px(8).gap(6).items_center().rounded(R).text_size(11)
-      .child(div().size(7).flex_none().rounded(4).bg(color))
-      .child(div().flex_none().font_semibold().text_color(t.foreground).child(r.title))
-      .child(div().flex_none().text_color(t.dim).child(String(r.count)))
-      .child(div().flex_1())
-      .when(r.add > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi2).child(`+${r.add}`)))
-      .when(r.del > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${r.del}`)));
+  // A folder of the working tree's file tree. It carries the whole subtree's count and
+  // `+A −D`, so folding it away still says how much is inside. Click, Enter or Space folds.
+  workFolderRow(r, t, R) {
+    return h_flex().id(`ft-${r.key}`).h(22).flex_none().pl(6 + r.depth * 14).pr(10).gap(5).items_center().rounded(R)
+      .cursor_pointer().hover((s) => s.bg(t.hover))
+      .child(svg(ICON(r.closed ? "chevron-right" : "chevron-down")).size(10).flex_none().text_color(t.dim))
+      .child(image(fileIcon(r.dir, true, !r.closed, settings().dark !== false)).size(13).flex_none())
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(r.label))
+      .child(div().flex_none().text_size(10.5).text_color(t.dim).child(String(r.count)))
+      .when(r.add > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${r.add}`)))
+      .when(r.del > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`−${r.del}`)));
   }
 
   // One changed file. The letter is the row's own side ("M " staged vs " M" not), the
   // path is shown in full because the tree's indentation means nothing here.
+  // One changed file. The folder is the row above it in the working tree's tree, so the row
+  // is `<icon> <name> … <letter> +A −D`: the status letter sits on the right, the way
+  // VS Code's Source Control and Git Graph's commit details both draw it. On the left it
+  // ate the indent and the tree stopped reading as a tree.
   changeRow(r, t, R) {
     const selected = r.key === this.cursor, marked = this.marks.has(r.key);
-    const color = r.letter === "D" || r.letter === "U" ? t.ansi1 : r.letter === "?" || r.letter === "A" ? t.ansi2 : t.ansi11 ?? t.ansi3;
+    // The letter's colour says which side of the index the row is on, because with the
+    // section headers gone that is the only thing left to say it — and "MM" produces two
+    // rows whose letters are identical. Green is in the index, yellow is not, red is a
+    // delete or a conflict, the same tones the header dots used.
+    const tone = tones(t);
+    const color = r.letter === "D" || r.letter === "U" ? tone.red
+      : r.letter === "?" || r.letter === "A" ? tone.green
+      : r.section === "staged" ? tone.green : tone.yellow;
     const open = this.chg.diffOf === r.key;
-    return h_flex().id(`ft-${r.key}`).h(ROW).flex_none().pl(10).pr(10).gap(7).items_center().rounded(R).cursor_pointer()
+    // A file inside an open commit has no folder rows around it, so it keeps its directory,
+    // dimmed and truncating before the name.
+    const indent = r.commitFile ? 10 : 8 + (r.depth ?? 0) * 14;
+    return h_flex().id(`ft-${r.key}`).h(r.commitFile ? ROW : 22).flex_none().pl(indent).pr(10).gap(6).items_center().rounded(R).cursor_pointer()
       .when(marked && !selected, (el) => el.bg(alpha(t.accent, 0.18)))
       .when(selected || open, (el) => el.bg(t.selected)).when(!selected && !marked && !open, (el) => el.hover((s) => s.bg(t.hover)))
-      .child(div().w(12).flex_none().text_size(11).font_semibold().text_color(color).child(r.letter))
+      // A small dot before the name for the index side. "MM" draws the same file twice with
+      // the same letter, and with the section headers gone a colour alone is too faint at
+      // 11px to tell the two rows apart. A dot reads without comparing two rows, and unlike
+      // a left border it is not clipped by the row's rounding.
+      .when(!r.commitFile && r.section === "staged", (el) => el.child(div().size(4).flex_none().rounded(2).bg(tone.green)))
       .child(image(fileIcon(r.rel, false, false, settings().dark !== false)).size(14).flex_none())
-      .child(h_flex().flex_1().min_w(0)
-        .child(div().text_size(11).text_color(t.dim).truncate().child(dirOf(r.rel) ? dirOf(r.rel) + "/" : ""))
-        .child(div().min_w(0).truncate().text_color(t.foreground).when(selected, (el) => el.font_medium()).child(baseOf(r.rel))))
-      .when(r.add > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi2).child(`+${r.add}`)))
-      .when(r.del > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${r.del}`)));
+      .when(Boolean(r.commitFile) && Boolean(dirOf(r.rel)), (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(dirOf(r.rel) + "/")))
+      .child(div().min_w(0).truncate().text_size(11.5).text_color(t.foreground).when(selected, (el) => el.font_medium()).child(baseOf(r.rel)))
+      .child(div().flex_1())
+      .when(r.add > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${r.add}`)))
+      .when(r.del > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`−${r.del}`)))
+      .child(div().w(12).flex_none().text_right().text_size(11).font_semibold().text_color(color).child(r.letter));
   }
 
   // A commit in the log: the short sha, the subject, and who and when.
@@ -2567,7 +2671,7 @@ export default class FileTree extends View {
   row(r, t, R, now) {
     if (r.fold) return this.foldRow(r, t, R);
     if (r.more) return this.moreRow(t, R);
-    if (r.header) return this.sectionRow(r, t, R);
+    if (r.folder) return this.workFolderRow(r, t, R);
     if (r.commit) return this.logRow(r, t, R);
     if (r.section || r.commitFile) return this.changeRow(r, t, R);
     const { rel, e, depth, open } = r, g = this.git, tone = tones(t);

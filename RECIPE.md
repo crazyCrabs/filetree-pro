@@ -543,6 +543,19 @@ its own `config.json`. No network.
 - **`localStorage` and `shared()` keys outlive labels.** Renaming the "Tree" tab is a
   label change only: the view id stays `"tree"`, because it is the stored key. Changing it
   would silently reset every existing panel's view to the default.
+- **Removing a header row removes the only thing that distinguished two rows.** The Changes
+  view listed a file twice for `MM` — once under `Staged`, once under `Changes` — and the
+  headers were what told them apart. Deleting the headers left two identical `M` rows for
+  the same path. The letter's colour and a dot before the name had to be added *in the same
+  change*; a refactor that removes a group is not done until every row still says which
+  group it came from.
+- **A border on a row is clipped by the row's rounding.** `.border_l(2)` on a rounded row
+  renders as a bracket `(` at the corners rather than a bar. A small `div()` inside the
+  row is not clipped.
+- **Anything that walks the row list has to know about the new row kinds.** Adding a folder
+  row meant auditing every `rows().filter(...)`: `changeTargets()`, `Ctrl+A`, `Shift+Click`
+  ranges, `Shift+Arrow`, and the `dirty` row's "first file" lookup each had to exclude it,
+  or a folder would be handed to `git add`.
 
 ## Done when
 
