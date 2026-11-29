@@ -2282,7 +2282,7 @@ export default class FileTree extends View {
     return h_flex().id(`ft-${r.key}`).h(22).flex_none().pl(6 + r.depth * 14).pr(10).gap(5).items_center().rounded(R)
       .cursor_pointer().hover((s) => s.bg(t.hover))
       .child(svg(ICON(r.closed ? "chevron-right" : "chevron-down")).size(10).flex_none().text_color(t.dim))
-      .child(image(fileIcon(r.dir, true, !r.closed, settings().dark !== false)).size(13).flex_none())
+      .child(image(fileIcon(r.dir, true, !r.closed, settings().dark !== false)).size(14).flex_none())
       .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(r.label))
       .child(div().flex_none().text_size(10.5).text_color(t.dim).child(String(r.count)))
       .when(r.add > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${r.add}`)))
@@ -2308,17 +2308,29 @@ export default class FileTree extends View {
     const open = this.chg.diffOf === r.key;
     // A file inside an open commit has no folder rows around it, so it keeps its directory,
     // dimmed and truncating before the name.
-    const indent = r.commitFile ? 10 : 8 + (r.depth ?? 0) * 14;
-    return h_flex().id(`ft-${r.key}`).h(r.commitFile ? ROW : 22).flex_none().pl(indent).pr(10).gap(6).items_center().rounded(R).cursor_pointer()
+    if (r.commitFile) {
+      return h_flex().id(`ft-${r.key}`).h(ROW).flex_none().pl(10).pr(10).gap(6).items_center().rounded(R).cursor_pointer()
+        .when(marked && !selected, (el) => el.bg(alpha(t.accent, 0.18)))
+        .when(selected || open, (el) => el.bg(t.selected)).when(!selected && !marked && !open, (el) => el.hover((s) => s.bg(t.hover)))
+        .child(image(fileIcon(r.rel, false, false, settings().dark !== false)).size(14).flex_none())
+        .when(Boolean(dirOf(r.rel)), (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(dirOf(r.rel) + "/")))
+        .child(div().min_w(0).truncate().text_size(11.5).text_color(t.foreground).when(selected, (el) => el.font_medium()).child(baseOf(r.rel)))
+        .child(div().flex_1())
+        .when(r.add > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${r.add}`)))
+        .when(r.del > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`−${r.del}`)))
+        .child(div().w(12).flex_none().text_right().text_size(11).font_semibold().text_color(color).child(r.letter));
+    }
+    // A file in the working tree's tree. Its indent matches a folder's at the same depth,
+    // and it keeps a `chevron`-wide empty slot where a folder draws its arrow, so the icons
+    // of a folder and a file beside it line up instead of the file's sitting 15px left.
+    // The staged dot goes *in* that slot: outside it, marking a file would shift its icon
+    // and the "MM" pair would no longer be the same row twice.
+    return h_flex().id(`ft-${r.key}`).h(22).flex_none().pl(6 + (r.depth ?? 0) * 14).pr(10).gap(5).items_center().rounded(R).cursor_pointer()
       .when(marked && !selected, (el) => el.bg(alpha(t.accent, 0.18)))
       .when(selected || open, (el) => el.bg(t.selected)).when(!selected && !marked && !open, (el) => el.hover((s) => s.bg(t.hover)))
-      // A small dot before the name for the index side. "MM" draws the same file twice with
-      // the same letter, and with the section headers gone a colour alone is too faint at
-      // 11px to tell the two rows apart. A dot reads without comparing two rows, and unlike
-      // a left border it is not clipped by the row's rounding.
-      .when(!r.commitFile && r.section === "staged", (el) => el.child(div().size(4).flex_none().rounded(2).bg(tone.green)))
+      .child(h_flex().w(10).flex_none().items_center().justify_center()
+        .when(r.section === "staged", (el) => el.child(div().size(4).rounded(2).bg(tone.green))))
       .child(image(fileIcon(r.rel, false, false, settings().dark !== false)).size(14).flex_none())
-      .when(Boolean(r.commitFile) && Boolean(dirOf(r.rel)), (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(dirOf(r.rel) + "/")))
       .child(div().min_w(0).truncate().text_size(11.5).text_color(t.foreground).when(selected, (el) => el.font_medium()).child(baseOf(r.rel)))
       .child(div().flex_1())
       .when(r.add > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${r.add}`)))

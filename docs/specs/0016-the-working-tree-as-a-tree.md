@@ -37,6 +37,16 @@ the row above, so repeating it on the file row is what forced the name off the r
 A file row is `<letter> <icon> <name>`; the name truncates only when the name itself is
 too long, which is the case that should truncate.
 
+**A file keeps the folder's arrow slot.** A folder row is `chevron 10 + gap 5 + icon`; a
+file row has no arrow, so without a placeholder its icon sat 15px left of the folder icon
+beside it — at every depth, not just the root. A file therefore draws an empty 10px slot
+where the arrow would be, which is what puts a root file's icon on the same vertical line
+as a root folder's. Folder and file icons are both 14px for the same reason: 13 against 14
+left the two baselines a pixel apart.
+
+The staged dot goes *inside* that slot. Outside it, marking a file shifted its icon, so the
+two rows of an `MM` pair no longer lined up with each other.
+
 ### `section` stays, the headers go
 
 A file can be both staged and changed (`MM`), and the two halves are different diffs:
@@ -98,5 +108,8 @@ care about its position.
 - An `MM` file appears twice — `M ` under Staged, ` M` under Changes — and each shows its
   own diff. The staged row is the one with the green dot before the name.
 - No `Staged` / `Changes` header rows.
+- A root file's icon and a root folder's icon sit on the same vertical line; a file inside
+  a folder is indented one level with the folder's children.
+- The staged dot does not shift the icon of the row it is on.
 - History is below the working tree.
 - Confirmed on a screenshot of a rendered panel.

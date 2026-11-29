@@ -552,6 +552,11 @@ its own `config.json`. No network.
 - **A border on a row is clipped by the row's rounding.** `.border_l(2)` on a rounded row
   renders as a bracket `(` at the corners rather than a bar. A small `div()` inside the
   row is not clipped.
+- **A row with fewer children is not aligned with the one above it.** A folder row drew
+  `chevron + icon`; a file row drew `icon`, so the file's icon sat one chevron-width left of
+  the folder's — at every depth. Adding an empty slot of the chevron's width to the file row
+  is what aligns them, and anything later added to that row (a status dot) has to go *into*
+  the slot rather than before it, or it shifts the icon again.
 - **Anything that walks the row list has to know about the new row kinds.** Adding a folder
   row meant auditing every `rows().filter(...)`: `changeTargets()`, `Ctrl+A`, `Shift+Click`
   ranges, `Shift+Arrow`, and the `dirty` row's "first file" lookup each had to exclude it,
