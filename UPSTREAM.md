@@ -72,9 +72,11 @@ three-way merge has something to work with:
     `NODE_R` 3.4 → 4, a new `LINE_W` / `HALO_W`, `LANE_TONES` is Git Graph's twelve hex
     values instead of six theme keys, `laneX()` leads in a whole lane, `laneGraph()`
     takes `here` and rings HEAD rather than a merge, and every segment is painted twice
-    (halo, then colour). `buildGraph()` also emits a `converge` edge when a branch
-    rejoins (drawn `y 0 → mid`, in the source lane's colour), and `readLog()` always
-    passes `--remotes` with `All` — there is no `Rmt` button and no `logScope.remotes`
+    (halo, then colour). `buildGraph()` reads `through` from a `before` snapshot and
+    emits an `arrive` edge per waiting lane (drawn `y 0 → mid`, in the source lane's
+    colour, which is the loop's upper half when the lane differs), `laneGraph()` pads
+    each segment by `PAD_JOIN`, and `readLog()` always passes `--remotes` with `All` —
+    there is no `Rmt` button and no `logScope.remotes`
 12. the graph's scope and labels — `LOG_PAGE` / `REF_MAX`, `parseRefs()`, `refPills()`,
     `refPill()`, `moreRow()`, `scopeBtn()`, `setLogScope()`, `loadMoreLog()`, the
     `logScope` / `logLimit` / `moreAsked` fields, the `--branches --tags [--remotes]

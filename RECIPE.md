@@ -320,6 +320,18 @@ background at 0.75, Git Graph's halo.
 so two crossing lines show a gap in the lower one instead of blending. It doubles the
 element count per row and is still cheaper than a path call that silently fails.
 
+**`through` comes from a snapshot, not from the live lanes.** A lane this row *claims* (a
+branch tip, or a merge's second parent) has nothing above it, so drawing it top-to-bottom
+put a stub above the dot — the line looked like it started out of nowhere. The fix is
+Git Graph's model: `const before = lanes.slice()` first, then per `before[j]` decide —
+arriving at this commit (draw `0 → mid`), or merely passing (draw `0 → ROW`). A lane this
+row invented is in neither, because it is not in `before`.
+
+**Segments overlap at their joins.** An `arrive` segment ends at `mid` and the `down`
+segment starts there, each with its own 4px halo; the lower halo cut a **1px background
+line** across the upper one, visible as a break under every node. `seg()` pads by
+`PAD_JOIN = 0.5` at both ends so consecutive segments overlap instead of abutting.
+
 **A loop needs an edge, not just a freed lane.** A branch rejoining at a commit was handled
 by setting `lanes[j] = null` and nothing else, so its line **stopped dead at the row** — the
 loop Git Graph draws was missing entirely. The fix records the edge:

@@ -361,23 +361,34 @@ function buildGraph(commits) {
     return i;
   };
   for (const c of commits) {
+    // What the previous row left waiting, before this row touches anything. `through` is
+    // read from this snapshot, not from `lanes`: a lane claimed *by* this commit (a branch
+    // tip, or a merge's second parent) has nothing above it, and drawing it from the row's
+    // top put a stub above the dot — the line appeared to start out of nowhere.
+    const before = lanes.slice();
     // The commit is on the lane that was waiting for it. A commit nothing waits for (the
     // tip, or a branch not in the log) takes the first free lane.
     let lane = at(c.sha);
     if (lane < 0) lane = claim(c.sha);
-    const parents = c.parents ?? [];
-    // A branch that rejoins here closes a loop: its lane is freed, and the line bends from
-    // that lane's top into this commit's dot. Without the edge the line just stops at the
-    // row, which is what "no loop" looked like. Git Graph emits the same segment
-    // (`lanes.js`: `segments.push([j, 0, lane, 0.5, j, …])`), and it keeps the source
-    // lane's colour so the branch is one colour from its tip to the join.
-    const converge = [];
-    for (let j = 0; j < lanes.length; j++) {
-      if (j !== lane && lanes[j] === c.sha) { converge.push({ from: j, to: lane, kind: "converge" }); lanes[j] = null; }
+    // Edges leaving this row, and the half-lines arriving at it.
+    //
+    // Git Graph's model, which is cleaner than a separate "through" pass: for every lane
+    // the previous row left waiting, either it is *arriving* here — drawn from the top of
+    // its lane to this commit's dot, which is a straight half-line when it is the same lane
+    // and the loop's upper half when it is not — or it merely passes through, drawn top to
+    // bottom. A lane claimed *by* this row (a tip, or a merge's second parent) appears in
+    // neither: nothing is above it, and drawing it anyway put a stub over the dot.
+    const edges = [];
+    for (let j = 0; j < before.length; j++) {
+      const waiting = before[j];
+      if (waiting === null || waiting === undefined) continue;
+      if (waiting === c.sha) {
+        // The colour is the *source* lane's, so a branch is one colour from tip to join.
+        edges.push({ from: j, to: lane, kind: "arrive" });
+        if (j !== lane) lanes[j] = null;
+      }
     }
-    // Edges: the first parent continues on this lane; each other parent needs a lane,
-    // reusing one already waiting for it if it has one.
-    const edges = [...converge];
+    const parents = c.parents ?? [];
     if (parents.length) {
       lanes[lane] = parents[0];
       edges.push({ from: lane, to: lane, kind: "down" });
@@ -391,10 +402,14 @@ function buildGraph(commits) {
       // A root: nothing below it, so the lane frees after this row.
       lanes[lane] = null;
     }
-    // Which lanes are drawn through this row: the ones still waiting for something.
+    // Which lanes are drawn top to bottom: the ones that were already waiting and are not
+    // arriving here. Read from `before`, so a lane this row invented is not included.
     const through = [];
-    for (let i = 0; i < lanes.length; i++) if (lanes[i] !== null) through.push(i);
-    rows.push({ lane, edges, through: through.slice() });
+    for (let i = 0; i < before.length; i++) {
+      const waiting = before[i];
+      if (waiting !== null && waiting !== undefined && waiting !== c.sha) through.push(i);
+    }
+    rows.push({ lane, edges, through });
   }
   return { rows, width: lanes.length };
 }
@@ -2028,20 +2043,30 @@ export default class FileTree extends View {
   // (`web/graph.ts`), so a merge is read from its curve rather than from its dot.
   laneGraph(row, g, t, here) {
     const out = [], mid = ROW / 2, STEPS = 24;
-    // A segment is a halo box and a colour box, both centred on `x`.
+    // A segment is a halo box and a colour box, both centred on `x`. The height is padded
+    // by one pixel at each join (`PAD_JOIN`): two segments meeting at `mid` each stop
+    // exactly there, and the halo of the lower one cuts a 1px background line across the
+    // upper one — visible as a break in the line under a node. Overlapping them hides it.
+    const PAD_JOIN = 0.5;
     const seg = (x, y, h, color) => {
-      out.push(div().absolute().top(y).left(x - HALO_W / 2).w(HALO_W).h(h).bg(t.background));
-      out.push(div().absolute().top(y).left(x - LINE_W / 2).w(LINE_W).h(h).bg(color));
+      out.push(div().absolute().top(y - PAD_JOIN).left(x - HALO_W / 2).w(HALO_W).h(h + PAD_JOIN * 2).bg(t.background));
+      out.push(div().absolute().top(y - PAD_JOIN).left(x - LINE_W / 2).w(LINE_W).h(h + PAD_JOIN * 2).bg(color));
     };
     // Lines through the row: each lane still waiting for something.
     for (const lane of row.through) seg(laneX(lane), 0, ROW, laneColor(t, lane));
-    // Edges leaving this row. A `converge` edge is a branch rejoining: it runs from the
-    // top of its own lane into this commit's dot, so the two halves of the loop meet.
+    // Edges leaving this row, and the half-lines arriving at it.
+    //
+    //   arrive  0 → mid   from the top of its lane into the dot. Same lane: a straight
+    //                     half-line (the first parent coming down). Different lane: the
+    //                     loop's upper half, where a branch bends into the commit it joins.
+    //   down    mid → ROW  the first parent continuing on this lane
+    //   merge   mid → ROW  another parent taking a lane of its own
+    //
+    // A converging branch keeps its own colour, so it is one colour from tip to join.
     for (const e of row.edges) {
       const x1 = laneX(e.from), x2 = laneX(e.to);
-      // A converging branch keeps its own colour, so it is one colour from tip to join.
-      const color = laneColor(t, e.kind === "converge" ? e.from : e.to);
-      const y0 = e.kind === "converge" ? 0 : mid, y1 = e.kind === "converge" ? mid : ROW;
+      const color = laneColor(t, e.kind === "arrive" && e.from !== e.to ? e.from : e.to);
+      const y0 = e.kind === "arrive" ? 0 : mid, y1 = e.kind === "arrive" ? mid : ROW;
       if (e.from === e.to) {
         seg(x1, y0, y1 - y0, color);
       } else {
