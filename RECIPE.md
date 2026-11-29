@@ -526,11 +526,28 @@ its own `config.json`. No network.
   Mixing them makes a drag that does not move, or jumps. Record the press's `position` and
   the starting value, then drive the drag by the **delta**; a delta is the same in both
   frames. This is what `diffDrag` already did, and what `paneDrag` now does.
+- **`openOverlay()` props carry data, not functions.** A popup is a *second copy* of the
+  mod: it has its own `props()`, its own `cx`, and no reference to the panel that opened
+  it. Passing `act: () => this.gitAct(...)` in the props looks right and fails silently —
+  the closure is lost in serialisation, so the click closes the popup and nothing happens.
+  The Files menu already worked this way: it writes a request to `setShared()` and the
+  panel acts on it in `sync()`. Any new popup has to follow the same route. The item is
+  `{ id, label, act: "<name>", ...payload }`; the panel's `sync()` compares `n` against a
+  `seen*` field and dispatches on `act`.
+- **`child(null)` is a render error, and the guard can be about the wrong thing.**
+  `.when(Boolean(this.cursor || this.chip || chg), (el) => el.child(this.footer(t)))`
+  reads as "there is something to show", but `footer()` can still return `null` for the
+  inputs it was given — after the Changes view's hint strip was removed, a cursor with
+  nothing marked did exactly that. The error freezes the panel on its last frame and hot
+  reload stops working. Compute the element once into a local and test *that*.
+- **`localStorage` and `shared()` keys outlive labels.** Renaming the "Tree" tab is a
+  label change only: the view id stays `"tree"`, because it is the stored key. Changing it
+  would silently reset every existing panel's view to the default.
 
 ## Done when
 
 - `herdr-app check mods/filetree-pro` passes.
-- In a layout block, the panel shows the folder name, Tree/Changes tabs, the filter row
+- In a layout block, the panel shows the folder name, Files/Changes tabs, the filter row
   with a `+` button, and 26px rows with icons — and no branch summary until you press
   `2` for Changes.
 - Double-click a file: it opens in the editor with `Save`, `✎`, `↺`, `↗`, `⧉`, `@` in

@@ -98,18 +98,26 @@ While the tree has the keyboard:
 | `Enter` | open a file, toggle a folder |
 | `/` | filter (searches folders you haven't opened) |
 | `.` | toggle dotfiles |
-| `1` `2` | Tree / Changes |
+| `1` `2` | Files / Changes |
 | `p` | preview |
 | `y` / `Y` | copy relative / absolute path |
 | `a` | send `@path` to the agent in this tab |
 
 Right-click a row for the menu: New file here, New folder here, Preview, Open in
-default app, Show in folder, Copy path, Send to agent, Delete.
+default app, Show in folder, Copy path, Send to agent, Delete. The **Changes** view has
+its own menu, built the way Git Graph's is: a commit offers Open changes, Add commit to
+chat and the two copy items; a file inside a commit offers View diff, Open file at this
+commit, Copy relative path and Add to chat; a changed file offers Stage or Unstage,
+Discard…, Open file, Copy relative path and Add to chat. Nothing there rewrites history —
+no checkout, branch, tag, cherry-pick or reset.
 
 ## Changes
 
 The **Changes** tab (`2`) is a git view for the folder you are in: what changed, the
 diff of the file you pick, and the four actions you need without leaving the panel.
+
+Every key below is also a button in the panel, so the strip under the list that used to
+list them is gone — it only says `N selected` when more than one row is marked.
 
 | Key | What |
 |---|---|

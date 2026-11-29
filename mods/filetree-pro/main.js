@@ -122,7 +122,10 @@ function alpha(color, a) {
 // Writes are orange (ansi 3), modified is yellow (ansi 11), so the two never read alike.
 const tones = (t) => ({ purple: t.ansi5, orange: t.ansi3, green: t.ansi2, teal: t.ansi6, blue: t.ansi4, red: t.ansi1, cyan: t.ansi14 ?? t.ansi6, yellow: t.ansi11 ?? t.ansi3 });
 const gitColor = (t, s) => (!s ? null : s === "D" || s === "U" ? t.ansi1 : s === "?" || s === "A" || s === "C" ? t.ansi2 : s === "R" ? t.ansi4 : t.ansi11 ?? t.ansi3);
-const VIEWS = [["tree", "Tree", "folder"], ["changes", "Changes", "git-compare"]];
+// The id stays "tree": it is the key in `localStorage` and in `shared(NAME.view)`, and
+// renaming it would reset every existing panel's view on the next start. Only the label
+// changes — "Tree" names the shape of the list, not what the tab is for.
+const VIEWS = [["tree", "Files", "folder"], ["changes", "Changes", "git-compare"]];
 // A row's identity: in the Changes view a file can sit under two sections ("MM" is
 // staged and unstaged), so the row is keyed by section + path there, and by path in
 // the tree. Everything that remembers a row (cursor, marks) stores this.
@@ -690,21 +693,38 @@ function copy(cx, text) {
   cx.write_to_clipboard(text);
   notify({ title: "Copied", body: text, level: "info", timeout: 2000 });
 }
-// Types "@path " into the agent of the shown tab, through the clipboard, then puts the
-// clipboard back. The agent's pane takes the keyboard so the question can follow.
-function sendToAgent(cx, abs) {
+// Where the agent in this tab lives, and the folder its pane is in. Both the "@path"
+// mention and the git menu's "add to chat" need this, and neither should re-derive it.
+function agentInTab() {
   const f = focused(), fp = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
   const inTab = agents().filter((a) => a.tab === f?.tab);
   const address = (fp?.status && fp.terminal) || (inTab.find((a) => a.focused) ?? inTab[0])?.address || agents().find((a) => a.focused)?.address;
-  if (!address) { notify({ title: "No agent in this tab", body: "Start one, then send the path again", level: "warning", timeout: 3000 }); return; }
-  const cwd = panes().find((p) => p.terminal === address)?.cwd;
-  const rel = relTo(cwd, abs), path = rel || abs;
-  const text = `@${/\s/.test(path) ? `"${path}"` : path} `;
+  if (!address) return null;
+  return { address, cwd: panes().find((p) => p.terminal === address)?.cwd };
+}
+// Types text into that agent through the clipboard, then puts the clipboard back. The
+// agent's pane takes the keyboard so the question can follow.
+function pasteToAgent(cx, address, text) {
   const before = cx.read_from_clipboard();
   cx.write_to_clipboard(text);
   run("pane.focus", { terminal: address });
   run("terminal.paste");
   cx.timer.after(600, (cx) => { if (before !== undefined) cx.write_to_clipboard(before); });
+}
+// Types "@path " into the agent of the shown tab. A path outside the agent's folder goes
+// in whole, because a relative one would point at nothing.
+function sendToAgent(cx, abs) {
+  const a = agentInTab();
+  if (!a) { notify({ title: "No agent in this tab", body: "Start one, then send the path again", level: "warning", timeout: 3000 }); return; }
+  const rel = relTo(a.cwd, abs), path = rel || abs;
+  pasteToAgent(cx, a.address, `@${/\s/.test(path) ? `"${path}"` : path} `);
+}
+// The git menu's "add to chat": a mention plus what the mention is. A commit has no path,
+// so it is named by its short sha and subject; a file from a commit says which commit.
+function addToChat(cx, text) {
+  const a = agentInTab();
+  if (!a) { notify({ title: "No agent in this tab", body: "Start one, then try again", level: "warning", timeout: 3000 }); return; }
+  pasteToAgent(cx, a.address, text);
 }
 
 export default class FileTree extends View {
@@ -752,7 +772,7 @@ export default class FileTree extends View {
     // branches is not a per-session mood.
     this.logLimit = LOG_PAGE; this.moreAsked = 0;
     this.logScope = { all: Boolean(prefs.logAll) };
-    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0;
+    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0;
     this.input = InputState.new({ placeholder: "Filter files" });
     this.input.on("change", (_e, cx) => this.search(this.input.value(), cx));
     this.input.on("submit", (_e, cx) => this.jump(cx));
@@ -781,7 +801,7 @@ export default class FileTree extends View {
         const c = await nextCommand();
         if (c === "save") this.save(cx);
         else if (c === "edit") this.edit(cx);
-        else if (c === "reload") { if (this.file) this.show(this.file, cx); }
+        else if (c === "reload") { if (this.file) this.show(this.file, cx, false, false, this.fileRev); }
         else if (c === "close") this.closePreview();
         cx.notify();
       }
@@ -1605,25 +1625,35 @@ export default class FileTree extends View {
     this.code?.release();
     this.code = null; this.md = null; this.file = null; this.fileError = null;
     this.base = null; this.dirty = false; this.editing = false; this.warned = false;
+    this.fileRev = null;
   }
 
   // inRender: called while drawing (a request from another mod), where notify is refused.
   // asText: show a Markdown file's source in the editor instead of rendering it.
-  show(rel, cx, inRender = false, asText = false) {
+  // rev: read the file as it was at that commit instead of from disk. `git show <sha>:<rel>`
+  //   is the only way to see a version that may have been renamed or deleted since, and
+  //   there is nothing on disk to write it back to, so the preview stays read-only.
+  show(rel, cx, inRender = false, asText = false, rev = null) {
     this.closePreview();
     this.file = rel;
+    // The full sha: a reload must read the same commit, and `fileRev` is also what the
+    // title shortens. Storing only the short form made a reload read the working tree.
+    this.fileRev = rev ? String(rev) : null;
     const ctx = this.ctx;
     cx.spawn(async (cx) => {
       try {
-        const text = await readTextFile(join(ctx.root, rel), { on: ctx.on });
-        if (this.file !== rel || !this.current(ctx)) return;
-        if (text === null) { this.fileError = "This file is no longer available"; return; }
+        const text = rev
+          ? await exec("git", [...READ, "show", `${rev}:${rel}`], { cwd: ctx.root, on: ctx.on })
+            .then((r) => (r.code === 0 ? r.stdout : null))
+          : await readTextFile(join(ctx.root, rel), { on: ctx.on });
+        if (this.file !== rel || this.fileRev !== (rev ? String(rev) : null) || !this.current(ctx)) return;
+        if (text === null) { this.fileError = rev ? "Not in that commit" : "This file is no longer available"; return; }
         if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
         const truncated = text.length > 400000;
         const value = truncated ? text.slice(0, 400000) + "\n… (file truncated)" : text;
-        // Saving needs the exact text it was read from: a truncated read or a remote
-        // folder (writeTextFile is local only) stays a read-only preview.
-        this.base = truncated || ctx.on ? null : text;
+        // Saving needs the exact text it was read from: a truncated read, a remote folder
+        // (writeTextFile is local only) and a commit's version all stay read-only.
+        this.base = truncated || ctx.on || rev ? null : text;
         const ext = rel.includes(".") ? rel.split(".").pop().toLowerCase() : "txt";
         if (!asText && (ext === "md" || ext === "markdown" || ext === "mdx")) { this.md = value; return; }
         const t = theme();
@@ -1713,6 +1743,89 @@ export default class FileTree extends View {
       mod: MOD, kind: "popup", width: 210, height: rows * 28 + 10,
       props: { menu: { root: this.root, rel, abs, dir, link: Boolean(link), local, on: this.on, items, many: inMarks ? items.length : 0 } },
     });
+  }
+
+  // The Changes view's right-click, modelled on VS Code Git Graph's commit-details menu.
+  // It is deliberately *not* the Files menu: on a commit row `rel` is a sha, so "New file
+  // here" would create a folder named after a hash. Only reading, staging and the two
+  // clipboard items are offered — no checkout, branch, reset or cherry-pick (ADR 0007
+  // scopes this panel to reading and to stage/unstage/discard/commit).
+  //
+  // The items are plain data with an `act` name, not closures: a popup is a second copy of
+  // this mod and `props()` carries data, so the press goes back through `shared()` the way
+  // the Files menu's Preview does, and `gitMenuAct()` performs it on the panel.
+  openGitMenu(row) {
+    if (!row || row.header || row.fold || row.more) return;
+    const short = (sha) => String(sha ?? "").slice(0, 7);
+    let items, title;
+    if (row.commit) {
+      const c = row.commit;
+      // The uncommitted pseudo-row is not a commit: it has no sha to copy and no changes to
+      // open, so it only offers the working tree — the same thing pressing the row does.
+      if (c.uncommitted) { title = "Working tree"; items = [{ id: "g-work", label: "Open working tree", act: "work" }]; }
+      else {
+        title = short(c.sha);
+        items = [
+          { id: "g-open", label: "Open changes", act: "commit", sha: c.sha },
+          { id: "g-chat", label: "Add commit to chat", act: "chat", text: `commit ${short(c.sha)} "${c.subject ?? ""}" ` },
+          { id: "g-hash", label: "Copy commit hash", act: "copy", text: c.sha },
+          { id: "g-subj", label: "Copy subject", act: "copy", text: c.subject ?? "" },
+        ];
+      }
+    } else if (row.commitFile) {
+      const sha = this.chg.commit?.sha;
+      title = row.rel;
+      items = [
+        { id: "g-diff", label: "View diff", act: "commitdiff", rel: row.rel },
+        // A file the commit deleted has no version to open.
+        ...(row.letter === "D" ? [] : [{ id: "g-file", label: "Open file at this commit", act: "showrev", rel: row.rel, sha }]),
+        { id: "g-rel", label: "Copy relative path", act: "copy", text: row.rel },
+        { id: "g-chat", label: "Add to chat", act: "chat", text: `@${row.rel} at ${short(sha)} ` },
+      ];
+    } else if (row.rel) {
+      const staged = row.section === "staged";
+      title = row.rel;
+      items = [
+        { id: "g-stage", label: staged ? "Unstage" : "Stage", act: staged ? "unstage" : "stage", key: row.key },
+        { id: "g-discard", label: "Discard…", act: "discard", key: row.key },
+        { id: "g-file", label: "Open file", act: "show", rel: row.rel },
+        { id: "g-rel", label: "Copy relative path", act: "copy", text: row.rel },
+        { id: "g-chat", label: "Add to chat", act: "chat", text: `@${row.rel} ` },
+      ];
+    } else return;
+    openOverlay({
+      mod: MOD, kind: "popup", width: 220, height: items.length * 28 + 16,
+      props: { menu: { git: { title, items } } },
+    });
+  }
+
+  // Runs one item from the git menu. Called from `sync()` when the popup writes the choice
+  // to `shared()`; the row's key is put back on the cursor first so the git actions act on
+  // exactly the row that was right-clicked, whatever the selection was.
+  gitMenuAct(req, cx) {
+    if (!req || !this.root) return;
+    const row = this.rows().find((r) => keyOf(r) === req.key);
+    if (req.key && row) this.cursor = req.key;
+    // A right-click is about one row, so the marked set is dropped before a git action:
+    // otherwise `gitAct()` would act on the earlier multi-selection instead of the row the
+    // menu was opened on.
+    if (req.act === "stage" || req.act === "unstage" || req.act === "discard") this.marks = new Set();
+    switch (req.act) {
+      case "work": {
+        this.chg = { ...this.chg, commit: null };
+        this.folded = { ...this.folded, work: false };
+        cx.notify(); return;
+      }
+      case "commit": this.showCommit(req.sha, cx); cx.notify(); return;
+      case "commitdiff": this.showCommitDiff(req.rel, cx); cx.notify(); return;
+      case "showrev": this.show(req.rel, cx, false, false, req.sha); return;
+      case "show": this.show(req.rel, cx); return;
+      case "stage": this.gitAct("stage", cx); return;
+      case "unstage": this.gitAct("unstage", cx); return;
+      case "discard": this.gitAct("discard", cx); return;
+      case "copy": copy(cx, req.text ?? ""); return;
+      case "chat": addToChat(cx, req.text ?? ""); return;
+    }
   }
 
   // Asks before deleting. `items` is [{rel, dir, link}], so one path and many take the
@@ -1945,7 +2058,7 @@ export default class FileTree extends View {
       else if (k === "d") this.deleteThing([{ rel: this.file, dir: false, link: false }]);
       else if (k === "o" && !this.on) openExternal(join(this.root, this.file)).catch(() => {});
       else if (k === "e" && this.base !== null) this.edit(cx);
-      else if (k === "r" && this.base !== null) this.show(this.file, cx);
+      else if (k === "r" && this.base !== null) this.show(this.file, cx, false, false, this.fileRev);
       else return;
       cx.stop_propagation(); cx.notify(); return;
     }
@@ -2538,13 +2651,14 @@ export default class FileTree extends View {
     const color = c ? (c.state === "failed" ? tone.red : tone[c.tone] ?? t.accent) : null;
     const hash = c?.state === "done" ? c.detail.split(" ")[0] : "";
     const n = this.marks.size;
-    // The Changes view's footer is a key hint: the path is already on the row.
+    // The Changes view has no key hint. Every key it listed — stage, unstage, discard,
+    // commit, fold, reload — is a button already visible in the same panel, and the strip
+    // cost 24px in the place a narrow panel can least spare. What a row cannot say for
+    // itself is how many rows are marked, so that is all that survives.
     if (this.view === "changes" && !c) {
-      const keys = [["s", "stage"], ["u", "unstage"], ["x", "discard"], ["c", "commit"], ["l", "fold history"], ["r", "reload"]];
-      return h_flex().h(24).flex_none().px(10).gap(10).items_center().text_size(11).text_color(t.dim).border_t(1).border_color(t.border)
-        .when(n > 1, (el) => el.child(div().flex_none().text_color(t.accent).child(`${n} selected`)))
-        .children(keys.map(([k, label]) => h_flex().flex_none().gap(3).items_center()
-          .child(div().px(3).rounded(3).bg(t.raised).text_color(t.muted).child(k)).child(label)))
+      if (n < 2) return null;
+      return h_flex().h(24).flex_none().px(10).gap(10).items_center().text_size(11).border_t(1).border_color(t.border)
+        .child(div().flex_none().text_color(t.accent).child(`${n} selected`))
         .child(div().flex_1());
     }
     return h_flex().h(24).flex_none().px(10).gap(8).items_center().text_size(11).border_t(1).border_color(t.border)
@@ -2742,6 +2856,25 @@ export default class FileTree extends View {
   renderMenu(cx) {
     const t = theme(), m = this.menu, R = frameLook().radius;
     const close = () => closeOverlay(props().overlay);
+    // A git menu carries its items as {id, label, act}; the Files menu builds them from the
+    // path it was given. One renderer, two shapes, because both are a popup of rows.
+    if (m.git) {
+      const head = m.git.title
+        ? div().px(10).pb(4).text_size(11).text_color(t.dim).truncate().child(m.git.title)
+        : null;
+      // The item is data plus a name for the action; the press goes out through `shared()`
+      // because this copy of the mod cannot touch the panel's state. Closing first, so the
+      // popup is gone before the action can open a dialog of its own.
+      return v_flex().id("ft-menu").size_full().p(5).gap(0).bg(t.popover ?? t.surface).text_color(t.foreground)
+        .when(Boolean(head), (el) => el.child(head))
+        .children(m.git.items.map((it) => div().id(it.id).h(28).px(10).flex().items_center().rounded(R).cursor_pointer().text_size(12.5)
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, _cx) => {
+            const { id, label, ...rest } = it;
+            setShared(`${NAME}.gitmenu`, { ...rest, n: Date.now() });
+            closeOverlay(props().overlay);
+          }).child(it.label)));
+    }
     const item = (id, label, act) => div().id(id).h(28).px(10).flex().items_center().rounded(R).cursor_pointer().text_size(12.5)
       .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { close(); act(cx); }).child(label);
     const items = [];
@@ -2788,30 +2921,38 @@ export default class FileTree extends View {
     if (dropped && dropped.n !== this.seenDiscarded) {
       this.seenDiscarded = dropped.n;
       if (dropped.root === this.root && this.view === "changes") this.readChanges(cx);
-    }    const t = theme(), look = frameLook(), R = look.radius, now = Date.now();
+    }
+    // The git menu is a second copy of this mod, so its press arrives as data. This is the
+    // only place the panel learns which item was chosen.
+    const pick = shared(`${NAME}.gitmenu`);
+    if (pick && pick.n !== this.seenGitMenu) {
+      this.seenGitMenu = pick.n;
+      if (this.view === "changes") this.gitMenuAct(pick, cx);
+    }
+    const t = theme(), look = frameLook(), R = look.radius, now = Date.now();
     const rows = this.file ? [] : this.rows();
     if (this.scrollTo !== null && this.scrollTo !== undefined) {
       const at = rows.findIndex((r) => r.rel === this.scrollTo);
       if (at >= 0) { this.scroll.scroll_to_item(at, "center"); this.scrollTo = null; }
       else if (!this.pending.size && !this.loading) this.scrollTo = null;
     }
-    const title = this.file ?? (this.root ? baseOf(this.root) : "Files");
+    const title = this.file ? (this.fileRev ? `${this.file} @ ${this.fileRev.slice(0, 7)}` : this.file) : (this.root ? baseOf(this.root) : "Files");
     const btn = (id, label, tip, on, fn) => this.button(id, label, tip, on, fn, t, R);
     // Same shape as `btn`: the theme and radius are the render's, not the caller's. Passing
     // them from the array instead left `t` and `R` undefined and `rounded(R)` threw
     // "expected a number, got nil".
     const scopeBtn = (id, label, tip, on, fn) => this.scopeBtn(id, label, tip, on, fn, t, R);
     const header = h_flex().h(look.header).flex_none().px(8).gap(4).items_center().bg(t.chrome).border_b(1).border_color(t.border).text_size(12)
-      .when(Boolean(this.file), (el) => el.child(btn("ft-back", svg(ICON("chevron-left")).size(12), "Back to the tree (Esc)", false, () => this.closePreview())))
+      .when(Boolean(this.file), (el) => el.child(btn("ft-back", svg(ICON("chevron-left")).size(12), "Back to the files (Esc)", false, () => this.closePreview())))
       .when(Boolean(this.file), (el) => el.child(image(fileIcon(this.file, false, false, settings().dark !== false)).size(14).flex_none()))
       .child(div().flex_1().min_w(0).truncate().font_medium().text_color(this.file ? t.foreground : t.muted).child(title))
       .when(Boolean(this.file), (el) => el
         .child(btn("ft-newfile", "+", "New file (n) · Shift+n for a folder", false, (cx) => this.newThing("file", cx)))
         .when(this.md !== null, (el) => el.child(btn("ft-source", "Source", "Edit this Markdown as text (e)", false, (cx) => this.edit(cx))))
         .when(Boolean(this.code), (el) => el.child(btn("ft-save", "Save", this.dirty ? "Save (Ctrl+S)" : "No changes to save", this.dirty, (cx) => this.save(cx))))
-        .when(Boolean(this.code) && this.base === null, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).tooltip(this.on ? "This folder is on another machine" : "Too large to edit here").child("read-only")))
+        .when(Boolean(this.code) && this.base === null, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).tooltip(this.fileRev ? "A commit's version cannot be saved over the working file" : this.on ? "This folder is on another machine" : "Too large to edit here").child("read-only")))
         .when(Boolean(this.code), (el) => el.child(btn("ft-edit", "✎", this.editing ? "Leave the editor (Esc)" : "Edit (e)", this.editing, (cx) => (this.editing ? this.code?.blur() : this.edit(cx)))))
-        .when(Boolean(this.code), (el) => el.child(btn("ft-reload", "↺", "Reload from disk (r)", false, (cx) => this.show(this.file, cx))))
+        .when(Boolean(this.code), (el) => el.child(btn("ft-reload", "↺", this.fileRev ? "Read this commit's version again (r)" : "Reload from disk (r)", false, (cx) => this.show(this.file, cx, false, false, this.fileRev))))
         .when(!this.on, (el) => el.child(btn("ft-ext", "↗", "Open in default app (o)", false, () => openExternal(join(this.root, this.file)).catch(() => {}))))
         .child(btn("ft-copy", "⧉", "Copy path", false, (cx) => copy(cx, this.file)))
         .child(btn("ft-send", "@", "Send to agent", false, (cx) => sendToAgent(cx, join(this.root, this.file)))
@@ -2850,6 +2991,10 @@ export default class FileTree extends View {
       scopeBtn("ft-log-all", "All", "All branches, tags and remotes (a)", Boolean(this.logScope.all), (cx) => this.setLogScope({ all: !this.logScope.all }, cx)),
     ] : [
     ];
+
+    // The footer is built here, once, because `render` needs to know whether it exists:
+    // the Changes view has none unless rows are marked, and `child(null)` is a render error.
+    this.footerBar = this.footer(t);
 
     const root = v_flex().id(NAME).size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
@@ -2931,14 +3076,26 @@ export default class FileTree extends View {
           return shown.map((r) => this.row(r, t, R, now));
         }).track_scroll(this.scroll).size_full()
           .on_item_click((key, cx) => this.press(key, cx, this.pressMods))
-          .on_item_secondary_click((key, _e, cx) => { const r = this.rows().find((x) => keyOf(x) === key); if (!r || r.header) return; this.cursor = key; this.openMenu(r.rel, r.e.dir, r.e.link); cx.notify(); }))
+          .on_item_secondary_click((key, _e, cx) => {
+            const r = this.rows().find((x) => keyOf(x) === key);
+            if (!r || r.header) return;
+            this.cursor = key;
+            // Two views, two menus. The Files menu is about the filesystem; in Changes a
+            // commit row's `rel` is a sha, and "New file here" on it would be nonsense.
+            if (this.view === "changes") this.openGitMenu(r);
+            else this.openMenu(r.rel, r.e.dir, r.e.link);
+            cx.notify();
+          }))
         .child(Scrollbar.vertical("ft-rows").viewport_from_layout().absolute().inset_0())
         .when(Boolean(note), (el) => el.child(div().absolute().top(4).left(0).right(0).px(10).text_size(12).text_color(t.dim).child(note))))
       .when(chg, (el) => el.child(this.diffArea(t, R, chg)))
       .when(chg, (el) => el.child(this.commitBar(t, R) ?? div().h(0).flex_none()))
       .when(this.limited, (el) => el.child(div().px(10).py(3).text_size(11).text_color(t.dim).child(`Folders show their first ${PER_FOLDER} entries`)))
       .when(Boolean(this.hits?.length >= FIND_LIMIT), (el) => el.child(div().px(10).py(3).text_size(11).text_color(t.dim).child(`First ${FIND_LIMIT} matches · Enter jumps to the selected one`)))
-      .when(Boolean(this.cursor || this.chip || chg), (el) => el.child(this.footer(t)));
+      // Computed once: `footer()` returns null when the Changes view has nothing marked,
+      // and `child(null)` is a render error — the guard has to test the result, not the
+      // inputs that used to imply it.
+      .when(Boolean(this.footerBar), (el) => el.child(this.footerBar));
   }
 
   // The diff, with a height the person can drag. `this.diffH` is 0 until they do, and
