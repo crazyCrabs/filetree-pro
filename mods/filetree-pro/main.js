@@ -2464,9 +2464,25 @@ export default class FileTree extends View {
     // exactly there, and the halo of the lower one cuts a 1px background line across the
     // upper one — visible as a break in the line under a node. Overlapping them hides it.
     const PAD_JOIN = 0.5;
-    const seg = (x, y, h, color) => {
-      out.push(div().absolute().top(y - PAD_JOIN).left(x - HALO_W / 2).w(HALO_W).h(h + PAD_JOIN * 2).bg(t.background));
-      out.push(div().absolute().top(y - PAD_JOIN).left(x - LINE_W / 2).w(LINE_W).h(h + PAD_JOIN * 2).bg(color));
+    const haloBox = (x, y, h) => div().absolute().top(y - PAD_JOIN).left(x - HALO_W / 2).w(HALO_W).h(h + PAD_JOIN * 2).bg(t.background);
+    const inkBox = (x, y, h, color) => div().absolute().top(y - PAD_JOIN).left(x - LINE_W / 2).w(LINE_W).h(h + PAD_JOIN * 2).bg(color);
+    // A straight run has no self-overlap, so halo-then-ink is correct for it. A curve does:
+    // its 24 segments overlap, and pushing each segment's own halo immediately before its
+    // own ink made the *next* halo paint over the previous ink. The ink box is only
+    // ~1.7px tall and the next halo starts 0.5px below it, so each segment survived as a
+    // sliver — the curve read as a dotted staircase, and green merge curves (2px on a dark
+    // panel) were nearly invisible. So a curve collects both lists and pushes all halos
+    // before any ink. Order *between* edges is untouched: a later edge's halo still paints
+    // over an earlier edge's ink, which is the gap that makes a crossing readable.
+    const seg = (x, y, h, color) => { out.push(haloBox(x, y, h)); out.push(inkBox(x, y, h, color)); };
+    const curve = (x1, y1, x2, y2, color) => {
+      const ease = (u) => u * u * (3 - 2 * u), hs = (y2 - y1) / STEPS;
+      const halos = [], inks = [];
+      for (let i = 0; i < STEPS; i++) {
+        const a = i / STEPS, xa = x1 + (x2 - x1) * ease(a), ya = y1 + (y2 - y1) * a;
+        halos.push(haloBox(xa, ya, hs + 1.2)); inks.push(inkBox(xa, ya, hs + 1.2, color));
+      }
+      out.push(...halos, ...inks);
     };
     // Lines through the row: each lane still waiting for something.
     for (const lane of row.through) seg(laneX(lane), 0, ROW, laneColor(t, lane));
@@ -2489,12 +2505,7 @@ export default class FileTree extends View {
         // 24 steps over the fall, each taller than its step by 1.2px so consecutive boxes
         // overlap. At 10 steps with a 0.6px overlap the boxes were separated by
         // anti-aliasing and the diagonal read as a dotted staircase.
-        const ease = (u) => u * u * (3 - 2 * u);
-        for (let i = 0; i < STEPS; i++) {
-          const a = i / STEPS;
-          const xa = x1 + (x2 - x1) * ease(a), ya = y0 + (y1 - y0) * a;
-          seg(xa, ya, (y1 - y0) / STEPS + 1.2, color);
-        }
+        curve(x1, y0, x2, y1, color);
       }
     }
     // The node. A ring for HEAD with a 2px stroke and the panel showing through; otherwise
