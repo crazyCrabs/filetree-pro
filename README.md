@@ -138,6 +138,10 @@ so there is always a way back. It always asks first.
 the stock Changes panel does. The message box is one line — a commit subject. A body
 belongs in `git commit -v` or the terminal.
 
+The commit you are on is **tinted in its lane colour** with a medium subject, so "where am
+I" survives a list of 300. Picking a commit shows who wrote it: subject, `author · age`,
+the message body (up to four lines), and `n files · +A −D` above the file list.
+
 **History** is a fold of this view, not a mode: it lists commits with a **lane graph**
 down the left, the way VS Code's Git Graph draws one. `All` in the filter box reads every
 branch and tag (`Rmt` adds the remote-tracking branches), so an unmerged branch is

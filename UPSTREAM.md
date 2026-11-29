@@ -71,7 +71,9 @@ three-way merge has something to work with:
     `logScope` / `logLimit` / `moreAsked` fields, the `--branches --tags [--remotes]
     --decorate=full` arguments and the `%D` field in `readLog()`, the uncommitted
     pseudo-commit and the `log:more` row in `changeRowsFiltered()`, the `r.more` /
-    `r.dirty` branches in `row()` and `press()`, and the `a` / `Shift+A` keys
+    `r.dirty` branches in `row()` and `press()`, the `a` / `Shift+A` keys, the `here`
+    tint in `logRow()`, and `commitMeta()` with the `%an%x1f%ae%x1f%ar%x1f%P%x1f%B`
+    read in `showCommit()`
 13. folds and the draggable diff — `this.folded` / `this.diffH` / `this.diffDrag` /
     `this.diffActual` / `this.height`, `DIFF_DEFAULT` / `CHROME_H`, `foldRow()`,
     `diffArea()` / `diffAutoHeight()` / `clampDiffH()` / `moveDiffDrag()` /

@@ -268,6 +268,22 @@ on-state) and `a` / `Shift+A` do the same from the keyboard. The History fold's 
 appends `all` / `all +remotes` — a 20px button's on-state is easy to miss, and the
 header is where the consequence is read.
 
+**The HEAD row.** `logRow()` tints the row HEAD sits on with `alpha(lane, 0.10)` — its own
+lane colour, so the tint reads as part of the line. `here` is
+`pills.some((p) => p.head) || refs.some((x) => x.kind === "detached")`: a detached HEAD is
+still the commit you are on. The selection wins over the tint, because the cursor is what
+the keys act on. The subject is medium on **both** the selected row and the HEAD row —
+they answer different questions.
+
+**A commit's header is a strip, not a list row.** `commitMeta()` draws it above the list
+in `render()`. It cannot be a row: `v_virtual_list` places every row at one height, so a
+three-line block inside the list **overlapped the file row under it** (seen on a
+screenshot before the fix). Above the list it also stays in sight while the files scroll.
+`showCommit()` reads it with `git show -s --format=%an%x1f%ae%x1f%ar%x1f%P%x1f%B` in the
+same `Promise.all` as the two file reads. `%ar` is git's relative date, so no formatter
+is needed. The body is capped by `max_h(66)` — four lines of 11px at 1.5 line height —
+because the API has no line clamp.
+
 **The lane graph.** `buildGraph(commits)`` runs once per log read, not per frame: it
 walks the commits newest-first and keeps `lanes`, an array where each slot holds the sha
 that lane is waiting for. A commit takes the lane waiting for it, or the first free lane

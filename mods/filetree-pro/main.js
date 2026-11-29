@@ -1147,16 +1147,28 @@ export default class FileTree extends View {
   }
 
   // One commit's files and their diff, in the same list the working tree uses.
+  // One commit's files, its diff, and who wrote it.
+  //
+  // Three reads go out together: the file names, their line counts, and the header. The
+  // header is `-s` (no patch), so it costs an object lookup beside the two that matter.
+  // `%B` is the raw message, subject and body both; `%P` is the full parent shas, which
+  // the detail block does not draw but keeps for anything that later wants them.
   showCommit(sha, cx) {
     if (!sha || !this.root) return;
     const ctx = this.ctx;
     // The log stays: a commit is read inside the History fold, so the list it came from
     // is still there when the commit is closed.
-    this.chg = { ...this.chg, commit: { sha, files: null, diff: [], diffOf: null, diffNote: null } };
+    this.chg = { ...this.chg, commit: { sha, files: null, meta: null, diff: [], diffOf: null, diffNote: null } };
     cx.spawn(async (cx) => {
       try {
         const g = (args) => exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
-        const name = await g(["show", "--name-status", "--format=", "--no-renames", sha]);
+        const [name, stat, head] = await Promise.all([
+          g(["show", "--name-status", "--format=", "--no-renames", sha]),
+          g(["show", "--numstat", "--format=", "--no-renames", sha]),
+          // `%ar` is git's own relative date ("3 hours ago"), the same wording the log rows
+          // use, so no date formatter is needed here.
+          g(["show", "-s", "--format=%an%x1f%ae%x1f%ar%x1f%P%x1f%B", sha]),
+        ]);
         if (!this.current(ctx)) return;
         if (name.code !== 0) throw new Error((name.stderr || name.stdout).trim());
         const files = name.stdout.split("\n").filter(Boolean).map((line) => {
@@ -1164,7 +1176,6 @@ export default class FileTree extends View {
           const letter = code[0] === "A" ? "A" : code[0] === "D" ? "D" : code[0] === "R" ? "R" : "M";
           return { rel, letter, add: 0, del: 0 };
         });
-        const stat = await g(["show", "--numstat", "--format=", "--no-renames", sha]);
         if (stat.code === 0) {
           const by = new Map();
           for (const rec of stat.stdout.split("\n")) {
@@ -1173,8 +1184,17 @@ export default class FileTree extends View {
           }
           for (const f of files) { const v = by.get(f.rel); if (v) { f.add = v[0]; f.del = v[1]; } }
         }
+        // The header is a nicety: a failure there leaves the file list intact rather than
+        // failing the whole read, because the files are what the panel is for.
+        let meta = null;
+        if (head.code === 0) {
+          const [author, email, when, parents, message] = head.stdout.split("\x1f");
+          const text = (message ?? "").replace(/\n$/, "");
+          const lines = text.split("\n");
+          meta = { author, email, when, parents: parentsOf(parents), subject: lines[0] ?? "", body: lines.slice(1).join("\n").trim() };
+        }
         if (!this.current(ctx)) return;
-        this.chg = { ...this.chg, commit: { ...this.chg.commit, files } };
+        this.chg = { ...this.chg, commit: { ...this.chg.commit, files, meta } };
       } catch (e) {
         if (this.current(ctx)) this.chg = { ...this.chg, commit: { ...this.chg.commit, files: [], error: String(e?.message ?? e) } };
       } finally { if (this.current(ctx)) cx.notify(); }
@@ -1847,6 +1867,37 @@ export default class FileTree extends View {
       .when(folded, (el) => el.child(div().flex_none().text_color(t.dim).child("folded")));
   }
 
+  // A commit's header: subject, author and age, the body when there is one, and the
+  // totals. Not selectable — it is a label for the files below it.
+  //
+  // The body is capped by a fixed height rather than a line count: the API has no
+  // `line_clamp`, and `max_h` in pixels is the same promise with a number this file
+  // already knows (11px text, 1.5 line height).
+  // A commit's header: subject, author and age, the body when there is one, and the
+  // totals. A strip above the list rather than a row inside it: `v_virtual_list` places
+  // every row at one height, so a three-line block in the list overlapped the file row
+  // under it. Above the list it also stays in sight while the files scroll.
+  commitMeta(t) {
+    const c = this.chg.commit, m = c?.meta;
+    if (!m) return null;
+    const files = c.files ?? [];
+    const add = files.reduce((n, f) => n + f.add, 0), del = files.reduce((n, f) => n + f.del, 0);
+    const body = (m.body ?? "").trim();
+    // Capped by a pixel height: the API has no line clamp, and 11px text at 1.5 line
+    // height makes 66px four lines. A commit body can be a changelog; four lines is what
+    // a 372px panel can give it before the file list is pushed out of sight.
+    return v_flex().id("ft-commit-meta").flex_none().px(10).pt(4).pb(6).gap(2).border_b(1).border_color(t.border)
+      .child(div().text_size(12).font_medium().text_color(t.foreground).truncate().child(m.subject || "(no subject)"))
+      .child(h_flex().gap(6).items_center().text_size(11).text_color(t.dim)
+        .child(div().min_w(0).truncate().child(m.author || ""))
+        .when(Boolean(m.when), (el) => el.child(div().flex_none().child("·")).child(div().flex_none().child(m.when)))
+        .child(div().flex_1())
+        .child(div().flex_none().child(`${files.length} file${files.length === 1 ? "" : "s"}`))
+        .when(add > 0, (el) => el.child(div().flex_none().text_color(t.ansi2).child(`+${add}`)))
+        .when(del > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`−${del}`))))
+      .when(Boolean(body), (el) => el.child(div().text_size(11).text_color(t.muted).max_h(66).overflow_hidden().child(body)));
+  }
+
   // The end of a page: pressing it reads the next one. It sits at the bottom of the
   // history, so it is also where a scroll-to-end lands.
   moreRow(t, R) {
@@ -1918,8 +1969,16 @@ export default class FileTree extends View {
     const pills = c.refs?.length ? refPills(c.refs) : [];
     const lane = laneColor(t, row?.lane ?? 0);
     const merge = (c.parents?.length ?? 0) > 1;
+    // "You are here": the row HEAD sits on is tinted in its own lane colour, so it reads
+    // as part of the line rather than as a highlight from somewhere else. The pill alone
+    // was not enough — in 300 rows a small pill is easy to lose, and folding the History
+    // fold hid it entirely. Detached HEAD counts: `parseRefs` emits a `detached` ref for a
+    // bare `HEAD`, and that is still the commit you are on.
+    const here = pills.some((p) => p.head) || c.refs?.some((x) => x.kind === "detached");
     return h_flex().id(`ft-${r.key}`).h(ROW).flex_none().pr(10).gap(6).items_center().rounded(R).cursor_pointer()
       .when(marked && !selected, (el) => el.bg(alpha(t.accent, 0.18)))
+      // The selection wins over the tint: the cursor is what the keys act on.
+      .when(here && !selected && !marked, (el) => el.bg(alpha(lane, 0.10)))
       .when(selected, (el) => el.bg(t.selected)).when(!selected && !marked, (el) => el.hover((s) => s.bg(t.hover)))
       .child(div().w(gw).flex_none().h(ROW).relative().when(Boolean(row), (el) => el.child(this.laneGraph(row, g, t))))
       .child(div().flex_none().text_size(11).font_family(settings().font_family ?? "JetBrains Mono").text_color(c.uncommitted ? t.dim : t.ansi6 ?? t.dim).child(c.sha))
@@ -1928,7 +1987,9 @@ export default class FileTree extends View {
       .child(h_flex().flex_1().min_w(0).gap(4).items_center().overflow_hidden()
         .children(pills.slice(0, 3).map((p) => this.refPill(p, lane, t)))
         .when(pills.length > 3, (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(`+${pills.length - 3}`)))
-        .child(div().flex_1().min_w(0).truncate().text_color(c.uncommitted ? t.muted : merge ? t.dim : t.foreground).when(selected, (el) => el.font_medium()).child(c.subject || "(no subject)")))
+        // Medium on the selected row and on the HEAD row: selection and "you are here" are
+        // different questions, so they get different weights rather than sharing one.
+        .child(div().flex_1().min_w(0).truncate().text_color(c.uncommitted ? t.muted : merge ? t.dim : t.foreground).when(selected || here, (el) => el.font_medium()).child(c.subject || "(no subject)")))
       .when(this.width > 300, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(c.when ?? "")));
   }
 
@@ -2461,6 +2522,7 @@ export default class FileTree extends View {
         .child(div().flex_none().cursor_pointer().text_color(t.accent).hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => { this.chg = { ...this.chg, commit: null }; cx.notify(); }).child("← working tree"))
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(crumb))
         .child(div().flex_none().text_color(t.dim).child("Esc"))))
+      .when(Boolean(this.chg.commit?.meta), (el) => el.child(this.commitMeta(t) ?? div().h(0).flex_none()))
       .child(div().flex_1().min_h(0).relative().px(4)
         // on_item_click reports only (key, cx), and on_mouse_down is not wired on a
         // virtual list, so the modifiers are taken on the wrapper: a press always
