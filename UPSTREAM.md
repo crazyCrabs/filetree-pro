@@ -75,6 +75,13 @@ three-way merge has something to work with:
     `on_mouse_up` / `on_hover` for the drag, `this.diffX` (a `ScrollHandle` on the
     horizontal scroll area), the wrapper's explicit `.w(need)` rather than
     `w_full().min_w()`, and `setView()` / `refresh()` loading the log
+13. fast listing — the `readdir` import and the native fast path in `listDir()`,
+    `pumpSizes()` split into `pumpFileSizes()` / `pumpDirSizes()` and
+    `this.sizedDirs`, `open()` loading ancestors with `Promise.all`,
+    `refresh(cx, dirs)` and the `this.again` queue keeping its scope, `changed()`
+    narrowing the reload to the folders the watch named, and `relTo()` stripping the
+    `\\?\` long-path prefix; `stamp()` and `MONTHS` are deleted and the date column
+    with them
 
 **Deleted from upstream** (ADR 0008), so a merge must not bring them back:
 

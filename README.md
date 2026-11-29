@@ -230,7 +230,10 @@ creates both directories and the file in one step.
   previewed or edited.
 - **400 KB.** A larger file is cut at 400,000 characters for preview and opens
   read-only, since a truncated read can't be saved back safely.
-- Sizes (`Σ`) are off on Windows, as in upstream: `du` isn't there.
+- **Folder sizes** are off on Windows: `du` isn't there. **File sizes** work everywhere
+  and arrive a moment after the names, because the fast listing carries names only.
+- **No date column.** It cost a second process per folder and was removed for that.
+  `Σ` now toggles sizes only.
 
 ## Configuration
 
@@ -240,7 +243,7 @@ creates both directories and the file in one step.
 |---|---|---|
 | `activity` | `reads and writes`, `writes`, `reads`, `none` | `reads and writes` |
 | `follow` | `true`: open folders and scroll to Claude's activity | `true` |
-| `column` | `date` or `size` at start | `date` |
+| `column` | `size` shows sizes at start; anything else hides them (the date column is gone) | `date` |
 | `open` | `preview`, `""` (default app), or a command with `{path}` / `{dir}` | `preview` |
 
 `open: "preview"` now means "open in the built-in editor". Set `""` to send

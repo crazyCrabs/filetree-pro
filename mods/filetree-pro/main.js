@@ -6,6 +6,10 @@
 // layout's pane frame, fonts from settings().
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle, TextView } from "gpui-base";
+// Listing a folder natively: `readdir` answers in 0-2 ms where a PowerShell process
+// costs 425, and 270 of that is the process starting. It gives names and nothing else,
+// so sizes still need a process — see `pumpSizes`.
+import { readdir } from "fs/promises";
 import ICONS from "./icons.js"; // copied from the file-icons mod (mods cannot import across folders)
 import { spaces, panes, agents, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, layout, home, appHome, props, run, notify, openOverlay, closeOverlay, shared, setShared, nextCommand } from "herdr";
 
@@ -45,7 +49,6 @@ const collator = {
     return x.length - y.length || (a < b ? -1 : a > b ? 1 : 0);
   },
 };
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 // ── paths ──────────────────────────────────────────────────────────────────────────────
 const dirOf = (rel) => (rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "");
@@ -58,7 +61,11 @@ function ancestors(rel) {
 }
 function relTo(root, abs) {
   if (!root || !abs) return null;
-  const a = abs.replace(/\\/g, "/"), r = root.replace(/\\/g, "/").replace(/\/+$/, "");
+  // The folder watch reports Windows paths in their long form (`\\?\C:\...`), which
+  // shares no prefix with the root as the panel holds it. Left alone, every changed path
+  // resolved to null and the refresh fell back to reloading every open folder.
+  const clean = (p) => p.replace(/^\\\\\?\\/, "").replace(/\\/g, "/");
+  const a = clean(abs), r = clean(root).replace(/\/+$/, "");
   if (a === r) return "";
   return a.startsWith(r + "/") ? a.slice(r.length + 1) : null;
 }
@@ -72,13 +79,6 @@ function formatSize(bytes) {
   let v = bytes / 1024, i = 0;
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
   return `${v < 100 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
-}
-function stamp(ms) {
-  if (!ms) return "";
-  const d = new Date(ms), now = new Date(), p = (v) => String(v).padStart(2, "0");
-  if (d.toDateString() === now.toDateString()) return `${p(d.getHours())}:${p(d.getMinutes())}`;
-  const month = MONTHS[d.getMonth()];
-  return d.getFullYear() === now.getFullYear() ? `${month} ${d.getDate()}` : `${month} ${d.getFullYear()}`;
 }
 function words(command) {
   const out = [];
@@ -218,22 +218,35 @@ async function removePath(abs, on, dir, link) {
 }
 
 async function listDir(path, on) {
+  // The fast path: names and "is a directory" in a millisecond or two. `size` is left
+  // null for the size pass to fill, and `link` is false because `Dirent` does not report
+  // reparse points — a symlink shows its `↪` once that pass has run.
+  try {
+    const dirents = await readdir(path, { withFileTypes: true });
+    const list = [];
+    for (const d of dirents) {
+      if (d.name === ".git") continue;
+      if (list.length >= PER_FOLDER) return { entries: sortEntries(list), more: true };
+      list.push({ name: d.name, dir: d.isDirectory(), link: false, size: null });
+    }
+    return { entries: sortEntries(list), more: false };
+  } catch { /* fall through to the process paths below */ }
   if (windows(on)) {
-    const r = await exec("powershell", ["-NoProfile", "-Command", `& { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First ${PER_FOLDER + 1} | ForEach-Object { $rp = [bool]($_.Attributes -band [IO.FileAttributes]::ReparsePoint); @{ name=$_.Name; dir=($_.PSIsContainer -and -not $rp); link=$rp; size=$(if ($_.PSIsContainer) {0} else {$_.Length}); mtime=[DateTimeOffset]::new($_.LastWriteTimeUtc).ToUnixTimeMilliseconds() } }) | ConvertTo-Json -Compress } ${psQuote(path)}`]);
+    const r = await exec("powershell", ["-NoProfile", "-Command", `& { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First ${PER_FOLDER + 1} | ForEach-Object { $rp = [bool]($_.Attributes -band [IO.FileAttributes]::ReparsePoint); @{ name=$_.Name; dir=($_.PSIsContainer -and -not $rp); link=$rp; size=$(if ($_.PSIsContainer) {0} else {$_.Length}) } }) | ConvertTo-Json -Compress } ${psQuote(path)}`]);
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
     const raw = JSON.parse(r.stdout || "[]"), list = Array.isArray(raw) ? raw : [raw];
     return { entries: sortEntries(list.slice(0, PER_FOLDER)), more: list.length > PER_FOLDER };
   }
   // One stat call for the folder: GNU's -c, else BSD's -f. "/" can't be in a name, so it splits.
-  const script = `cd "$1" 2>/dev/null || exit 3; set --; for p in * .[!.]* ..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; [ "$p" = .git ] && continue; set -- "$@" "$p"; [ $# -gt ${PER_FOLDER} ] && break; done; [ $# -eq 0 ] && exit 0; if stat -c %s . >/dev/null 2>&1; then stat -c '%F/%s/%Y/%n' -- "$@"; else stat -f '%HT/%z/%m/%N' -- "$@"; fi; exit 0`;
+  const script = `cd "$1" 2>/dev/null || exit 3; set --; for p in * .[!.]* ..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; [ "$p" = .git ] && continue; set -- "$@" "$p"; [ $# -gt ${PER_FOLDER} ] && break; done; [ $# -eq 0 ] && exit 0; if stat -c %s . >/dev/null 2>&1; then stat -c '%F/%s/%n' -- "$@"; else stat -f '%HT/%z/%N' -- "$@"; fi; exit 0`;
   const r = await exec("sh", ["-c", script, NAME, path], { on });
   if (r.code === 3) throw new Error("Cannot open this folder");
   const list = [];
   for (const line of r.stdout.split("\n")) {
-    const m = /^([^/]*)\/(\d+)\/(\d+)\/(.+)$/.exec(line);
+    const m = /^([^/]*)\/(\d+)\/(.+)$/.exec(line);
     if (!m) continue;
     const kind = m[1].toLowerCase();
-    list.push({ name: m[4], dir: kind === "directory", link: kind.includes("link"), size: Number(m[2]), mtime: Number(m[3]) * 1000 });
+    list.push({ name: m[3], dir: kind === "directory", link: kind.includes("link"), size: Number(m[2]) });
   }
   return { entries: sortEntries(list.slice(0, PER_FOLDER)), more: list.length > PER_FOLDER };
 }
@@ -503,6 +516,8 @@ export default class FileTree extends View {
     this.view = VIEWS.some(([v]) => v === prefs.view) ? prefs.view : "tree";
     this.saved = new Map(); this.flashes = new Map(); this.bashStarts = new Map(); this.recent = [];
     this.sizes = new Map(); this.sizing = new Set(); this.visible = [];
+    // Folders whose file sizes have already been read, so the pass runs once each.
+    this.sizedDirs = new Set();
     this.chip = null; this.branchFlash = null; this.width = 320; this.query = ""; this.hits = null; this.searchSeq = 0;
     // The Changes view's split: which section is folded, and how tall the diff was dragged.
     // The diff's height is a number of pixels the person set; 0 means "automatic", where the
@@ -598,18 +613,32 @@ export default class FileTree extends View {
     this.refresh(cx);
   }
 
-  refresh(cx) {
+  // `dirs` narrows the folder pass to the ones that changed; everything else — git, the
+  // Changes view's own read — still runs, because a file appearing can change either.
+  // `null` means every open folder, which is what the 10-second tick asks for.
+  refresh(cx, dirs = null) {
     if (!this.root) return;
-    if (this.loading) { this.again = true; return; }
+    // A refresh arriving while one is running is queued, and the queue keeps its scope: a
+    // narrowed pass must not turn into a whole-tree reload just because it had to wait.
+    // `false` means nothing queued, `null` means everything, a Set means those folders.
+    if (this.loading) {
+      this.again = this.again === null || dirs === null ? null : new Set([...(this.again || []), ...dirs]);
+      return;
+    }
     const ctx = this.ctx;
     this.loading = true; this.limited = false;
     cx.spawn(async (cx) => {
       try {
-        for (const path of ["", ...this.folders]) {
+        const wanted = dirs ? [...dirs] : ["", ...this.folders];
+        await Promise.all(wanted.map(async (path) => {
           if (!this.current(ctx)) return;
           try { await this.loadFolder(path, ctx); }
-          catch (e) { if (!path) throw e; this.folders.delete(path); this.entries.delete(path); }
-        }
+          catch (e) {
+            if (!path) throw e;
+            this.folders.delete(path); this.entries.delete(path);
+          }
+        }));
+        if (!this.current(ctx)) return;
         await this.readGit(ctx);
         if (!this.current(ctx)) return;
         this.error = null;
@@ -624,7 +653,7 @@ export default class FileTree extends View {
       finally {
         if (this.current(ctx)) {
           this.loading = false;
-          if (this.again) { this.again = false; this.refresh(cx); }
+          if (this.again !== false) { const next = this.again; this.again = false; this.refresh(cx, next); }
         }
         cx.notify();
       }
@@ -675,15 +704,26 @@ export default class FileTree extends View {
     const now = Date.now();
     this.recent = this.recent.filter((r) => now - r.at < 15000);
     this.recent.push({ at: now, paths });
+    // Only the folders that actually changed are re-listed. The watch already names the
+    // paths, and reloading every open folder because one file appeared was most of the
+    // stutter: five folders meant five process launches on every edit.
+    const dirs = new Set([""]);
     let structural = false;
     for (const abs of paths) {
       const rel = relTo(this.root, abs);
       if (rel === null || rel === ".git" || rel.startsWith(".git/")) continue;
       structural = true;
       for (const d of [...ancestors(rel), ""]) this.sizes.delete(d);
+      // The folder holding the changed path, and the path itself if it is a folder whose
+      // listing is open. `dirOf` gives "" for a top-level entry, which is always reloaded.
+      const dir = dirOf(rel);
+      if (this.folders.has(dir) || dir === "") dirs.add(dir);
+      if (this.folders.has(rel)) dirs.add(rel);
+      // A size pass already done for that folder is stale now.
+      this.sizedDirs.delete(dir);
     }
     if (structural && !this.query) this.index = null;
-    this.refresh(cx);
+    this.refresh(cx, dirs);
   }
 
   toggle(path, cx) {
@@ -698,14 +738,18 @@ export default class FileTree extends View {
     const ctx = this.ctx, todo = [];
     for (const p of paths) for (const d of [...ancestors(p).reverse(), p]) if (d && !this.folders.has(d)) { this.folders.add(d); todo.push(d); }
     cx.spawn(async (cx) => {
-      for (const d of todo) {
+      // In parallel, not one after another. Opening `a/b/c` used to wait for `a`, then
+      // `a/b`, then `a/b/c` — three process launches in a row. Each load writes into
+      // `entries` keyed by its own path and the rows are derived from that map, so the
+      // order the loads finish in changes nothing on screen.
+      await Promise.all(todo.map(async (d) => {
         if (!this.current(ctx)) return;
-        if (this.entries.has(d) || this.pending.has(d)) continue;
+        if (this.entries.has(d) || this.pending.has(d)) return;
         this.pending.add(d);
         try { await this.loadFolder(d, ctx); }
         catch { this.folders.delete(d); }
         finally { this.pending.delete(d); }
-      }
+      }));
       if (this.current(ctx)) then?.();
       cx.notify();
     });
@@ -767,7 +811,7 @@ export default class FileTree extends View {
       const keep = new Set(), kids = new Map(), dirs = this.index?.dirs ?? new Set();
       for (const h of this.hits) { keep.add(h); for (const a of ancestors(h)) keep.add(a); }
       for (const rel of keep) { const p = dirOf(rel); if (!kids.has(p)) kids.set(p, []); kids.get(p).push(rel); }
-      const entryOf = (rel) => this.entries.get(dirOf(rel))?.find((e) => e.name === baseOf(rel)) ?? { name: baseOf(rel), dir: dirs.has(rel), size: null, mtime: 0 };
+      const entryOf = (rel) => this.entries.get(dirOf(rel))?.find((e) => e.name === baseOf(rel)) ?? { name: baseOf(rel), dir: dirs.has(rel), size: null };
       const walk = (p, depth) => {
         const list = (kids.get(p) ?? []).sort((a, b) => Number(dirs.has(b)) - Number(dirs.has(a)) || collator.compare(baseOf(a), baseOf(b)));
         for (const rel of list) { const e = entryOf(rel); out.push({ rel, e, depth, open: kids.has(rel) }); if (kids.has(rel)) walk(rel, depth + 1); }
@@ -1185,11 +1229,71 @@ export default class FileTree extends View {
   }
 
   // ── sizes ────────────────────────────────────────────────────────────────────────────
+  // Two different things share the `Σ` toggle and must not share a pass:
+  //
+  // * A **file**'s size is a number the listing did not carry (the native `readdir` gives
+  //   names only). One process per folder fills it for every file in that folder at once,
+  //   because `Get-ChildItem` is already iterating them.
+  // * A **folder**'s size is a recursive total, which is a different question and on
+  //   Windows has no `du` at all. That stays Unix-only, as upstream had it.
+  //
+  // Both run off the click path: the names are on screen before either starts.
   pumpSizes(cx) {
+    this.pumpFileSizes(cx);
+    this.pumpDirSizes(cx);
+  }
+
+  // One process per open folder that has a file row on screen, not one per row. The
+  // results land on the entries already in `this.entries`, so a re-render shows them.
+  pumpFileSizes(cx) {
+    const ctx = this.ctx;
+    const wanted = new Set();
+    for (const rel of this.visible) {
+      const dir = dirOf(rel);
+      const list = this.entries.get(dir);
+      if (!list?.some((e) => !e.dir && e.size === null)) continue;
+      if (this.sizedDirs.has(dir)) continue;
+      wanted.add(dir);
+    }
+    for (const dir of wanted) {
+      this.sizedDirs.add(dir);
+      cx.spawn(async (cx) => {
+        try {
+          const abs = join(ctx.root, dir);
+          const r = windows(this.on)
+            ? await exec("powershell", ["-NoProfile", "-Command", `& { param($p) @(Get-ChildItem -LiteralPath $p -File -Force -ErrorAction Stop | ForEach-Object { @{ n = $_.Name; s = $_.Length; l = [bool]($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } }) | ConvertTo-Json -Compress } ${psQuote(abs)}`])
+            : await exec("sh", ["-c", `cd "$1" || exit 3; stat -c '%s/%n' -- * 2>/dev/null; exit 0`, NAME, abs], { on: ctx.on });
+          if (!this.current(ctx)) return;
+          const byName = new Map();
+          if (windows(this.on)) {
+            const raw = JSON.parse(r.stdout || "[]"), arr = Array.isArray(raw) ? raw : [raw];
+            for (const it of arr) if (it?.n) byName.set(it.n, { size: Number(it.s) || 0, link: Boolean(it.l) });
+          } else {
+            for (const line of r.stdout.split("\n")) {
+              const at = line.indexOf("/");
+              if (at > 0) byName.set(line.slice(at + 1), { size: Number(line.slice(0, at)) || 0, link: false });
+            }
+          }
+          const list = this.entries.get(dir);
+          if (!list) return;
+          for (const e of list) {
+            const hit = byName.get(e.name);
+            if (hit && e.size === null) { e.size = hit.size; if (hit.link) e.link = true; }
+          }
+        } catch { /* sizes are optional: a row without one is still a row */ }
+        finally { cx.notify(); }
+      });
+    }
+  }
+
+  // A folder's own recursive size. Unix only: Windows has no `du`, and the native listing
+  // does not compute one either, so there a folder row keeps the `…` placeholder.
+  pumpDirSizes(cx) {
     if (windows(this.on)) return;
     const ctx = this.ctx;
     for (const rel of this.visible) {
       if (this.sizing.size >= 2) break;
+      if (!this.entries.get(dirOf(rel))?.some((e) => e.dir && e.name === baseOf(rel))) continue;
       if (this.sizes.has(rel) || this.sizing.has(rel)) continue;
       this.sizing.add(rel);
       cx.spawn(async (cx) => {
@@ -1751,9 +1855,10 @@ export default class FileTree extends View {
     const gc = gitColor(t, status), hidden = e.name.startsWith(".");
     const nameColor = lit ?? (ignored ? t.dim : gc ?? (hidden ? t.muted : t.foreground));
     const loc = !e.dir ? g.diff.get(rel) : null, counts = e.dir ? g.counts.get(rel) : null;
-    const meta = this.showSize
-      ? (e.dir ? (this.sizes.has(rel) ? formatSize(this.sizes.get(rel)) : "…") : formatSize(e.size))
-      : (!e.dir && !loc && this.width > 250 ? stamp(e.mtime) : "");
+    // Sizes only, and only when asked: the native listing gives no size, so a row shows
+    // one once the size pass has filled it in. The date column is gone — it cost a second
+    // process per folder and was the only reason `mtime` existed at all.
+    const meta = !this.showSize ? "" : e.dir ? (this.sizes.has(rel) ? formatSize(this.sizes.get(rel)) : "…") : formatSize(e.size);
     const selected = rel === this.cursor, marked = this.marks.has(rel);
     const pulse = (el) => el.loop("opacity", { from: 0.35, to: 1, period: 900 });
     return h_flex().id(`ft-${rel}`).h(ROW).flex_none().pl(6 + depth * 14).pr(10).gap(6).items_center().rounded(R).cursor_pointer()
@@ -2104,7 +2209,7 @@ export default class FileTree extends View {
       btn("ft-up", "↑", "Up a folder", false, () => { if (!this.root) return; this.follow = false; this.pinned = this.root.replace(/[\\/][^\\/]+[\\/]?$/, "") || "/"; this.pinnedOn = this.on; }),
       btn("ft-home", "⌂", this.follow ? "Following the focused pane" : "Back to the focused pane's folder", this.follow, () => { this.follow = true; this.pinned = null; }),
       btn("ft-hidden", this.showHidden ? "◉" : "○", this.showHidden ? "Hide dotfiles (.)" : "Show dotfiles (.)", this.showHidden, () => { this.showHidden = !this.showHidden; this.savePrefs(); }),
-      btn("ft-size", "Σ", this.showSize ? "Show dates" : "Show sizes", Boolean(this.showSize), () => { this.showSize = !this.showSize; this.savePrefs(); }),
+      btn("ft-size", "Σ", this.showSize ? "Hide sizes" : "Show sizes", Boolean(this.showSize), () => { this.showSize = !this.showSize; this.savePrefs(); }),
       btn("ft-collapse", "⊟", "Collapse all", false, (cx) => this.collapseAll(cx)),
     ] : this.view === "changes" ? [
       btn("ft-stage", "+", "Stage the selection (s)", false, (cx) => this.gitAct("stage", cx)),

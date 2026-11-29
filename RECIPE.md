@@ -204,6 +204,34 @@ Measure the **scroll area's** handle (`this.diffX`, a `ScrollHandle`), not the l
 `VirtualListScrollHandle`: the list reports its own size, which is not what the bar
 measures, and it reads as "no overflow" even when the bar is fine.
 
+**Listing a folder is native, sizes are not.** `listDir()` starts with
+`readdir(path, { withFileTypes: true })` from `fs/promises`: 0-2 ms for names and "is a
+directory", against 425 ms for a PowerShell process of which 270 is the process starting.
+That is the whole reason opening a folder felt like a second.
+
+`Dirent` carries a name and nothing else — no size, no mtime, and Herdr exposes no `stat`
+— so:
+
+- **File sizes** need a process. `pumpFileSizes()` runs one per folder with visible file
+  rows, not one per row, and writes onto the entries already in `this.entries`. Off the
+  click path: the names are on screen first.
+- **Folder sizes** are a recursive total, still `du` and still Unix-only.
+- **The date column is gone.** It was the only consumer of `mtime`, and `mtime` was the
+  only reason to ask for anything beyond a name.
+
+`open()` loads the ancestor chain with `Promise.all`, not one `await` after another:
+`a/b/c` was three process launches in sequence.
+
+**`refresh(cx, dirs)` takes a scope.** `changed()` maps the watch's paths to their parent
+folders and reloads only those; `null` means every open folder, which is what the
+10-second tick asks for. The queued rerun keeps the scope — a narrowed pass must not
+become a whole-tree reload because it had to wait.
+
+**The watch reports long-form Windows paths.** `\\?\C:\...` shares no prefix with the root
+as the panel holds it, so `relTo()` returned null for every changed path and the refresh
+fell back to everything. It strips the `\\?\` prefix first. Verified with five cases
+(plain, long-form, root itself, nested, outside the root).
+
 **The lane graph.** `buildGraph(commits)` runs once per log read, not per frame: it
 walks the commits newest-first and keeps `lanes`, an array where each slot holds the sha
 that lane is waiting for. A commit takes the lane waiting for it, or the first free lane
