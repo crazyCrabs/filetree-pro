@@ -593,6 +593,10 @@ function inlineDiff(a, b) {
 // lines is one block: the runs are zipped index by index so a replaced line sits on one
 // row, and whichever side is longer gets blank partners. Everything else goes to both
 // sides. Runs once per diff, not per frame.
+//
+// The two sides get their own longest-line measure: a pane is as wide as its own longest
+// line needs, not as wide as the other side's, so a diff whose new side is long does not
+// also widen the old side.
 function diffSides(rows) {
   const left = [], right = [];
   for (let i = 0; i < rows.length; i++) {
@@ -617,8 +621,8 @@ function diffSides(rows) {
     left.push({ text: r.text, kind: r.kind, number: r.o ?? r.number, inline: null });
     right.push({ text: r.text, kind: r.kind, number: r.n ?? r.number, inline: null });
   }
-  const longest = rows.reduce((n, r) => Math.max(n, r.text.length), 0);
-  return { left, right, longest };
+  const widest = (side) => side.reduce((n, r) => Math.max(n, r.text.length), 0);
+  return { left, right, leftLongest: widest(left), rightLongest: widest(right) };
 }
 
 // The Changes view's rows: a section header per group, then its files. Rows carry `key`
@@ -2216,8 +2220,25 @@ export default class FileTree extends View {
     const split = this.width >= SPLIT_MIN;
     // Paired once per render of the panel, not per row: the sides are what the list indexes.
     const sides = split ? diffSides(d.diff) : null;
-    const longest = sides ? sides.longest : d.diff.reduce((n, r) => Math.max(n, r.text.length), 0);
+    const longest = sides ? Math.max(sides.leftLongest, sides.rightLongest)
+      : d.diff.reduce((n, r) => Math.max(n, r.text.length), 0);
     const count = sides ? sides.left.length : d.diff.length;
+    // In split mode each pane is as wide as its own longest line needs, with half the panel
+    // as a floor so a short diff still fills the width. The content is the two panes plus
+    // the 1px divider; when that exceeds the panel the horizontal bar has somewhere to go
+    // and the pane keeps its full line instead of truncating it.
+    const charW = size * 0.62, gutterW = Math.ceil(gutter * charW) + 12;
+    // Each pane takes half the panel, always. Two columns side by side is the whole point,
+    // and a pane that grew to fit its longest line would push its partner off screen — a
+    // 170-character line in a 620px panel asked for ~1300px, and the left pane alone filled
+    // the viewport. A long line truncates inside its pane instead; the unified view is
+    // where a long line is read whole. The content is therefore one panel wide in split
+    // mode, so the horizontal bar stays inert until the panel itself is too narrow.
+    const paneW = (this.width - 1) / 2;
+    const leftW = sides ? paneW : 0;
+    const rightW = sides ? paneW : 0;
+    const needW = sides ? this.width - BAR
+      : Math.max(260, longest * charW + Math.ceil(gutter * charW) + 24);
     // `flex_1`, not `h_full`: the parent has a definite height and a 22px grip above, so
     // filling it outright would overflow by exactly the grip.
     return v_flex().flex_1().min_h(0).border_t(1).border_color(t.border).bg(t.canvas ?? t.background)
@@ -2247,16 +2268,7 @@ export default class FileTree extends View {
         // 444px panel with an 88-character longest line. An explicit width overflows the
         // scroll area and the bar has somewhere to go.
         .child(div().id("ft-diff-x").size_full().overflow_x_scroll().track_scroll(this.diffX)
-            .child(div().w(split
-                // In split mode the content is exactly the panel: each pane takes half, and
-                // a long line truncates inside its pane. Growing the content to fit both
-                // sides pushed the right pane off screen — for a new file the left pane is
-                // blank, so the only text there is sat beyond the viewport. Both panes
-                // being visible is the point of two columns; truncation is the price, and
-                // the unified view (narrow panels, or the toggle later) is where long lines
-                // are read.
-                ? Math.max(320, this.width - BAR)
-                : Math.max(260, longest * size * 0.62 + gutter * size * 0.62 + 24)).h_full()
+            .child(div().w(needW).h_full()
               // The wheel stops here, before it reaches `ft-diff-x`. That scroller owns
               // horizontal wheel scrolling for its children, so without this one turn
               // moved both axes: the list scrolled down and the content slid sideways.
@@ -2264,7 +2276,7 @@ export default class FileTree extends View {
               // list below still scrolls vertically; sideways movement is the bar's job.
               .on_scroll_wheel((_e, cx) => cx.stop_propagation())
               .child(v_virtual_list("ft-diff", count, h, (i) => String(i), (range) => (split
-                ? sides.left.slice(range.start, range.end).map((l, k) => this.splitRow(l, sides.right[range.start + k], t, size, h, gutter))
+                ? sides.left.slice(range.start, range.end).map((l, k) => this.splitRow(l, sides.right[range.start + k], t, size, h, gutter, leftW, rightW))
                 : d.diff.slice(range.start, range.end).map((r) => this.unifiedRow(r, t, size, h, gutter))
               )).track_scroll(this.diffScroll).size_full())))
         // The vertical bar's thumb is measured against `scroll_size`, not against its own
@@ -2303,17 +2315,21 @@ export default class FileTree extends View {
   //
   // A changed line's changed *characters* are tinted darker than the rest of the line
   // (`inlineDiff()`), so a one-word edit shows which word moved.
-  splitRow(l, g, t, size, h, gutter) {
+  //
+  // `paneW` gives each pane its own width, measured from that side's longest line. Fixed
+  // widths rather than `flex_1` on both: with two flexible panes the divider sits wherever
+  // the content happens to end, and a wide diff would have no width to scroll to.
+  splitRow(l, g, t, size, h, gutter, leftW, rightW) {
     const head = (r) => r && r.kind === "@";
     if (head(l) || head(g)) {
       // A hunk header spans the whole row: it is about the pair, not about either side.
       const text = (l && l.text) || (g && g.text) || "";
       return div().w_full().px(10).h(h).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
     }
-    const pane = (r) => {
+    const pane = (r, width) => {
       const tint = r ? diffTint(t, r.kind) : null;
       const fg = r?.kind === "+" ? t.ansi2 : r?.kind === "-" ? t.ansi1 : t.foreground;
-      return h_flex().flex_1().min_w(0).h(h).gap(6)
+      return h_flex().w(width).h(h).flex_none().gap(6)
         .when(Boolean(tint), (el) => el.bg(alpha(tint, 0.12)))
         .child(div().w(Math.ceil(gutter * size * 0.62) + 6).flex_none().text_right().text_color(t.dim)
           .child(r && r.number !== undefined ? String(r.number) : ""))
@@ -2327,9 +2343,9 @@ export default class FileTree extends View {
           : div().flex_1().min_w(0).truncate().text_color(fg).child(r ? r.text : ""));
     };
     return h_flex().w_full().h(h).flex_none()
-      .child(pane(l))
+      .child(pane(l, leftW))
       .child(div().w(1).flex_none().h(h).bg(t.border))
-      .child(pane(g));
+      .child(pane(g, rightW));
   }
 
   row(r, t, R, now) {

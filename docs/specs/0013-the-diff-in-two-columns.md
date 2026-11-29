@@ -79,16 +79,15 @@ cheap.
 - Tints: the whole line keeps `alpha(tint, 0.12)` on its own side only. Inside a paired
   row, `inlineDiff()`'s ranges get `alpha(tint, 0.34)` behind the text.
 
-**The content is exactly one panel wide in split mode.** Each pane therefore gets half,
-and a long line truncates inside its pane. Growing the content to fit both sides was the
-first attempt and it was wrong: for a new file the left pane is blank, so the only text
-there is sat beyond the right edge of the viewport — two columns that could not both be
-seen. Both panes being visible is the point; truncation is the price, and the unified
-view is where long lines are read.
+**Each pane takes exactly half the panel, always.** Two columns side by side is the point;
+a pane that grew to fit its longest line pushed its partner off screen — a 170-character
+line in a 620px panel asked for ~1300px, and the left pane alone filled the viewport, so
+the right one could not be seen at all. A long line therefore truncates inside its pane,
+and the **unified view is where a long line is read whole**. The content is one panel wide
+in split mode, so the horizontal bar stays inert until the panel itself is too narrow.
 
-The horizontal bar still exists in split mode (the content is `panel - BAR` wide, which
-does not overflow), so it stays inert until a pane is narrow enough to matter. That is
-deliberate: one bar for both layouts keeps `ft-diff-x` and its two bars unchanged.
+This was the user's choice after seeing both: panes that fit their content made the diff
+horizontally scrollable but never showed both sides at once, which defeats two columns.
 
 ## Narrow panels
 
@@ -113,9 +112,9 @@ not a new measurement. The unified renderer stays in the file, called when
 
 - **No folding of unchanged regions** (above).
 - **No syntax highlighting** (ADR 0007).
-- **No per-side horizontal scroll.** One scroller spans both panes; the content width is
-  the wider of the two sides. Two independent x-scrollers would let the panes drift apart,
-  which is exactly what a diff must not do.
+- **No per-pane horizontal scroll.** Both panes share one scroller, and since the content
+  is one panel wide in split mode the bar stays inert. Two independent x-scrollers would
+  let the panes drift apart, which is exactly what a diff must not do.
 - **No inline-vs-split toggle button.** Width decides. A toggle can come later if the
   width rule reads wrong.
 
