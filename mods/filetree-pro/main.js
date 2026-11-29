@@ -498,9 +498,34 @@ function sectionsOf(xy) {
 // Untracked reads "A" on the staged side would be wrong, so it stays "?" everywhere.
 const letterOf = (xy, side) => (xy === "??" ? "?" : xy === "!!" ? "!" : xy[side === "staged" ? 0 : 1] === " " ? "" : xy[side === "staged" ? 0 : 1]);
 
+// Cuts a line into runs, one per tinted span, so the changed characters can carry their
+// own background. There is no inline-span API in this runtime — `child()` takes a string
+// or an element — so each run is its own element and the caller lays them out in a row.
+// Returns strings for the unchanged gaps and `{ text, color }` for the tinted ones.
+function spanRuns(text, spans, color) {
+  const out = [];
+  let at = 0;
+  for (const [from, to] of spans) {
+    if (from > at) out.push(text.slice(at, from));
+    if (to > from) out.push({ text: text.slice(from, to), color });
+    at = Math.max(at, to);
+  }
+  if (at < text.length) out.push(text.slice(at));
+  return out;
+}
+
+// Below this width the panel draws one column instead of two: two panes in a 460px panel
+// leave ~200px each, and a diff that truncates every line twice is worse than one that
+// truncates once. Matches VS Code, which collapses its diff to inline in a narrow window.
+const SPLIT_MIN = 560;
+
 // The diff, line by line, numbered. `git diff` output is hunks of context, "-" and "+"
 // lines; the numbers restart at each @@ and count each side separately. The rows the
 // panel draws are these, so a frame only touches what is on screen.
+//
+// Both sides are numbered: a context line exists in the old file and the new one, and a
+// two-column view shows each number in its own pane. `o` is the old-side number, `n` the
+// new-side one; a "-" line has only `o`, a "+" line only `n`.
 function diffRows(lines) {
   let old = 0, next = 0;
   return lines.map((line) => {
@@ -509,15 +534,92 @@ function diffRows(lines) {
     const kind = line[0];
     // A tab draws as nothing in a text run, so each becomes spaces up to the next stop.
     const text = line.slice(1).replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4)) || " ";
-    if (kind === "-") return { kind, number: old++, text };
-    if (kind === "+") return { kind, number: next++, text };
-    if (kind === " ") { old++; return { kind, number: next++, text }; }
+    if (kind === "-") { const o = old++; return { kind, o, number: o, text }; }
+    if (kind === "+") { const n = next++; return { kind, n, number: n, text }; }
+    if (kind === " ") { const o = old++, n = next++; return { kind, o, n, number: n, text }; }
     return { kind: "", text: line };
   });
 }
 
 // What a diff row counts as for display: a hunk header, a side, or a plain line.
 const diffTint = (t, kind) => (kind === "+" ? t.ansi2 : kind === "-" ? t.ansi1 : null);
+
+// The character ranges that differ between two lines of a paired row, as `[[from, to], …]`
+// offsets into each text. Used to tint the changed characters inside a changed line, the
+// way VS Code's diff editor does.
+//
+// A plain LCS over characters. Capped at `INLINE_MAX` a side: a minified line is thousands
+// of characters, the table is quadratic, and the renderer must not stall on one line.
+const INLINE_MAX = 400;
+function inlineDiff(a, b) {
+  if (a === b) return null;
+  const n = Math.min(a.length, INLINE_MAX), m = Math.min(b.length, INLINE_MAX);
+  if (!n || !m) return null;
+  // Truncated to the cap the two sides can come out equal — `long` and `long + "y"`. There
+  // is nothing to tint then, and an empty span list would make the renderer paint nothing.
+  if (a.slice(0, n) === b.slice(0, m)) return null;
+  // LCS lengths, one row at a time, then a walk back to collect the differing spans.
+  // `table[i]` is the row for the first `i` characters of `a`, so `table[i - 1][j]` and
+  // `table[i][j - 1]` are the two neighbours the walk compares.
+  const table = [new Uint16Array(m + 1)];
+  for (let i = 1; i <= n; i++) {
+    const prev = table[i - 1], cur = new Uint16Array(m + 1);
+    for (let j = 1; j <= m; j++) {
+      cur[j] = a[i - 1] === b[j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], cur[j - 1]);
+    }
+    table.push(cur);
+  }
+  const left = [], right = [];
+  // Walking back visits indices in descending order, so a run grows *downwards*: it merges
+  // when the new index sits immediately before the run's current start.
+  const push = (arr, at) => {
+    const last = arr[arr.length - 1];
+    if (last && last[0] === at + 1) last[0] = at; else arr.push([at, at + 1]);
+  };
+  let i = n, j = m;
+  while (i > 0 && j > 0) {
+    if (a[i - 1] === b[j - 1]) { i--; j--; }
+    else if (table[i - 1][j] >= table[i][j - 1]) { push(left, i - 1); i--; }
+    else { push(right, j - 1); j--; }
+  }
+  while (i > 0) { push(left, --i); }
+  while (j > 0) { push(right, --j); }
+  // The walk collected runs back to front; the renderer wants them in reading order.
+  left.reverse(); right.reverse();
+  return { left, right };
+}
+
+// Pairs the unified rows into two columns. A run of "-" lines followed by a run of "+"
+// lines is one block: the runs are zipped index by index so a replaced line sits on one
+// row, and whichever side is longer gets blank partners. Everything else goes to both
+// sides. Runs once per diff, not per frame.
+function diffSides(rows) {
+  const left = [], right = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r.kind === "-" || r.kind === "+") {
+      // A block is a run of "-" lines, then a run of "+" lines, zipped index by index so a
+      // replaced line sits on one row. Either run may be empty: a pure deletion leaves the
+      // right pane blank on those rows, a pure addition the left.
+      const del = [], add = [];
+      while (i < rows.length && rows[i].kind === "-") del.push(rows[i++]);
+      while (i < rows.length && rows[i].kind === "+") add.push(rows[i++]);
+      i--;
+      for (let k = 0; k < Math.max(del.length, add.length); k++) {
+        const l = del[k], g = add[k];
+        const inline = l && g ? inlineDiff(l.text, g.text) : null;
+        left.push(l ? { text: l.text, kind: "-", number: l.o, inline: inline?.left ?? null } : { text: "", kind: "" });
+        right.push(g ? { text: g.text, kind: "+", number: g.n, inline: inline?.right ?? null } : { text: "", kind: "" });
+      }
+      continue;
+    }
+    // A context line carries both numbers; a header or an unparsed line carries neither.
+    left.push({ text: r.text, kind: r.kind, number: r.o ?? r.number, inline: null });
+    right.push({ text: r.text, kind: r.kind, number: r.n ?? r.number, inline: null });
+  }
+  const longest = rows.reduce((n, r) => Math.max(n, r.text.length), 0);
+  return { left, right, longest };
+}
 
 // The Changes view's rows: a section header per group, then its files. Rows carry `key`
 // (section + path) because one path can be in two sections, and `rel` so the tree's
@@ -2099,14 +2201,23 @@ export default class FileTree extends View {
 
   // The diff under the list: hunk headers, then the lines, each side tinted. A fixed row
   // height and a virtual list, so a 1,500-line diff costs what a 20-line one does.
+  //
+  // Two layouts share the panel. A wide one draws two columns, old left and new right,
+  // the way VS Code's diff editor does; a narrow one keeps the unified view, because two
+  // panes in a 460px panel leave ~200px each and truncate every line twice. `this.width`
+  // is the panel's own width, already tracked by `render`'s `on_size_change`.
   diffPanel(t, R) {
     // Two sources share the panel: the working tree's diff and a commit's.
     const c = this.chg.commit;
     const d = c && (c.diffOf || c.diff.length) ? { diffOf: c.diffOf, diff: c.diff, diffNote: c.diffNote } : this.chg;
     if (!d.diffOf) return null;
     const size = settings().font_size ?? 12, h = Math.ceil(size * 1.65);
-    const longest = d.diff.reduce((n, r) => Math.max(n, r.text.length), 0);
-    const gutter = Math.max(3, String(Math.max(0, ...d.diff.map((r) => r.number ?? 0))).length);
+    const gutter = Math.max(3, String(Math.max(0, ...d.diff.map((r) => r.number ?? r.o ?? r.n ?? 0))).length);
+    const split = this.width >= SPLIT_MIN;
+    // Paired once per render of the panel, not per row: the sides are what the list indexes.
+    const sides = split ? diffSides(d.diff) : null;
+    const longest = sides ? sides.longest : d.diff.reduce((n, r) => Math.max(n, r.text.length), 0);
+    const count = sides ? sides.left.length : d.diff.length;
     // `flex_1`, not `h_full`: the parent has a definite height and a 22px grip above, so
     // filling it outright would overflow by exactly the grip.
     return v_flex().flex_1().min_h(0).border_t(1).border_color(t.border).bg(t.canvas ?? t.background)
@@ -2136,20 +2247,26 @@ export default class FileTree extends View {
         // 444px panel with an 88-character longest line. An explicit width overflows the
         // scroll area and the bar has somewhere to go.
         .child(div().id("ft-diff-x").size_full().overflow_x_scroll().track_scroll(this.diffX)
-            .child(div().w(Math.max(260, longest * size * 0.62 + gutter * size * 0.62 + 24)).h_full()
+            .child(div().w(split
+                // In split mode the content is exactly the panel: each pane takes half, and
+                // a long line truncates inside its pane. Growing the content to fit both
+                // sides pushed the right pane off screen — for a new file the left pane is
+                // blank, so the only text there is sat beyond the viewport. Both panes
+                // being visible is the point of two columns; truncation is the price, and
+                // the unified view (narrow panels, or the toggle later) is where long lines
+                // are read.
+                ? Math.max(320, this.width - BAR)
+                : Math.max(260, longest * size * 0.62 + gutter * size * 0.62 + 24)).h_full()
               // The wheel stops here, before it reaches `ft-diff-x`. That scroller owns
               // horizontal wheel scrolling for its children, so without this one turn
               // moved both axes: the list scrolled down and the content slid sideways.
               // `stop_propagation` only blocks the handlers *above* this element, so the
               // list below still scrolls vertically; sideways movement is the bar's job.
               .on_scroll_wheel((_e, cx) => cx.stop_propagation())
-              .child(v_virtual_list("ft-diff", d.diff.length, h, (i) => String(i), (range) => d.diff.slice(range.start, range.end).map((r) => {
-                if (r.kind === "@") return div().w_full().px(10).h(h).flex_none().truncate().bg(t.raised).text_color(t.dim).child(r.text);
-                const tint = diffTint(t, r.kind);
-                return h_flex().w_full().h(h).flex_none().gap(8).when(Boolean(tint), (el) => el.bg(alpha(tint, 0.12)))
-                  .child(div().w(Math.ceil(gutter * size * 0.62) + 8).flex_none().text_right().text_color(t.dim).child(r.number === undefined ? "" : String(r.number)))
-                  .child(div().flex_1().min_w(0).truncate().text_color(r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : t.foreground).child(r.text));
-              })).track_scroll(this.diffScroll).size_full())))
+              .child(v_virtual_list("ft-diff", count, h, (i) => String(i), (range) => (split
+                ? sides.left.slice(range.start, range.end).map((l, k) => this.splitRow(l, sides.right[range.start + k], t, size, h, gutter))
+                : d.diff.slice(range.start, range.end).map((r) => this.unifiedRow(r, t, size, h, gutter))
+              )).track_scroll(this.diffScroll).size_full())))
         // The vertical bar's thumb is measured against `scroll_size`, not against its own
         // box: `v_virtual_list` paints only the rows on screen, so a bar that asked it for
         // the content height got the viewport back and drew a thumb covering the whole
@@ -2158,7 +2275,7 @@ export default class FileTree extends View {
         //
         // `inset_0` is right for it: it sits on the panel, which is what it measures.
         .child(Scrollbar.vertical("ft-diff").viewport_from_layout()
-          .scroll_size(1, d.diff.length * h).absolute().inset_0())
+          .scroll_size(1, count * h).absolute().inset_0())
         // A bar of its own rather than `overflow_x_scrollbar()`'s: that one follows the
         // theme and defaults to showing only while scrolling, which is indistinguishable
         // from having no bar. `always` is the point — the area was scrollable and the bar
@@ -2168,6 +2285,51 @@ export default class FileTree extends View {
         // corner.
         .child(Scrollbar.horizontal("ft-diff-x").mode("always")
           .absolute().left(0).right(BAR).bottom(0).h(BAR)));
+  }
+
+  // One row of the unified view: a gutter, then the text, the whole line tinted by side.
+  unifiedRow(r, t, size, h, gutter) {
+    if (r.kind === "@") return div().w_full().px(10).h(h).flex_none().truncate().bg(t.raised).text_color(t.dim).child(r.text);
+    const tint = diffTint(t, r.kind);
+    return h_flex().w_full().h(h).flex_none().gap(8).when(Boolean(tint), (el) => el.bg(alpha(tint, 0.12)))
+      .child(div().w(Math.ceil(gutter * size * 0.62) + 8).flex_none().text_right().text_color(t.dim).child(r.number === undefined ? "" : String(r.number)))
+      .child(div().flex_1().min_w(0).truncate().text_color(r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : t.foreground).child(r.text));
+  }
+
+  // One row of the two-column view: the old side, a divider, the new side. Each pane has
+  // its own gutter and its own tint, so a removal is red on the left and an addition
+  // green on the right — the same row, which is what makes a replaced line read as one
+  // change rather than two unrelated ones.
+  //
+  // A changed line's changed *characters* are tinted darker than the rest of the line
+  // (`inlineDiff()`), so a one-word edit shows which word moved.
+  splitRow(l, g, t, size, h, gutter) {
+    const head = (r) => r && r.kind === "@";
+    if (head(l) || head(g)) {
+      // A hunk header spans the whole row: it is about the pair, not about either side.
+      const text = (l && l.text) || (g && g.text) || "";
+      return div().w_full().px(10).h(h).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
+    }
+    const pane = (r) => {
+      const tint = r ? diffTint(t, r.kind) : null;
+      const fg = r?.kind === "+" ? t.ansi2 : r?.kind === "-" ? t.ansi1 : t.foreground;
+      return h_flex().flex_1().min_w(0).h(h).gap(6)
+        .when(Boolean(tint), (el) => el.bg(alpha(tint, 0.12)))
+        .child(div().w(Math.ceil(gutter * size * 0.62) + 6).flex_none().text_right().text_color(t.dim)
+          .child(r && r.number !== undefined ? String(r.number) : ""))
+        .child(r && r.inline
+          // The changed spans, painted behind the text at a stronger tint than the row.
+          // There is no inline-span API here — `child()` takes a string or an element — so
+          // the line is cut into runs and each run is its own `div` with a background.
+          // No gap, one mono font: the runs read as one line.
+          ? h_flex().flex_1().min_w(0).truncate().text_color(fg)
+              .children(spanRuns(r.text, r.inline, alpha(tint, 0.34)).map((run) => typeof run === "string" ? run : div().bg(run.color).child(run.text)))
+          : div().flex_1().min_w(0).truncate().text_color(fg).child(r ? r.text : ""));
+    };
+    return h_flex().w_full().h(h).flex_none()
+      .child(pane(l))
+      .child(div().w(1).flex_none().h(h).bg(t.border))
+      .child(pane(g));
   }
 
   row(r, t, R, now) {
