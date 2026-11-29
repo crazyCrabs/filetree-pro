@@ -153,6 +153,12 @@ neither asks. **Discard** is the destructive one: tracked files go back to their
 commit, and untracked files go to the Recycle Bin rather than being deleted outright,
 so there is always a way back. It always asks first.
 
+**Selecting several**: `Ctrl`+click adds or removes one file, `Shift`+click takes a range
+from the last plain click, `Ctrl+A` marks them all. With two or more marked, the footer
+says `N selected` and names both gestures. A stage or unstage keeps the selection — the
+marked files stay marked on the side they moved to — so marking three files, staging them
+and committing commits all three.
+
 **Commit** commits what is staged; with nothing staged it stages everything, the way
 the stock Changes panel does. The message box is one line — a commit subject. A body
 belongs in `git commit -v` or the terminal.

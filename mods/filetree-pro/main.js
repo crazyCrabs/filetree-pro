@@ -1354,7 +1354,26 @@ export default class FileTree extends View {
       this.chg = { ...this.chg, busy: null, error: failed.length ? failed.join(" · ") : null };
       const n = targets.length - failed.length;
       if (n) notify({ title: kind === "stage" ? `Staged ${n}` : `Unstaged ${n}`, body: targets.slice(0, 3).map((r) => r.rel).join(", "), level: "info", timeout: 1600 });
-      this.readChanges(cx, () => { if (this.cursor && !this.rows().some((r) => r.key === this.cursor)) this.cursor = this.rows().find((r) => r.section)?.key ?? ""; });
+      this.readChanges(cx, () => {
+        // A row's key is `section:path`, and staging moves the file from `changed:` to
+        // `staged:` — so every marked key goes stale the moment the action lands, and the
+        // selection reads as lost. The cursor was remapped here and `marks` was not, which
+        // is why marking three files, staging them and pressing commit looked like only
+        // some of them were committed.
+        //
+        // The set follows the file, not the key: a marked path stays marked on whichever
+        // side it now sits. Only the side the action produced is kept, so staging a file
+        // that was also modified leaves the working-tree row unmarked — it is a different
+        // change and was not part of the action.
+        const want = new Map(targets.map((r) => [r.rel, kind === "stage" ? "staged" : "changed"]));
+        const next = new Set();
+        for (const row of this.rows()) {
+          if (!row.section || row.commitFile) continue;
+          if (want.get(row.rel) === row.section) next.add(row.key);
+        }
+        this.marks = next;
+        if (this.cursor && !this.rows().some((r) => r.key === this.cursor)) this.cursor = this.rows().find((r) => r.section)?.key ?? "";
+      });
     });
   }
 
@@ -2792,9 +2811,13 @@ export default class FileTree extends View {
     // itself is how many rows are marked, so that is all that survives.
     if (this.view === "changes" && !c) {
       if (n < 2) return null;
+      // The one place someone who has just discovered multi-select will look. `Ctrl` and
+      // `Shift` are what make a selection wider; a plain click replaces it, which is why
+      // the two rows marked here would otherwise look like all the gesture can do.
       return h_flex().h(24).flex_none().px(10).gap(10).items_center().text_size(11).border_t(1).border_color(t.border)
         .child(div().flex_none().text_color(t.accent).child(`${n} selected`))
-        .child(div().flex_1());
+        .child(div().flex_1())
+        .child(div().flex_none().text_color(t.dim).child("Ctrl+click to add · Shift+click for a range"));
     }
     return h_flex().h(24).flex_none().px(10).gap(8).items_center().text_size(11).border_t(1).border_color(t.border)
       // With several marked, the count is the useful thing; the path alone would hide it.
@@ -3222,6 +3245,11 @@ export default class FileTree extends View {
         // on_item_click reports only (key, cx), and on_mouse_down is not wired on a
         // virtual list, so the modifiers are taken on the wrapper: a press always
         // precedes the click on the same row.
+        //
+        // The click *consumes* them. Without the reset, `pressMods` kept the last press's
+        // modifiers forever, so one Ctrl+click turned every later plain click into a
+        // Ctrl+click — the selection accumulated when the gesture said replace. This is
+        // the only reader, so the reset belongs here.
         .on_mouse_down("left", (e, _cx) => { this.pressMods = e.modifiers ?? {}; })
         .child(v_virtual_list("ft-rows", rows.length, ROW, (i) => keyOf(rows[i]) || String(i), (range) => {
           const shown = rows.slice(range.start, range.end);
@@ -3233,7 +3261,7 @@ export default class FileTree extends View {
           }
           return shown.map((r) => this.row(r, t, R, now));
         }).track_scroll(this.scroll).size_full()
-          .on_item_click((key, cx) => this.press(key, cx, this.pressMods))
+          .on_item_click((key, cx) => { const mods = this.pressMods; this.pressMods = {}; this.press(key, cx, mods); })
           .on_item_secondary_click((key, _e, cx) => {
             const r = this.rows().find((x) => keyOf(x) === key);
             if (!r || r.header) return;

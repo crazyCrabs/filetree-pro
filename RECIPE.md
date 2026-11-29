@@ -561,6 +561,36 @@ its own `config.json`. No network.
   row meant auditing every `rows().filter(...)`: `changeTargets()`, `Ctrl+A`, `Shift+Click`
   ranges, `Shift+Arrow`, and the `dirty` row's "first file" lookup each had to exclude it,
   or a folder would be handed to `git add`.
+- **A selection is not a plan.** `changeTargets()` returns every marked file row, which is
+  right — it is the selection. But `git restore --staged` on an untracked file exits 1 with
+  `pathspec ... did not match any file(s) known to git`, and an untracked row's `section` is
+  `changed`, so it was a legal mark. Marking one modification and one new file — the
+  ordinary case — lit the error strip for a failure the user did not cause. Each action has
+  to filter the selection by what it can reach, in the action rather than in
+  `changeTargets()`, because a discard legitimately acts on both sides.
+- **A glyph is only unambiguous next to the other glyphs in the same panel.** The Changes
+  view's stage button was `+`, the same position and glyph as the Files view's "new file".
+  The replacement pair was going to be `✓` / `↥`; on a screenshot `↥` renders as `↑` at
+  12px, which is the Files view's "up a folder" — the collision moved one button right. Only
+  `+` had actually collided, so unstage kept `−`. Check a new glyph on a rendered panel, not
+  by its character name.
+- **Counting a selection must not rebuild the row list.** `actTargets()` calls
+  `changeTargets()`, which calls `rows()`. Calling it three times from `render` to fill three
+  tooltips rebuilds the whole tree three times per frame — the thing this list already warns
+  about. The counts are derived from the `rows` render has already built.
+- **A modifier captured for a later event has to be consumed by that event.** `on_item_click`
+  reports only `(key, cx)`, so the modifiers come from an `on_mouse_down` on the wrapper and
+  are read back at click time. Assigning them and never clearing them meant one `Ctrl`+click
+  turned *every* later plain click into a `Ctrl`+click: the selection accumulated when the
+  gesture said replace, which reads as "multi-select is broken". The click handler reads the
+  value and resets it in the same statement. Any state passed between two events needs the
+  same treatment — the question is always what clears it.
+- **A row key that encodes state dies when the state changes.** Keys are `section:path`, and
+  staging moves a file from `changed:` to `staged:`. `gitAct()` remapped the *cursor* after
+  its re-read and left `marks` alone, so the selection silently became a set of keys nothing
+  answered to, `changeTargets()` returned empty, and a commit afterwards committed only what
+  had been staged before. When an action changes what a key names, rebuild the set from the
+  paths, not from the keys.
 
 ## Done when
 
