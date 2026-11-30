@@ -303,7 +303,7 @@ confirms.
 **Several at once.** With rows selected, `d` asks `Delete N items?`, lists the first
 three, and deletes them one by one. A folder that holds another selected path is
 dropped from the list, since deleting the parent takes the child anyway. If one fails
-the rest still go, and the dialog stays open with what did not.
+the rest still go, and a notification names what did not.
 
 **On a folder on another machine** there is no Recycle Bin to use, so the delete is
 permanent. The dialog says so before you confirm.
@@ -319,7 +319,9 @@ creates both directories and the file in one step.
   the panel returns to the tree to show it. `n`, `Shift+n` and the header's `+` all
   work there, so you don't have to `Esc` out first. Creating is refused while the
   open file has unsaved edits, because the new file takes its place.
-- A new file opens in the editor at once.
+- A new file opens in the editor with the caret in it, ready to type — no extra click on
+  the pencil. The focus is retried until the editor's own `focus` event fires, because a
+  single `focus()` right after the dialog closes silently does nothing.
 - An existing name is refused — `"new.ts" is already there` — and **nothing is
   emptied**. The check happens before the write, because
   `writeTextFile(path, "", null)` answers a duplicate with a "changed outside

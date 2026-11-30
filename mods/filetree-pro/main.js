@@ -1927,11 +1927,30 @@ export default class FileTree extends View {
           const dirty = this.code.value() !== this.base;
           if (dirty !== this.dirty) { this.dirty = dirty; cx.notify(); }
         });
-        if (this.focusEditor) { this.focusEditor = false; this.editing = true; this.code.focus(); }
+        if (this.focusEditor) { this.focusEditor = false; this.focusEditorSoon(cx); }
       } catch { if (this.file === rel && this.current(ctx)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
       finally { cx.notify(); }
     });
     if (!inRender) cx.notify();
+  }
+
+  // Takes the keyboard for the editor, retrying until the editor's **own** focus event
+  // fires. `code.focus()` is silent when the Editor element is not in the render tree yet
+  // (right after a dialog overlay closes, or right after the state was built), and a
+  // single call therefore fails on a fast machine and works on a slow one — measured:
+  // nothing at +300 ms, working at +1100 ms. The retry uses the event as its signal
+  // instead of a guessed delay: `editing` is cleared before each try, so only a real focus
+  // can set it again.
+  //
+  // `editing` is never set optimistically. It gates `key()`, so a true value the editor did
+  // not earn swallows every keystroke while nothing receives them — the "new file opens but
+  // typing does nothing" report (issue #1 follow-up).
+  focusEditorSoon(cx, tries = 25) {
+    if (!this.code) return;
+    this.editing = false;
+    this.code.focus();
+    if (tries <= 0) return;
+    cx.timer.after(80, (cx) => { if (this.code && !this.editing) this.focusEditorSoon(cx, tries - 1); });
   }
 
   // "e" (or the pencil button): put the keyboard in the editor. A Markdown file is
@@ -1939,8 +1958,7 @@ export default class FileTree extends View {
   edit(cx) {
     if (!this.file || this.base === null) return;
     if (!this.code) { this.focusEditor = true; this.show(this.file, cx, false, true); return; }
-    this.editing = true;
-    this.code.focus();
+    this.focusEditorSoon(cx);
     cx.notify();
   }
 
@@ -2434,9 +2452,10 @@ export default class FileTree extends View {
         const dirty = this.code.value() !== this.base;
         if (dirty !== this.dirty) { this.dirty = dirty; cx.notify(); }
       });
-      this.editing = true;
-      this.code.focus();
+      // Taking the keyboard needs a retry, not one call — see `focusEditorSoon`, which
+      // explains why and why `editing` is never set optimistically.
       cx.notify();
+      this.focusEditorSoon(cx);
     });
   }
 
@@ -3315,14 +3334,19 @@ export default class FileTree extends View {
     if (this.cfdBusy) return;
     const d = this.cfd;
     this.cfdBusy = true;
-    // A delete is slow for one reason only: the Recycle Bin needs a PowerShell process, and
-    // PowerShell takes 202–220 ms to start before it does anything (measured; `cmd` starts
-    // in 16 ms). Recoverability is worth that (ADR 0005), so the process stays — but the
-    // *dialog* does not wait for it. The rows leave the tree the moment the answer is given,
-    // and the notification arrives when the process does. Nothing on screen is blocked by
-    // the part that is slow.
-    if (!d.discard) closeOverlay(props().overlay);
+    // The rows leave the tree the moment the answer is given, and the notification arrives
+    // when the processes do. Recoverability is worth the Recycle Bin's PowerShell process
+    // (ADR 0005), but nothing on screen should wait for it.
+    //
+    // The overlay is closed **inside** the spawn, not before it: "Closing a mod copy
+    // cancels its pending calls" (herdr.d.ts), and this copy *is* the overlay. Closing it
+    // first cancelled the very task that does the deleting, so only the first entry — the
+    // one whose process had already been launched — ever ran. That is why a multi-select
+    // delete removed exactly one file (issue #1 follow-up).
     cx.spawn(async (cx) => {
+      // Published per entry, as each one finishes, so the panel can drop the row without
+      // waiting for the rest of the batch.
+      const drop = (rel) => setShared(`${NAME}.deleted`, { root: d.root, rels: [rel], n: Date.now() });
       // One failure must not stop the rest: report what did not go, keep the ones that did.
       const failed = [];
       for (const it of d.items) {
@@ -3344,23 +3368,21 @@ export default class FileTree extends View {
           } else await removePath(join(d.root, it.rel), d.on, it.dir, it.link);
         }
         catch (e) { failed.push(`${it.rel}: ${String(e?.message ?? e)}`); }
-        // Every success is published as it happens, not once at the end: the panel is a
-        // different copy of this mod, and this loop is where the slow part lives.
         if (!failed.some((f) => f.startsWith(it.rel + ":"))) {
           if (d.discard) setShared(`${NAME}.discarded`, { root: d.root, rels: [it.rel], n: Date.now() });
-          else setShared(`${NAME}.deleted`, { root: d.root, rels: [it.rel], n: Date.now() });
+          else drop(it.rel);
         }
       }
+      // Closed here, after the work: closing it earlier would have cancelled this task.
+      closeOverlay(props().overlay);
       const done = d.items.length - failed.length;
       if (failed.length) {
         this.cfdBusy = false;
         this.cfdError = failed.join(" · ");
-        // The dialog was already closed for a delete, so a failure has to be a notice.
-        if (!d.discard) notify({ title: "Some could not be deleted", body: failed.slice(0, 3).join(" · "), level: "error", timeout: 5000 });
-        else cx.notify();
+        // The dialog is gone by now, so a failure has to be a notice.
+        notify({ title: d.discard ? "Some could not be discarded" : "Some could not be deleted", body: failed.slice(0, 3).join(" · "), level: "error", timeout: 5000 });
         return;
       }
-      if (d.discard) closeOverlay(props().overlay);
       const one = d.items[0];
       const what = d.discard ? "Discarded" : "deleted";
       notify({
@@ -3368,9 +3390,6 @@ export default class FileTree extends View {
         body: d.items.length === 1 ? "" : d.items.slice(0, 3).map((it) => it.rel).join(", ") + (d.items.length > 3 ? ` and ${d.items.length - 3} more` : ""),
         level: "info", timeout: 1800,
       });
-      // A discard's Changes read has to follow the whole batch; the deletes were published
-      // one by one above, and re-publishing them would only re-run `forget`.
-      if (d.discard) setShared(`${NAME}.discarded`, { root: d.root, rels: d.items.map((it) => it.rel), n: Date.now() });
     });
   }
 

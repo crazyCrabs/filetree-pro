@@ -452,6 +452,19 @@ its own `config.json`. No network.
 
 ## Watch out
 
+- **`code.focus()` is silent when the Editor is not in the render tree yet.** It raises no
+  error, so the only evidence is that typing does nothing. In the new-file flow a dialog
+  overlay has just closed, which hands the keyboard back to the panel. Measured: nothing at
+  +300 ms, working at +1100 ms — so a fixed delay is a guess. Use the editor's own `focus`
+  event as the signal and retry (`focusEditorSoon`). And **never set `editing = true`
+  optimistically**: it gates `key()`, so a `true` the editor did not earn swallows every
+  keystroke while nothing receives them.
+- **`blur()` is the oracle for "does it really have focus".** It clears `editing` only if
+  the editor had the keyboard; a `true` after `blur()` proves the flag was a lie.
+- **Closing a mod copy cancels its pending calls.** A confirm dialog is a copy of the mod,
+  so `closeOverlay()` *before* a `cx.spawn` cancels that very task — a multi-select delete
+  then removes only the first entry, the one whose process had already launched. Close the
+  overlay inside the spawn, after the loop.
 - **The mod runtime's `fs/promises` is a whitelist, and it is gated.** `import * as fs`
   from `"fs/promises"` yields exactly `exists, mkdir, readFile, readdir, rmdir, unlink,
   writeFile` — no `rename`, `copyFile`, `cp`, `stat`. A named import of a missing function
