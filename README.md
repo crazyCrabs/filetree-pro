@@ -23,6 +23,8 @@ Measured from the shipped code: `files` is 285 lines and `changes` is 331.
 |---|---|---|
 | Edit a file in place | — (preview is `readonly: true`) | **yes**, `Ctrl+S` with a snapshot check |
 | New file / folder | — | `n` / `Shift+n`, `+` button, right-click menu |
+| Rename | — | `F2` or the menu, one item at a time |
+| Cut / copy / paste | — | `Ctrl+X` / `Ctrl+C` / `Ctrl+V`, **the system clipboard** — Explorer can paste what you cut here |
 | Delete | — | `d`, **to the Recycle Bin** |
 | Keyboard-driven list | — (every row is `on_click`) | `j`/`k`, `Enter`, `Space`, `Ctrl+A`, `Shift`+arrows |
 | Filter / search | — | one box, across folders not yet opened |
@@ -46,6 +48,8 @@ open at once — they read the same folder and the same repository.
 | Save | — | `Ctrl+S`, snapshot-checked write |
 | New file | — | `n`, `+` button, right-click menu |
 | New folder | — | `Shift+n`, right-click menu |
+| Rename | — | `F2`, right-click menu |
+| Cut / copy / paste | — | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` on the system clipboard |
 | Markdown | rendered | rendered, **`Source`** button for its text |
 | Delete | — | `d`, **to the Recycle Bin** |
 | Select several | — | `Ctrl`/`Shift`+click, `Ctrl+A` |
@@ -120,6 +124,9 @@ While the tree has the keyboard:
 |---|---|
 | `n` | new file |
 | `Shift+n` | new folder |
+| `F2` | rename the row under the cursor |
+| `Ctrl`+`X` / `Ctrl`+`C` | cut / copy the selection to the system clipboard |
+| `Ctrl`+`V` | paste into the folder under the cursor |
 | `d` | delete the selection (all marked rows, else the cursor) |
 | `Ctrl`+`A` | select everything in the list |
 | `Shift`+`↑` `↓` | grow the selection |
@@ -133,13 +140,39 @@ While the tree has the keyboard:
 | `a` | send `@path` to the agent in this tab |
 
 Right-click a row for the menu: New file here, New folder here, Preview, Open in
-default app, Show in folder, Copy path, Send to agent, Delete. The **Changes** view has
+default app, Show in folder, Copy path, **Cut**, **Copy**, **Rename…**, **Paste**, Send
+to agent, Delete. The **Changes** view has
 its own menu, built the way Git Graph's is: a commit offers Add commit to chat and the
 two copy items; a file inside a commit offers Open file at this commit, Copy relative path
 and Add to chat; a changed file offers Stage or Unstage, Discard…, Open file, Copy
 relative path and Add to chat. Nothing there repeats what a click already does — there is
 no "Open changes" or "View diff" — and nothing rewrites history: no checkout, branch, tag,
 cherry-pick or reset.
+
+## Rename, cut, copy and paste
+
+`F2` renames the row under the cursor; the menu's **Rename…** does the same. The dialog
+opens with the current name selected, so typing replaces it, and `Enter` renames.
+
+- A rename is a filesystem move (`cmd /c move` on Windows, `mv` elsewhere), not `git mv`:
+  git finds the rename by content, and `git mv` refuses an untracked file.
+- The tree, the marks, the cursor and an open editor all follow the new path — an editor
+  that had the file open stays on it, with its snapshot still valid.
+- Only one row at a time: "rename these three" has no single new name to ask for.
+
+`Ctrl+X` / `Ctrl+C` put the selection on the **system clipboard**, so pasting in Explorer
+moves or copies the actual files. The paths also go on the text clipboard, so pasting into
+a terminal or an editor gives the paths. Both formats are written on every copy.
+
+`Ctrl+V` pastes into the folder under the cursor (or beside the file under it, or into the
+open file's folder). A name already taken becomes `name (2).ext`, then `(3)`. A **cut** is
+spent by pasting: the clipboard is rewritten as a copy of what landed, so a second paste
+duplicates instead of moving something that is no longer there.
+
+- Only paths **inside this folder** are pasted. A file from elsewhere would need a decision
+  about where its folder goes, and that is a drag-and-drop question, not a paste one.
+- **Local folders only.** The system file clipboard holds local paths; on a folder on
+  another machine the cut and copy items say so instead of writing paths that cannot work.
 
 ## Changes
 
@@ -263,8 +296,9 @@ confirms.
 - A folder goes with everything in it — the dialog says "Delete this folder?".
 - A symlink is removed as a link; the folder it points at is left alone.
 - Deleting the file you are reading closes the preview and returns to the tree.
-- The row disappears at once, then the panel re-reads the folder so git counts and
-  the summary follow.
+- The rows leave the tree **the moment you confirm**, before the Recycle Bin call finishes.
+  That call needs a PowerShell process and takes ~400 ms, so waiting for it would be a
+  visible pause for no reason; the notification arrives when it does.
 
 **Several at once.** With rows selected, `d` asks `Delete N items?`, lists the first
 three, and deletes them one by one. A folder that holds another selected path is

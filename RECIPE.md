@@ -1,12 +1,11 @@
 # filetree-pro
 
-An IDE-style file tree for Herdr side panels, forked from
-[cybertron288/herdr-mods](https://github.com/cybertron288/herdr-mods)'s filetree (MIT).
-It follows the focused terminal's folder, shows git colours and line counts, and unlike
-upstream edits files in place, creates files and folders, and deletes to the Recycle Bin.
-A Changes view stages, unstages, discards and commits, with a two-column diff that
-highlights changed characters like VS Code's editor, and a History fold draws the log as
-a Git Graph style lane graph.
+An IDE-style file tree for Herdr side panels, forked from cybertron288/herdr-mods' filetree
+(MIT). It follows the focused terminal's folder and shows git colours and line counts.
+Unlike upstream it edits files in place, creates and renames them, cuts and copies to the
+system clipboard, and deletes to the Recycle Bin. A Changes view stages, unstages,
+discards and commits, with a two-column diff that highlights changed characters like VS
+Code, and History draws the log as a Git Graph lane graph.
 
 ![filetree-pro](preview.png)
 
@@ -453,6 +452,31 @@ its own `config.json`. No network.
 
 ## Watch out
 
+- **The mod runtime's `fs/promises` is a whitelist, and it is gated.** `import * as fs`
+  from `"fs/promises"` yields exactly `exists, mkdir, readFile, readdir, rmdir, unlink,
+  writeFile` — no `rename`, `copyFile`, `cp`, `stat`. A named import of a missing function
+  fails the **whole module** with `undefined export 'rename'`, which shows as "filetree-pro
+  did not load" and nothing else. `import "fs"`, `"path"`, `"os"` and `"node:fs"` are
+  refused outright ("this runtime's built-in modules are `gpui-kit`, `gpui`, `gpui-base`,
+  `gpui-shell`, `gpui-fps`, `gpui-component`"). And even the whitelisted functions are
+  checked against `capabilities.fs.read` / `.write` in `mod.json`, so a panel pointed at a
+  folder the manifest did not name fails with "outside every granted read root". A panel
+  follows whatever folder the space was opened on, which a manifest cannot know — so the
+  fs module is unusable here. `readTextFile` / `writeTextFile` (the herdr API) have no such
+  gate; file verbs go through `exec`.
+- **`cmd` reads `/` as a switch.** `cmd /c move /y C:/a/b.txt C:/a/c.txt` fails with
+  "the system cannot find the path" — it parses `C:` then treats `/a/b.txt` as flags.
+  Every path handed to `cmd` must be backslashed (`winPath`). PowerShell does not care,
+  which is why the delete path never hit this.
+- **`execFile`-style arrays quote names correctly; one `/c` string does not.**
+  `["/c","move","/y","a b.txt","中文 名.txt"]` works; `["/c", "move /y \"a b.txt\" ..."]`
+  fails on both. Pass the arguments separately.
+- **`setTimeout` does not exist in the shell.** Use `cx.timer.after(ms, cb)`; a `TEMP-TEST`
+  block that reaches for `setTimeout` throws `not available in the shell` and takes the
+  whole timer chain with it.
+- **PowerShell costs 202–220 ms before it does anything.** Measured empty, warm. `cmd`
+  starts in 15–22 ms. The Recycle Bin needs PowerShell (`Microsoft.VisualBasic`), so a
+  delete is ~400 ms; a move or a copy does not, so it goes through `cmd`.
 - **`New-Item` has no `-LiteralPath`.** Only `-Path`, which globs. On Windows the
   folder creation goes through `[System.IO.Directory]::CreateDirectory($p)` with the
   path as a literal; using `New-Item` fails on ordinary paths.

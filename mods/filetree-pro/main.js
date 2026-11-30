@@ -225,6 +225,106 @@ async function removePath(abs, on, dir, link) {
   if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot delete this");
 }
 
+// `cmd` reads a forward slash as a switch, so `C:/a/b` is parsed as `C:` plus switches and
+// the move fails with "the system cannot find the path". Every path handed to `cmd` goes
+// through this; `exec`'s array form then quotes spaces and CJK correctly.
+const winPath = (p) => String(p).replace(/\//g, "\\");
+
+// Moves or copies one path. `cmd` rather than PowerShell: the same verbs cost 15–22 ms
+// against PowerShell's 202–220 ms just to start, and this runs once per entry in a paste.
+// The arguments go to `exec` as an array, never as one quoted `/c` string — hand quoting
+// is what broke names with a space or a CJK character (`a b.txt`, `中文 名.txt`); the
+// array form quotes them correctly.
+async function movePath(from, to, on) {
+  if (windows(on)) {
+    const r = await exec("cmd", ["/c", "move", "/y", winPath(from), winPath(to)], { cwd: home() });
+    if (r.code !== 0) throw new Error(r.stderr.trim() || r.stdout.trim() || "Cannot move this");
+    return;
+  }
+  const r = await exec("mv", ["-f", "--", from, to], { on });
+  if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot move this");
+}
+
+async function copyPath(from, to, on, dir) {
+  if (windows(on)) {
+    // `copy` refuses a directory; `xcopy /e /i /q` copies a tree quietly and creates the
+    // destination. Both take the array form for the same reason as `movePath`.
+    const argv = dir
+      ? ["/c", "xcopy", "/e", "/i", "/q", "/y", winPath(from), winPath(to)]
+      : ["/c", "copy", "/y", winPath(from), winPath(to)];
+    const r = await exec("cmd", argv, { cwd: home() });
+    if (r.code !== 0) throw new Error(r.stderr.trim() || r.stdout.trim() || "Cannot copy this");
+    return;
+  }
+  const argv = dir ? ["-R", "--", from, to] : ["-f", "--", from, to];
+  const r = await exec("cp", argv, { on });
+  if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot copy this");
+}
+
+// The system clipboard, as a file list. `write_to_clipboard` in the runtime is text only
+// (measured: no CF_HDROP), so the file form needs the Windows clipboard through
+// PowerShell. `effect` 2 is a cut (Preferred DropEffect), 1 a copy — the value Explorer
+// reads to decide between move and copy on Paste. One process per copy, ~300 ms, paid on
+// the gesture rather than per file.
+//
+// Our own text goes on the text clipboard as well, so pasting into an editor gives the
+// paths. The two formats do not conflict: they are different clipboard entries.
+function psList(paths) {
+  return paths.map((p) => psQuote(winPath(p))).join(",");
+}
+
+async function writeFileClipboard(paths, cut) {
+  const r = await exec("powershell", ["-NoProfile", "-Command",
+    `& { param($ps,$eff) Add-Type -AssemblyName System.Windows.Forms;` +
+    `$d = New-Object System.Windows.Forms.DataObject;` +
+    `$c = New-Object System.Collections.Specialized.StringCollection;` +
+    `foreach ($p in $ps) { [void]$c.Add($p) };` +
+    `$d.SetFileDropList($c);` +
+    `$ms = New-Object System.IO.MemoryStream;` +
+    `$bw = New-Object System.IO.BinaryWriter($ms); $bw.Write([int]$eff); $bw.Flush();` +
+    `$d.SetData('Preferred DropEffect', $ms);` +
+    `[System.Windows.Forms.Clipboard]::SetDataObject($d, $true) } ` +
+    `@(${psList(paths)}) ${cut ? 2 : 1}`]);
+  if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot use the clipboard");
+}
+
+// What is on the clipboard, and whether it is a cut. Empty when it holds no file list —
+// text from somewhere else, or a picture, is not ours to paste as files.
+async function readFileClipboard() {
+  const r = await exec("powershell", ["-NoProfile", "-Command",
+    `& { Add-Type -AssemblyName System.Windows.Forms;` +
+    `$d = [System.Windows.Forms.Clipboard]::GetDataObject();` +
+    `if ($d -eq $null) { exit 0 };` +
+    `$f = $d.GetData('FileDrop'); if ($f -eq $null) { exit 0 };` +
+    `foreach ($p in $f) { [Console]::Out.WriteLine($p) };` +
+    `$ms = $d.GetData('Preferred DropEffect');` +
+    `if ($ms -ne $null) { [Console]::Out.WriteLine('EFFECT:' + (New-Object System.IO.BinaryReader($ms)).ReadInt32()) } }`]);
+  if (r.code !== 0) return { paths: [], cut: false };
+  const lines = r.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  let cut = false;
+  const paths = [];
+  for (const line of lines) {
+    if (line.startsWith("EFFECT:")) cut = line.slice(7) === "2";
+    else paths.push(line);
+  }
+  return { paths, cut };
+}
+
+// A name that is free in `dir`, given a listing of it. `a.txt` becomes `a (2).txt` and
+// then `a (3).txt`; a folder has no extension to keep apart, so it is `a (2)`.
+function freeName(name, taken, dir) {
+  const has = (n) => taken.has(dir ? `${dir}/${n}` : n);
+  if (!has(name)) return name;
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : "";
+  for (let i = 2; i < 1000; i++) {
+    const candidate = `${stem} (${i})${ext}`;
+    if (!has(candidate)) return candidate;
+  }
+  return `${stem} (${Date.now()})${ext}`;
+}
+
 async function listDir(path, on) {
   // The fast path: names and "is a directory" in a millisecond or two. `size` is left
   // null for the size pass to fill, and `link` is false because `Dirent` does not report
@@ -863,7 +963,7 @@ export default class FileTree extends View {
     // branches is not a per-session mood.
     this.logLimit = LOG_PAGE; this.moreAsked = 0;
     this.logScope = { all: Boolean(prefs.logAll) };
-    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0;
+    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0; this.seenClip = shared(`${NAME}.clip`)?.n ?? 0; this.seenRename = shared(`${NAME}.rename`)?.n ?? 0; this.seenPaste = shared(`${NAME}.paste`)?.n ?? 0; this.seenRenamed = shared(`${NAME}.renamed`)?.n ?? 0;
     this.input = InputState.new({ placeholder: "Filter files" });
     this.input.on("change", (_e, cx) => this.search(this.input.value(), cx));
     this.input.on("submit", (_e, cx) => this.jump(cx));
@@ -1137,6 +1237,24 @@ export default class FileTree extends View {
     this.cursor = target;
     this.handle.focus();
     this.open(ancestors(target), cx, () => { this.scrollTo = target; });
+  }
+
+  // What Cut / Copy should act on: the marks when there are any, otherwise the row under
+  // the cursor. Same rule the right-click menu uses, so the two never disagree.
+  targets() {
+    const byRel = new Map(this.rows().map((r) => [r.rel, r]));
+    const list = this.marks.size
+      ? [...this.marks].map((p) => ({ rel: p, dir: Boolean(byRel.get(p)?.e?.dir) }))
+      : this.cursor && byRel.has(this.cursor) ? [{ rel: this.cursor, dir: Boolean(byRel.get(this.cursor).e?.dir) }] : [];
+    return list;
+  }
+
+  // Where a Paste with no file open goes: into the folder under the cursor, or beside the
+  // file under it. A paste with the editor open goes into that file's folder, which the
+  // caller computes from `this.file`.
+  folderForPaste() {
+    const row = this.rows().find((r) => r.rel === this.cursor);
+    return row ? (row.e.dir ? row.rel : dirOf(row.rel)) : "";
   }
 
   // ── rows ─────────────────────────────────────────────────────────────────────────────
@@ -1879,10 +1997,12 @@ export default class FileTree extends View {
     const items = inMarks
       ? [...this.marks].map((p) => ({ rel: p, dir: Boolean(byRel.get(p)?.e?.dir), link: Boolean(byRel.get(p)?.e?.link) }))
       : [{ rel, dir: Boolean(dir), link: Boolean(link) }];
-    const rows = (dir ? 3 : 5) + (local ? 1 : 0) + 3;
+    // Cut, Copy, Paste are always there; Rename only for a single target. The height has
+    // to be exact or the popup clips its last row, so it is counted rather than guessed.
+    const rows = (dir ? 3 : 5) + (local ? 1 : 0) + 3 + 3 + (items.length === 1 ? 1 : 0);
     openOverlay({
       mod: MOD, kind: "popup", width: 210, height: rows * 28 + 10,
-      props: { menu: { root: this.root, rel, abs, dir, link: Boolean(link), local, on: this.on, items, many: inMarks ? items.length : 0 } },
+      props: { menu: { root: this.root, rel, abs, dir, link: Boolean(link), local, on: this.on, items, many: inMarks ? items.length : 0, manyItems: inMarks } },
     });
   }
 
@@ -2153,16 +2273,170 @@ export default class FileTree extends View {
     this.scroll.scroll_to_item(rows.indexOf(pick[next]));
   }
 
-  // After a dialog copy created something: show it in the tree, and for a new file
-  // go straight into the editor so the name was worth typing. Coming from the editor,
-  // the preview is closed first so the tree has room again.
+  // Cut / Copy: put the paths on the system clipboard as a file list, and their text on
+  // the text clipboard so pasting into an editor gives the paths. A remote folder has no
+  // local paths to give, so it is refused rather than half-written.
+  putClipboard(msg, cx) {
+    if (this.on) {
+      notify({ title: "Not available on another machine", body: "The system file clipboard holds local paths", level: "warning", timeout: 3500 });
+      return;
+    }
+    const paths = msg.rels.map((rel) => join(this.root, rel));
+    const ctx = this.ctx;
+    cx.spawn(async (cx) => {
+      try {
+        // Text first: it is synchronous and cannot fail, so a failed file list still
+        // leaves the paths somewhere the person can use them.
+        cx.write_to_clipboard?.(paths.join("\n"));
+        await writeFileClipboard(paths, Boolean(msg.cut));
+        if (!this.current(ctx)) return;
+        notify({
+          title: msg.cut ? (paths.length > 1 ? `Cut ${paths.length} items` : "Cut") : (paths.length > 1 ? `Copied ${paths.length} items` : "Copied"),
+          body: paths.length === 1 ? msg.rels[0] : msg.rels.slice(0, 3).join(", ") + (paths.length > 3 ? ` and ${paths.length - 3} more` : ""),
+          level: "info", timeout: 1600,
+        });
+      } catch (e) {
+        notify({ title: "Could not use the clipboard", body: String(e?.message ?? e), level: "error", timeout: 4000 });
+      }
+    });
+  }
+
+  // Rename asks for a new name in the same dialog the New file item uses, prefilled with
+  // the current one so typing replaces it. The dialog's `kind: "rename"` is what makes
+  // `create()` move instead of write.
+  startRename(rel, cx) {
+    this.cursor = rel;
+    openOverlay({
+      mod: MOD, kind: "dialog", width: 380, height: 200,
+      props: { dialog: { kind: "rename", root: this.root, on: this.on, dir: dirOf(rel), from: rel } },
+    });
+  }
+
+  // Paste reads the clipboard now, not when Cut was pressed: the clipboard belongs to the
+  // desktop, so what is in it at this moment is the truth. A cut is consumed by pasting —
+  // the list is rewritten as a copy — so a second paste does not move what is gone.
+  paste(into, cx) {
+    if (this.on) {
+      notify({ title: "Not available on another machine", body: "The system file clipboard holds local paths", level: "warning", timeout: 3500 });
+      return;
+    }
+    const ctx = this.ctx, root = this.root;
+    cx.spawn(async (cx) => {
+      let clip;
+      try { clip = await readFileClipboard(); }
+      catch (e) { notify({ title: "Could not read the clipboard", body: String(e?.message ?? e), level: "error" }); return; }
+      if (!clip.paths.length) {
+        notify({ title: "Nothing to paste", body: "The clipboard holds no files", level: "info", timeout: 1800 });
+        return;
+      }
+      // Only what is inside this folder: a paste is a move within one tree, and copying a
+      // file in from elsewhere would need a decision about where its folder goes.
+      const inside = clip.paths.filter((p) => relTo(root, p) !== null);
+      if (!inside.length) {
+        notify({ title: "Not from this folder", body: "Paste moves files inside the folder this panel shows", level: "warning", timeout: 4000 });
+        return;
+      }
+      // The names already in the target folder, read from disk rather than from `rows()`:
+      // `rows()` is built from the cached listing, which does not yet know about a file the
+      // previous paste in this same loop just wrote — that is why a second paste collided
+      // instead of becoming `name (2)`. `listDir` is the same reader the tree uses, so a
+      // remote folder and a folder too big for `readdir` behave the same way here.
+      const taken = new Set();
+      try {
+        for (const e of (await listDir(join(root, into), null)).entries) taken.add(e.name);
+      } catch { /* an unlistable folder will fail on the move anyway */ }
+      const failed = [], moved = [], made = [];
+      for (const abs of inside) {
+        const src = relTo(root, abs);
+        const base = baseOf(src);
+        const name = freeName(base, taken, "");
+        const dir = into ? `${into}/${name}` : name;
+        const dest = join(root, dir);
+        if (dir === src) { failed.push(`${src}: already here`); continue; }
+        try {
+          await (clip.cut ? movePath(abs, dest, null) : copyPath(abs, dest, null, this.dirOfRel(src)));
+          taken.add(name);
+          (clip.cut ? moved : made).push(dir);
+        } catch (e) { failed.push(`${src}: ${String(e?.message ?? e)}`); }
+      }
+      if (clip.cut && moved.length) {
+        // The cut is spent. Rewrite it as a copy of what now sits in the new place, so a
+        // second paste duplicates instead of trying to move a path that is no longer there.
+        await writeFileClipboard(moved.map((rel) => join(root, rel)), false).catch(() => {});
+      }
+      if (!this.current(ctx)) return;
+      for (const rel of [...moved, ...made]) this.entries.delete(dirOf(rel));
+      this.refresh(cx);
+      if (failed.length) notify({ title: "Some could not be pasted", body: failed.slice(0, 3).join(" · "), level: "error", timeout: 5000 });
+      else notify({ title: clip.cut ? (made.length + moved.length > 1 ? `Moved ${moved.length} items` : "Moved") : (made.length > 1 ? `Pasted ${made.length} items` : "Pasted"), body: [...moved, ...made].slice(0, 3).join(", "), level: "info", timeout: 1600 });
+    });
+  }
+
+  // Whether a path in the tree is a folder, for `copyPath`'s choice of `copy` vs `xcopy`.
+  dirOfRel(rel) {
+    const row = this.rows().find((r) => r.rel === rel);
+    return Boolean(row?.e?.dir);
+  }
+
+  // Every place a path is a key has to move with the file: the cached listing entry, the
+  // open-folder set, the size cache, the marks, the cursor, and the editor. A folder's
+  // whole subtree moves too, which is why this is a prefix rewrite and not a rename of one
+  // key. Missing one of these left a row pointing at a path that no longer exists.
+  rekey(from, to, cx) {
+    const map = (p) => (p === from ? to : p.startsWith(from + "/") ? to + p.slice(from.length) : p);
+    const remap = (key) => {
+      const cut = key.indexOf(":");
+      return cut < 0 ? map(key) : key.slice(0, cut + 1) + map(key.slice(cut + 1));
+    };
+    for (const [dir, rows] of [...this.entries]) {
+      const next = map(dir);
+      const changed = rows.map((e) => {
+        const rel = dir ? `${dir}/${e.name}` : e.name;
+        const moved = map(rel);
+        if (moved === rel) return e;
+        return { ...e, name: baseOf(moved) };
+      });
+      if (next !== dir) this.entries.delete(dir);
+      this.entries.set(next, changed);
+    }
+    this.folders = new Set([...this.folders].map(map));
+    this.sizes = new Map([...this.sizes].map(([k, v]) => [map(k), v]));
+    this.marks = new Set([...this.marks].map(remap));
+    if (this.cursor) this.cursor = remap(this.cursor);
+    if (this.file) this.file = map(this.file);
+    // The editor's `base` was read from the old path; saving writes to the new one, so the
+    // snapshot still matches — the bytes did not change, only the name.
+    this.refresh(cx);
+  }
+
   revealCreated(rel, kind, cx) {
     if (this.file) this.closePreview();
     this.setView("tree", cx);
     this.cursor = rel;
     this.open(ancestors(rel), cx, () => {
       this.scrollTo = rel;
-      if (kind === "file") this.show(rel, cx);
+      if (kind !== "file") return;
+      // A file this code just created is empty, so there is nothing to read and nothing to
+      // preview: build the editor around that empty text and focus it. Going through
+      // `show()` read the file asynchronously and, for a `.md`, rendered Markdown — an
+      // empty file then had neither a body nor a code pane, so the panel fell through to
+      // "Loading file…" (issue #1). `base: ""` makes it immediately editable and savable.
+      const ext = rel.includes(".") ? rel.split(".").pop().toLowerCase() : "txt";
+      const t = theme();
+      this.file = rel; this.fileRev = null; this.md = null; this.fileError = null;
+      this.base = ""; this.dirty = false; this.warned = false;
+      this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: false, value: "",
+        font_family: settings().font_family, font_size: 12,
+        syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
+      this.code.on("focus", (_e, cx) => { this.editing = true; cx.notify(); });
+      this.code.on("blur", (_e, cx) => { this.editing = false; cx.notify(); });
+      this.code.on("change", (_e, cx) => {
+        const dirty = this.code.value() !== this.base;
+        if (dirty !== this.dirty) { this.dirty = dirty; cx.notify(); }
+      });
+      this.editing = true;
+      this.code.focus();
+      cx.notify();
     });
   }
 
@@ -2171,6 +2445,23 @@ export default class FileTree extends View {
     const ctrl = Boolean(e.modifiers?.control || e.modifiers?.platform);
     // Ctrl+S saves from the list or from the editor; the editor must not see it.
     if (ctrl && k === "s") { this.save(cx); cx.stop_propagation(); return; }
+    // Cut / Copy / Paste. These are the desktop's shortcuts, so they must not reach the
+    // editor or the search box while either has the keyboard — the check comes before the
+    // `typing` bail only to keep the order readable, and it returns untouched when typing.
+    if (ctrl && (k === "x" || k === "c" || k === "v")) {
+      if (this.typing || (this.file && this.editing)) return;
+      // Both act on the tree only: the Changes view's rows are git statuses, not paths
+      // that a move or a copy could use.
+      if (this.view === "tree") {
+        if (k === "v") this.paste(this.file ? dirOf(this.file) : this.folderForPaste(), cx);
+        else {
+          const here = this.targets();
+          if (here.length) this.putClipboard({ rels: here.map((t) => t.rel), dirs: here.map((t) => Boolean(t.dir)), cut: k === "x" }, cx);
+        }
+        cx.stop_propagation();
+      }
+      return;
+    }
     if (this.typing) {
       if (k === "escape") { if (this.query) this.clearSearch(cx); else this.handle.focus(); }
       else if (k === "down" || k === "up") this.move(rows, k === "down" ? 1 : -1, false, cx);
@@ -2212,6 +2503,11 @@ export default class FileTree extends View {
     else if (k === "home") this.move(rows, -rows.length, shift, cx);
     else if (k === "end") this.move(rows, rows.length, shift, cx);
     else if (k === "/") { this.input.focus(); }
+    // F2 renames the row under the cursor, the file manager convention.
+    else if (k === "f2" && this.view === "tree") {
+      const t = this.targets();
+      if (t.length === 1) this.startRename(t[0].rel, cx);
+    }
     else if (k === ".") { this.showHidden = !this.showHidden; this.savePrefs(); }
     else if (k === "escape") {
       if (this.query) this.clearSearch(cx);
@@ -2881,16 +3177,23 @@ export default class FileTree extends View {
   // the root. Typing "a/b/c.ts" nests folders. Esc closes it.
   initDialog(cx) {
     const p = props().dialog;
-    this.dlg = { kind: p.kind === "folder" ? "folder" : "file", root: p.root ?? "", on: p.on ?? null, dir: p.dir ?? "" };
+    // Three kinds share this dialog: a new file, a new folder, and a rename. A rename is
+    // the same question ("what name?") asked about something that exists, so it reuses the
+    // input and differs only in what `create()` does with the answer.
+    const kind = p.kind === "folder" ? "folder" : p.kind === "rename" ? "rename" : "file";
+    this.dlg = { kind, root: p.root ?? "", on: p.on ?? null, dir: p.dir ?? "", from: p.from ?? null };
     this.dlgHandle = cx.focus_handle();
     this.dlgHandle.focus();
-    this.dlgInput = InputState.new({ placeholder: this.dlg.kind === "folder" ? "New folder" : "New file" });
+    const initial = kind === "rename" ? baseOf(this.dlg.from) : "";
+    this.dlgInput = InputState.new({ placeholder: kind === "folder" ? "New folder" : kind === "rename" ? "New name" : "New file", value: initial });
     this.dlgInput.on("submit", (_e, cx) => this.create(cx));
     this.dlgInput.on("change", (_e, cx) => { this.dlgError = null; cx.notify(); });
     this.dlgError = null;
     this.dlgBusy = false;
     this.dlgInput.focus();
     cx.timer.after(120, () => this.dlgInput.focus());
+    // Select the whole name so typing replaces it, which is what a rename dialog is for.
+    if (kind === "rename" && this.dlgInput.select_all) this.dlgInput.select_all();
   }
 
   // Where the new thing goes: the folder the dialog names, then whatever was typed.
@@ -2899,7 +3202,11 @@ export default class FileTree extends View {
     const raw = this.dlgInput.value();
     const parts = splitName(raw);
     if (parts.error) { this.dlgError = parts.error; cx.notify(); return; }
-    const d = this.dlg, segs = parts.segs, name = segs[segs.length - 1];
+    const d = this.dlg;
+    // A rename takes one name, not a path: "/" in a new-name field would move the file,
+    // which is what Cut and Paste are for.
+    if (d.kind === "rename") return this.doRename(raw, cx);
+    const segs = parts.segs, name = segs[segs.length - 1];
     const parent = [d.dir, ...segs.slice(0, -1)].filter(Boolean).join("/");
     const rel = parent ? `${parent}/${name}` : name;
     const abs = join(d.root, rel);
@@ -2908,6 +3215,11 @@ export default class FileTree extends View {
       try {
         // Checked here rather than left to the write: a stale-snapshot rejection
         // reads as "changed outside Herdr", which is wrong for a new file.
+        //
+        // `readTextFile` and not `fs.exists`: the fs module is gated by
+        // `capabilities.fs` in the manifest, and a folder outside those roots fails even
+        // for a read — the herdr API has no such gate, and this panel is pointed at
+        // whatever folder the space is, so it cannot know its roots ahead of time.
         if (await readTextFile(abs, { on: d.on }) !== null) throw new Error(`already exists: ${name}`);
         // Parents first, so "src/lib/x.ts" works in one go.
         if (parent) await makeDir(join(d.root, parent), d.on, true);
@@ -2917,6 +3229,35 @@ export default class FileTree extends View {
         closeOverlay(props().overlay);
         notify({ title: d.kind === "folder" ? "Folder created" : "File created", body: rel, level: "info", timeout: 1800 });
         setShared(`${NAME}.created`, { root: d.root, rel, kind: d.kind, n: Date.now() });
+      } catch (e) {
+        this.dlgBusy = false;
+        const msg = String(e?.message ?? e);
+        this.dlgError = /already exists/.test(msg) ? `“${name}” is already there` : msg;
+        cx.notify();
+      }
+    });
+  }
+
+  // The rename itself. `cmd /c move /y` on Windows (15–22 ms, versus PowerShell's 200 ms
+  // just to start), `mv` elsewhere. Git needs no `git mv`: it detects a rename by content,
+  // and `git mv` would refuse an untracked file.
+  doRename(raw, cx) {
+    const d = this.dlg, name = String(raw).trim();
+    if (!name) { this.dlgError = "A name is needed"; cx.notify(); return; }
+    if (/[/\\]/.test(name)) { this.dlgError = "A name cannot contain a folder"; cx.notify(); return; }
+    if (splitName(name).error) { this.dlgError = splitName(name).error; cx.notify(); return; }
+    const from = d.from, parent = dirOf(from);
+    const to = parent ? `${parent}/${name}` : name;
+    if (to === from) { closeOverlay(props().overlay); return; }
+    const root = d.root, on = d.on;
+    this.dlgBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+        if (await readTextFile(join(root, to), { on }) !== null) throw new Error(`already exists: ${name}`);
+        await movePath(join(root, from), join(root, to), on);
+        closeOverlay(props().overlay);
+        notify({ title: "Renamed", body: `${from} → ${to}`, level: "info", timeout: 1800 });
+        setShared(`${NAME}.renamed`, { root, from, to, n: Date.now() });
       } catch (e) {
         this.dlgBusy = false;
         const msg = String(e?.message ?? e);
@@ -2940,16 +3281,16 @@ export default class FileTree extends View {
         else if (e.key === "enter") { this.create(cx); cx.stop_propagation(); }
       })
       .child(h_flex().items_center().pb(14)
-        .child(div().flex_1().text_size(15).font_semibold().child(d.kind === "folder" ? "New folder" : "New file"))
+        .child(div().flex_1().text_size(15).font_semibold().child(d.kind === "folder" ? "New folder" : d.kind === "rename" ? "Rename" : "New file"))
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
-      .child(label(d.dir ? `In ${d.dir}` : "In the top folder"))
+      .child(label(d.kind === "rename" ? (d.dir ? `In ${d.dir}` : "In the top folder") : d.dir ? `In ${d.dir}` : "In the top folder"))
       .child(Input.new(this.dlgInput).h(36).px(10).rounded(9).border_1()
         .border_color(this.dlgError ? t.ansi1 : t.accent).bg(t.background).text_size(12.8).text_color(t.foreground))
       .child(div().pt(6).text_size(11.5).text_color(this.dlgError ? t.ansi1 : t.dim)
-        .child(this.dlgError ?? "Use / to make folders at the same time, like src/lib/x.ts"))
+        .child(this.dlgError ?? (d.kind === "rename" ? "Enter to rename, Esc to cancel" : "Use / to make folders at the same time, like src/lib/x.ts")))
       .child(h_flex().pt(20).gap(8).justify_end()
         .child(button("ft-new-cancel", "Cancel", false, () => closeOverlay(props().overlay)))
-        .child(button("ft-new-ok", d.kind === "folder" ? "Create folder" : "Create file", true, (cx) => this.create(cx))));
+        .child(button("ft-new-ok", d.kind === "folder" ? "Create folder" : d.kind === "rename" ? "Rename" : "Create file", true, (cx) => this.create(cx))));
   }
 
   // ── delete ───────────────────────────────────────────────────────────────────────────
@@ -2974,6 +3315,13 @@ export default class FileTree extends View {
     if (this.cfdBusy) return;
     const d = this.cfd;
     this.cfdBusy = true;
+    // A delete is slow for one reason only: the Recycle Bin needs a PowerShell process, and
+    // PowerShell takes 202–220 ms to start before it does anything (measured; `cmd` starts
+    // in 16 ms). Recoverability is worth that (ADR 0005), so the process stays — but the
+    // *dialog* does not wait for it. The rows leave the tree the moment the answer is given,
+    // and the notification arrives when the process does. Nothing on screen is blocked by
+    // the part that is slow.
+    if (!d.discard) closeOverlay(props().overlay);
     cx.spawn(async (cx) => {
       // One failure must not stop the rest: report what did not go, keep the ones that did.
       const failed = [];
@@ -2996,16 +3344,23 @@ export default class FileTree extends View {
           } else await removePath(join(d.root, it.rel), d.on, it.dir, it.link);
         }
         catch (e) { failed.push(`${it.rel}: ${String(e?.message ?? e)}`); }
+        // Every success is published as it happens, not once at the end: the panel is a
+        // different copy of this mod, and this loop is where the slow part lives.
+        if (!failed.some((f) => f.startsWith(it.rel + ":"))) {
+          if (d.discard) setShared(`${NAME}.discarded`, { root: d.root, rels: [it.rel], n: Date.now() });
+          else setShared(`${NAME}.deleted`, { root: d.root, rels: [it.rel], n: Date.now() });
+        }
       }
       const done = d.items.length - failed.length;
       if (failed.length) {
         this.cfdBusy = false;
         this.cfdError = failed.join(" · ");
-        if (done && !d.discard) setShared(`${NAME}.deleted`, { root: d.root, rels: d.items.filter((it) => !failed.some((f) => f.startsWith(it.rel + ":"))).map((it) => it.rel), n: Date.now() });
-        cx.notify();
+        // The dialog was already closed for a delete, so a failure has to be a notice.
+        if (!d.discard) notify({ title: "Some could not be deleted", body: failed.slice(0, 3).join(" · "), level: "error", timeout: 5000 });
+        else cx.notify();
         return;
       }
-      closeOverlay(props().overlay);
+      if (d.discard) closeOverlay(props().overlay);
       const one = d.items[0];
       const what = d.discard ? "Discarded" : "deleted";
       notify({
@@ -3013,9 +3368,9 @@ export default class FileTree extends View {
         body: d.items.length === 1 ? "" : d.items.slice(0, 3).map((it) => it.rel).join(", ") + (d.items.length > 3 ? ` and ${d.items.length - 3} more` : ""),
         level: "info", timeout: 1800,
       });
-      // The Changes view has its own copy of the status; ask it to read again.
+      // A discard's Changes read has to follow the whole batch; the deletes were published
+      // one by one above, and re-publishing them would only re-run `forget`.
       if (d.discard) setShared(`${NAME}.discarded`, { root: d.root, rels: d.items.map((it) => it.rel), n: Date.now() });
-      else setShared(`${NAME}.deleted`, { root: d.root, rels: d.items.map((it) => it.rel), n: Date.now() });
     });
   }
 
@@ -3091,6 +3446,21 @@ export default class FileTree extends View {
     if (m.local) items.push(item("m-reveal", window()?.platform === "macos" ? "Reveal in Finder" : "Show in folder", () => revealExternal(m.abs).catch(() => {})));
     items.push(item("m-rel", "Copy relative path", (cx) => copy(cx, m.rel)));
     items.push(item("m-abs", "Copy absolute path", (cx) => copy(cx, m.abs)));
+    // Cut and copy act on the whole selection, like Delete does, and write the system file
+    // clipboard (see `writeFileClipboard`). A remote folder gets no file list — the paths
+    // would not exist on this machine — so the panel refuses it with a notice instead of
+    // writing something Explorer cannot use.
+    const targets = m.items ?? [{ rel: m.rel, dir: m.dir, link: m.link }];
+    const clipLabel = (verb) => (targets.length > 1 ? `${verb} ${targets.length} items` : verb);
+    items.push(item("m-cut", clipLabel("Cut"),
+      () => setShared(`${NAME}.clip`, { root: m.root, rels: targets.map((it) => it.rel), dirs: targets.map((it) => Boolean(it.dir)), cut: true, n: Date.now() })));
+    items.push(item("m-copy", clipLabel("Copy"),
+      () => setShared(`${NAME}.clip`, { root: m.root, rels: targets.map((it) => it.rel), dirs: targets.map((it) => Boolean(it.dir)), cut: false, n: Date.now() })));
+    // Rename needs exactly one thing: "rename these three" has no single new name to ask for.
+    if (targets.length === 1) {
+      items.push(item("m-rename", "Rename…", () => setShared(`${NAME}.rename`, { root: m.root, rel: m.rel, dir: Boolean(m.dir), n: Date.now() })));
+    }
+    items.push(item("m-paste", "Paste", () => setShared(`${NAME}.paste`, { root: m.root, into: m.dir ? m.rel : dirOf(m.rel), n: Date.now() })));
     items.push(item("m-send", "Send to agent", (cx) => sendToAgent(cx, m.abs)));
     items.push(item("m-delete", m.many ? `Delete ${m.many} items…` : "Delete…", () => openOverlay({ mod: MOD, kind: "dialog", width: m.many ? 420 : 400, height: m.many ? 260 : 200, props: { confirm: { root: m.root, on: m.on, items: m.items } } })));
     return v_flex().id("ft-menu").size_full().p(5).gap(0).bg(t.popover ?? t.surface).text_color(t.foreground).children(items);
@@ -3127,6 +3497,33 @@ export default class FileTree extends View {
     if (dropped && dropped.n !== this.seenDiscarded) {
       this.seenDiscarded = dropped.n;
       if (dropped.root === this.root && this.view === "changes") this.readChanges(cx);
+    }
+    // Cut / Copy from the Files menu. The popup is a second copy of this mod, so the paths
+    // arrive as data; this is where the system clipboard is actually written.
+    const clip = shared(`${NAME}.clip`);
+    if (clip && clip.n !== this.seenClip) {
+      this.seenClip = clip.n;
+      if (clip.root === this.root) this.putClipboard(clip, cx);
+    }
+    // Rename: one path, and the dialog is this copy's own overlay.
+    const ren = shared(`${NAME}.rename`);
+    if (ren && ren.n !== this.seenRename) {
+      this.seenRename = ren.n;
+      if (ren.root === this.root) this.startRename(ren.rel, cx);
+    }
+    // Paste: the target folder is all the popup knows; what is on the clipboard is read
+    // here, at paste time, because the clipboard belongs to the whole desktop.
+    const paste = shared(`${NAME}.paste`);
+    if (paste && paste.n !== this.seenPaste) {
+      this.seenPaste = paste.n;
+      if (paste.root === this.root) this.paste(paste.into, cx);
+    }
+    // A rename finished: re-key the path everywhere it is held, so the tree, the marks and
+    // an open editor all follow it instead of showing a path that no longer exists.
+    const re = shared(`${NAME}.renamed`);
+    if (re && re.n !== this.seenRenamed) {
+      this.seenRenamed = re.n;
+      if (re.root === this.root) this.rekey(re.from, re.to, cx);
     }
     // The git menu is a second copy of this mod, so its press arrives as data. This is the
     // only place the panel learns which item was chosen.
