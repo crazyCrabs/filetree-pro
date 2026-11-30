@@ -452,13 +452,26 @@ its own `config.json`. No network.
 
 ## Watch out
 
-- **`code.focus()` is silent when the Editor is not in the render tree yet.** It raises no
-  error, so the only evidence is that typing does nothing. In the new-file flow a dialog
-  overlay has just closed, which hands the keyboard back to the panel. Measured: nothing at
-  +300 ms, working at +1100 ms — so a fixed delay is a guess. Use the editor's own `focus`
-  event as the signal and retry (`focusEditorSoon`). And **never set `editing = true`
-  optimistically**: it gates `key()`, so a `true` the editor did not earn swallows every
-  keystroke while nothing receives them.
+- **A `git` call costs ~20 ms in this runtime before `git` does anything.** Measured on a
+  small repository: 25–36 ms run directly, 45–57 ms through the mod's `exec`. So the number
+  of processes matters more than the work each one does — four reads in a row was the whole
+  reason a refresh took 216–309 ms. Started together (`Promise.all`) the same four take
+  74–81 ms: 2.3–4.3×. `readGit()` and `readChanges()` both do this now.
+- **`rev-parse --show-toplevel --show-prefix --verify -q HEAD` is one call, and its exit
+  code lies.** On a repository with no commit it exits **1** but still prints the toplevel,
+  so a `code === 0` test reports "not a git repository" for a freshly `git init`'d folder.
+  Test the first line of stdout instead; the third line is HEAD, present only when there is
+  a commit. (A folder that is not a repository exits 128 with an empty first line.)
+- **`git diff HEAD` cannot go in that `Promise.all`.** On a repository with no commit it
+  fails with `fatal: bad revision 'HEAD'`, so it has to wait for the merged `rev-parse` to
+  say HEAD exists. `git status` has no such dependency and is safe to start immediately.
+- **`code.focus()` is silent when the Editor is not in the render tree yet, and it cannot
+  work at all while the window has no focus owner.** Closing a dialog overlay leaves the
+  window with *no* focused element — measured: `handle.is_focused()` stays false for seconds
+  afterwards. `handle.focus()` restores the panel, and only then can the editor take the
+  keyboard, **one frame later**: the two calls in the same tick did nothing. `focusEditorSoon`
+  does exactly that. And **never set `editing = true` optimistically**: it gates `key()`, so
+  a `true` the editor did not earn swallows every keystroke while nothing receives them.
 - **`blur()` is the oracle for "does it really have focus".** It clears `editing` only if
   the editor had the keyboard; a `true` after `blur()` proves the flag was a lie.
 - **Closing a mod copy cancels its pending calls.** A confirm dialog is a copy of the mod,

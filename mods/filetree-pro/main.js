@@ -1106,14 +1106,30 @@ export default class FileTree extends View {
   async readGit(ctx) {
     const g = (args) => exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
     const git = emptyGit();
-    const top = await g(["rev-parse", "--show-toplevel", "--show-prefix"]).catch(() => null);
-    if (top?.code === 0) {
-      const [dir, prefix = ""] = top.stdout.split("\n");
+    // Two calls at once, not one after another. `status` does not need the toplevel to run,
+    // and neither does the toplevel need `status`: the only thing between them is the order
+    // they used to be awaited in. Measured on a real repository through this mod's own
+    // `exec`: 189–323 ms serial against 74–81 ms together.
+    //
+    // The two `rev-parse`s merge into one call because they ask the same binary about the
+    // same repository. `--show-toplevel --show-prefix --verify -q HEAD` answers the first
+    // two in argument order and the resolved HEAD last, so line 0 is the toplevel, line 1
+    // the prefix, and a third line exists only when there is a commit. It exits non-zero
+    // when HEAD does not resolve *and still prints the toplevel* — measured on an empty
+    // repository — so the exit code cannot be the test; the presence of the third line is.
+    const [top, status] = await Promise.all([
+      g(["rev-parse", "--show-toplevel", "--show-prefix", "--verify", "-q", "HEAD"]).catch(() => null),
+      g(["status", "--porcelain=v1", "-z", "-b", "--no-renames", "--untracked-files=normal", "--ignored=traditional", "--", "."]).catch(() => null),
+    ]);
+    // A missing repository fails both, and `git` says so on the first line of neither — the
+    // toplevel is empty when it is not one, which is what `git.top` already meant.
+    if (top && top.stdout.trim()) {
+      const [dir, prefix = "", head = ""] = top.stdout.split("\n");
       git.top = dir.trim(); git.prefix = prefix.trim();
-      const status = await g(["status", "--porcelain=v1", "-z", "-b", "--no-renames", "--untracked-files=normal", "--ignored=traditional", "--", "."]);
-      if (status.code === 0) parseStatus(status.stdout, git);
-      const head = await g(["rev-parse", "--verify", "-q", "HEAD"]);
-      if (head.code === 0) {
+      if (status?.code === 0) parseStatus(status.stdout, git);
+      // `diff HEAD` has to wait for the answer above: on a repository with no commit it
+      // fails with `fatal: bad revision 'HEAD'`, so it cannot go out with the other two.
+      if (head.trim()) {
         const numstat = await g(["diff", "HEAD", "--numstat", "-z", "--no-renames", "--", "."]);
         if (numstat.code === 0) parseNumstat(numstat.stdout, git);
       }
@@ -1363,34 +1379,37 @@ export default class FileTree extends View {
     cx.spawn(async (cx) => {
       try {
         const g = (args) => exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
-        const top = await g(["rev-parse", "--show-toplevel", "--show-prefix"]).catch(() => null);
+        // Same shape as `readGit`, for the same reason: `status` and the merged `rev-parse`
+        // answer different questions and are started together. See `readGit` for why the
+        // merged call's exit code cannot be the test and its third line is.
+        const [top, status] = await Promise.all([
+          g(["rev-parse", "--show-toplevel", "--show-prefix", "--verify", "-q", "HEAD"]).catch(() => null),
+          g(["status", "--porcelain=v1", "-z", "-b", "--no-renames", "--untracked-files=all"]).catch(() => null),
+        ]);
         if (!this.current(ctx)) return;
-        if (top?.code !== 0) { this.chg = { ...emptyChg(), error: "Not a git repository" }; return; }
+        if (!top || !top.stdout.trim()) { this.chg = { ...emptyChg(), error: "Not a git repository" }; return; }
         // The prefix matters: `status` prints paths relative to the panel's folder and
         // `diff` relative to the repo root, so both are stripped to the panel's folder.
-        const [dir, prefix = ""] = top.stdout.split("\n");
+        const [dir, prefix = "", head = ""] = top.stdout.split("\n");
         const root = dir.trim();
-        // `-b` because `parseStatus()` fills `git.branch` from the `## branch` record, and
-        // that record only exists when `git status` is asked for it. Without the flag this
-        // read produced `branch: null`, and the summary row's "not read yet" placeholder
-        // (`…`) became a permanent state — the Changes view never named its branch.
-        const status = await g(["status", "--porcelain=v1", "-z", "-b", "--no-renames", "--untracked-files=all"]);
         if (!this.current(ctx)) return;
-        if (status.code !== 0) throw new Error((status.stderr || status.stdout).trim());
+        if (!status || status.code !== 0) throw new Error(((status?.stderr || status?.stdout) ?? "").trim());
         const git = emptyGit();
         git.top = root; git.prefix = prefix.trim();
         parseStatus(status.stdout, git);
-        const head = await g(["rev-parse", "--verify", "-q", "HEAD"]);
-        if (!this.current(ctx)) return;
-        if (head.code === 0) {
+        if (head.trim()) {
+          // `diff HEAD` waits for HEAD: on a repository with no commit it fails outright.
           const numstat = await g(["diff", "HEAD", "--numstat", "-z", "--no-renames"]);
           if (numstat.code === 0) parseNumstat(numstat.stdout, git);
         } else {
-          // No commit yet: staged and unstaged both count, as the stock panel does.
-          for (const args of [["diff", "--cached", "--numstat", "-z", "--no-renames"], ["diff", "--numstat", "-z", "--no-renames"]]) {
-            const r = await g(args);
-            if (r.code === 0) parseNumstat(r.stdout, git);
-          }
+          // No commit yet: staged and unstaged both count, as the stock panel does. These
+          // two are independent of each other, so they go out together.
+          const [cached, plain] = await Promise.all([
+            g(["diff", "--cached", "--numstat", "-z", "--no-renames"]),
+            g(["diff", "--numstat", "-z", "--no-renames"]),
+          ]);
+          if (cached.code === 0) parseNumstat(cached.stdout, git);
+          if (plain.code === 0) parseNumstat(plain.stdout, git);
         }
         if (!this.current(ctx)) return;
         // The Changes view reads from `this.git`: the same shape the tree uses, so the
@@ -1945,12 +1964,28 @@ export default class FileTree extends View {
   // `editing` is never set optimistically. It gates `key()`, so a true value the editor did
   // not earn swallows every keystroke while nothing receives them — the "new file opens but
   // typing does nothing" report (issue #1 follow-up).
-  focusEditorSoon(cx, tries = 25) {
+  focusEditorSoon(cx, tries = 15) {
     if (!this.code) return;
+    // Two steps, not one. Closing a dialog overlay leaves the *window* with no focus owner
+    // at all — measured: `handle.is_focused()` stayed false for as long as it was watched,
+    // and `code.focus()` in that state does nothing. `handle.focus()` puts the keyboard back
+    // on the panel; only then can the editor take it.
+    //
+    // They cannot share a tick. Called one after the other, the editor stayed unfocused and
+    // `editing` stayed false; with one frame between them it took on the first try. So the
+    // panel is restored now, and the editor is asked on the next frame.
+    //
+    // `editing` is never set here — only the editor's own `focus` event sets it. It gates
+    // `key()`, so a true value the editor did not earn swallows every keystroke while
+    // nothing receives them.
+    this.handle.focus();
     this.editing = false;
-    this.code.focus();
-    if (tries <= 0) return;
-    cx.timer.after(80, (cx) => { if (this.code && !this.editing) this.focusEditorSoon(cx, tries - 1); });
+    cx.timer.after(40, (cx) => {
+      if (!this.code) return;
+      this.code.focus();
+      if (tries <= 0) return;
+      cx.timer.after(80, (cx) => { if (this.code && !this.editing) this.focusEditorSoon(cx, tries - 1); });
+    });
   }
 
   // "e" (or the pencil button): put the keyboard in the editor. A Markdown file is

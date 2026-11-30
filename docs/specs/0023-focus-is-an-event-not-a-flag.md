@@ -36,7 +36,28 @@ not fired, try again. `focusEditorSoon(cx)` does that, and `revealCreated()`, `s
 `focusEditor` path and `edit()` all go through it.
 
 - `editing` is never set optimistically now. It is only ever set by the editor's event.
-- The retry is bounded (25 × 80 ms) so a file that cannot be focused does not loop.
+- The retry is bounded so a file that cannot be focused does not loop.
+
+### The real cause, found afterwards
+
+The retry above still failed on the first attempt, every time, and the reason is that
+closing a dialog overlay leaves the **window** with no focus owner at all. Measured with the
+panel's own focus handle, watching for 2.5 seconds after the overlay closed:
+
+| When | `handle.is_focused()` | `editing` |
+|---|---|---|
+| the overlay is open | false | false |
+| 0 → 2550 ms after it closes | **false** | false |
+
+`code.focus()` in that state does nothing. `handle.focus()` restores the panel — the very
+next probe read `true` — and the editor takes the keyboard only after that. But the two
+cannot share a tick: called one after the other, the editor stayed unfocused and `editing`
+stayed false; with one frame between them it worked on the first try.
+
+So `focusEditorSoon` is now: focus the panel, wait one frame, focus the editor, and retry
+the editor alone if its `focus` event has not fired. Verified on all three entry points —
+a newly created file, the pencil button, and a Markdown file reopened as source — each by
+calling `blur()` afterwards, which clears `editing` only when the editor really had it.
 
 ## 2. Closing the confirm overlay cancelled the delete
 
