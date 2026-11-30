@@ -360,24 +360,52 @@ const LANE_TONES = ["#0085d9", "#d9008f", "#00d90a", "#d98500", "#a300d9", "#ff0
 // from this row down to the next, each as {from, to, kind}.
 function buildGraph(commits) {
   const lanes = [];        // lane index -> sha it is waiting for (null: free)
+  // A colour belongs to a *branch*, not to a lane — Git Graph's rule, read from its
+  // `src/graph.ts`. `colours[lane]` is the colour index of the branch riding that lane;
+  // `available[c]` is the row where colour `c`'s branch ended, so a colour is handed out
+  // again as soon as it is free. Indexing the palette by lane instead (what this did) meant
+  // a repository with several short branches walked up the twelve tones and never reused
+  // one, and a branch that moved lane was redrawn in the new lane's colour.
+  const colours = [];      // lane -> colour index of the branch on it
+  const freedAt = [];      // colour index -> row where its branch ended
+  const inUse = [];        // colour index -> is a live branch wearing it
   const rows = [];
   const at = (sha) => lanes.indexOf(sha);
-  const claim = (sha) => {
+  // The lowest colour whose last branch ended strictly above this row. `>` and not `>=`:
+  // Git Graph's `getAvailableColour()` is `startAt > availableColours[i]`, so a colour
+  // freed on a row is not handed to a branch starting on that same row. That matters at a
+  // merge — the branch ending there and the second parent starting there are adjacent on
+  // screen, and giving them one colour made two branches read as a single line.
+  const freeColour = (row) => {
+    for (let i = 0; i < freedAt.length; i++) {
+      if (!inUse[i] && row > freedAt[i]) { inUse[i] = true; return i; }
+    }
+    freedAt.push(-1); inUse.push(true);
+    return freedAt.length - 1;
+  };
+  // A lane going away frees its branch's colour for the next branch to take.
+  const release = (lane, row) => {
+    const c = colours[lane];
+    if (c !== undefined) { inUse[c] = false; freedAt[c] = row; }
+    lanes[lane] = null;
+  };
+  const claim = (sha, row) => {
     let i = lanes.indexOf(null);
-    if (i < 0) { lanes.push(sha); return lanes.length - 1; }
+    if (i < 0) { lanes.push(sha); i = lanes.length - 1; }
     lanes[i] = sha;
+    colours[i] = freeColour(row);
     return i;
   };
-  for (const c of commits) {
+  for (const [row, c] of commits.entries()) {
     // What the previous row left waiting, before this row touches anything. `through` is
     // read from this snapshot, not from `lanes`: a lane claimed *by* this commit (a branch
     // tip, or a merge's second parent) has nothing above it, and drawing it from the row's
     // top put a stub above the dot — the line appeared to start out of nowhere.
-    const before = lanes.slice();
+    const before = lanes.slice(), coloursBefore = colours.slice();
     // The commit is on the lane that was waiting for it. A commit nothing waits for (the
     // tip, or a branch not in the log) takes the first free lane.
     let lane = at(c.sha);
-    if (lane < 0) lane = claim(c.sha);
+    if (lane < 0) lane = claim(c.sha, row);
     // Edges leaving this row, and the half-lines arriving at it.
     //
     // Git Graph's model, which is cleaner than a separate "through" pass: for every lane
@@ -391,33 +419,36 @@ function buildGraph(commits) {
       const waiting = before[j];
       if (waiting === null || waiting === undefined) continue;
       if (waiting === c.sha) {
-        // The colour is the *source* lane's, so a branch is one colour from tip to join.
-        edges.push({ from: j, to: lane, kind: "arrive" });
-        if (j !== lane) lanes[j] = null;
+        // The colour is the *source* branch's, so a branch is one colour from tip to join.
+        edges.push({ from: j, to: lane, kind: "arrive", colour: coloursBefore[j] });
+        if (j !== lane) release(j, row);
       }
     }
     const parents = c.parents ?? [];
     if (parents.length) {
+      // The first parent stays on this branch, so it keeps this colour.
       lanes[lane] = parents[0];
-      edges.push({ from: lane, to: lane, kind: "down" });
+      edges.push({ from: lane, to: lane, kind: "down", colour: colours[lane] });
       for (let i = 1; i < parents.length; i++) {
         const p = parents[i];
         let to = at(p);
-        if (to < 0) to = claim(p);
-        edges.push({ from: lane, to, kind: "merge" });
+        if (to < 0) to = claim(p, row);
+        edges.push({ from: lane, to, kind: "merge", colour: colours[to] });
       }
     } else {
-      // A root: nothing below it, so the lane frees after this row.
-      lanes[lane] = null;
+      // A root: nothing below it, so the lane and its colour free after this row.
+      release(lane, row);
     }
     // Which lanes are drawn top to bottom: the ones that were already waiting and are not
     // arriving here. Read from `before`, so a lane this row invented is not included.
     const through = [];
     for (let i = 0; i < before.length; i++) {
       const waiting = before[i];
-      if (waiting !== null && waiting !== undefined && waiting !== c.sha) through.push(i);
+      if (waiting !== null && waiting !== undefined && waiting !== c.sha) {
+        through.push({ lane: i, colour: coloursBefore[i] });
+      }
     }
-    rows.push({ lane, edges, through });
+    rows.push({ lane, colour: coloursBefore[lane] ?? colours[lane], edges, through });
   }
   return { rows, width: lanes.length };
 }
@@ -469,9 +500,10 @@ function refPills(refs) {
 const laneX = (lane) => lane * LANE_W + LANE_W;
 // The graph column's width: the leading offset, one pitch per lane, and a little air.
 const gwOf = (g) => (Math.max(1, g?.width ?? 1) + 1) * LANE_W + 4;
-// The colour for a lane. Lanes beyond the palette wrap, which is fine: they are far apart
-// by then. The tones are literals (Git Graph's), not theme keys, so no `t` is consulted.
-const laneColor = (t, lane) => LANE_TONES[lane % LANE_TONES.length];
+// The colour for a branch, from the index `buildGraph()` assigned it. Lanes beyond the
+// palette wrap, which is fine: they are far apart by then. The tones are literals (Git
+// Graph's), not theme keys, so no `t` is consulted.
+const toneOf = (colour) => LANE_TONES[(colour ?? 0) % LANE_TONES.length];
 
 // ── the Changes view ───────────────────────────────────────────────────────────────────
 // A file's two status letters, as git writes them: X is the index, Y the working tree.
@@ -2420,7 +2452,7 @@ export default class FileTree extends View {
     const g = this.chg.graph, row = r.at >= 0 ? g?.rows?.[r.at] : null;
     const gw = gwOf(g);
     const pills = c.refs?.length ? refPills(c.refs) : [];
-    const lane = laneColor(t, row?.lane ?? 0);
+    const lane = toneOf(row?.colour ?? 0);
     const merge = (c.parents?.length ?? 0) > 1;
     // "You are here": the row HEAD sits on is tinted in its own lane colour, so it reads
     // as part of the line rather than as a highlight from somewhere else. The pill alone
@@ -2484,8 +2516,8 @@ export default class FileTree extends View {
       }
       out.push(...halos, ...inks);
     };
-    // Lines through the row: each lane still waiting for something.
-    for (const lane of row.through) seg(laneX(lane), 0, ROW, laneColor(t, lane));
+    // Lines through the row: each lane still waiting for something, in its branch's colour.
+    for (const p of row.through) seg(laneX(p.lane), 0, ROW, toneOf(p.colour));
     // Edges leaving this row, and the half-lines arriving at it.
     //
     //   arrive  0 → mid   from the top of its lane into the dot. Same lane: a straight
@@ -2494,10 +2526,11 @@ export default class FileTree extends View {
     //   down    mid → ROW  the first parent continuing on this lane
     //   merge   mid → ROW  another parent taking a lane of its own
     //
-    // A converging branch keeps its own colour, so it is one colour from tip to join.
+    // Each edge carries the colour of the branch it belongs to — the branch ending, for an
+    // arrive; the branch starting, for a merge — so a branch is one colour from tip to join.
     for (const e of row.edges) {
       const x1 = laneX(e.from), x2 = laneX(e.to);
-      const color = laneColor(t, e.kind === "arrive" && e.from !== e.to ? e.from : e.to);
+      const color = toneOf(e.colour);
       const y0 = e.kind === "arrive" ? 0 : mid, y1 = e.kind === "arrive" ? mid : ROW;
       if (e.from === e.to) {
         seg(x1, y0, y1 - y0, color);
@@ -2511,7 +2544,7 @@ export default class FileTree extends View {
     // The node. A ring for HEAD with a 2px stroke and the panel showing through; otherwise
     // a filled dot with a 1px background-coloured halo, which is Git Graph's
     // `circle:not(.current) { stroke: background; stroke-width: 1; stroke-opacity: 0.75 }`.
-    const nx = laneX(row.lane), d = NODE_R * 2, color = laneColor(t, row.lane);
+    const nx = laneX(row.lane), d = NODE_R * 2, color = toneOf(row.colour);
     const dot = div().absolute().top(mid - NODE_R).left(nx - NODE_R).w(d).h(d).rounded(d);
     out.push(here
       ? dot.bg(t.background).border_2().border_color(color)
