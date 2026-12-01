@@ -1063,6 +1063,12 @@ export default class FileTree extends View {
     // run out; `draftTimer` is that timer, so typing again resets it instead of queueing a
     // second write. `conflict` holds the three-answer prompt's state: { rel, mine, theirs }.
     this.draftAt = null; this.draftTimer = null; this.conflict = null;
+    // Find in the open file (spec 0029). `findOpen` is whether the bar is drawn; `find` holds
+    // the query, its options, the matches and which one is current. The input states are
+    // retained so a re-render cannot lose a half-typed query.
+    this.findOpen = false; this.findReplace = false; this.findTyping = false;
+    this.find = { query: "", to: "", cs: false, word: false, regex: false, matches: [], at: -1, error: null, count: 0 };
+    this.findInput = null; this.replaceInput = null;
     // The Changes view's split: which section is folded, and how tall the diff was dragged.
     // The diff's height is a number of pixels the person set; 0 means "automatic", where the
     // list and the diff share what is left.
@@ -2051,6 +2057,10 @@ export default class FileTree extends View {
     this.fileRev = null;
     this.img = null;
     this.conflict = null;
+    // A find bar belongs to the file it was searching; opening another must not leave a
+    // query pointing at text that is gone.
+    this.findOpen = false; this.findReplace = false; this.findTyping = false;
+    this.find.matches = []; this.find.at = -1; this.find.error = null; this.find.count = 0;
   }
 
   // A close the person asked for, on a file with unsaved work: ask first, in the same
@@ -2800,6 +2810,24 @@ export default class FileTree extends View {
   key(e, cx) {
     const k = e.key, rows = this.rows(), cur = rows.find((r) => keyOf(r) === this.cursor);
     const ctrl = Boolean(e.modifiers?.control || e.modifiers?.platform);
+    // Find in the open file (spec 0029). `Ctrl+F` opens it, `Ctrl+Alt+F` also shows the
+    // replacement row, and a second `Ctrl+F` closes it. These are checked before anything
+    // else so the editor never sees the chord.
+    if (ctrl && k === "f" && this.code) {
+      const alt = Boolean(e.modifiers?.alt);
+      if (this.findOpen && !alt) this.closeFind(cx);
+      else this.openFind(cx, alt || this.findReplace);
+      cx.stop_propagation();
+      return;
+    }
+    // The find bar has the keyboard: Esc closes it and gives the text back. `findTyping`
+    // is the bar's own flag — `typing` belongs to the tree's search box and is false here,
+    // so reusing it would have made this branch unreachable.
+    if (this.findOpen && k === "escape" && this.findTyping) {
+      this.closeFind(cx);
+      cx.stop_propagation();
+      return;
+    }
     // Ctrl+S saves from the list or from the editor; the editor must not see it.
     if (ctrl && k === "s") { this.save(cx); cx.stop_propagation(); return; }
     // Cut / Copy / Paste. These are the desktop's shortcuts, so they must not reach the
@@ -3896,6 +3924,158 @@ export default class FileTree extends View {
         .when(kb !== null, (el) => el.child(div().flex_none().child(kb))));
   }
 
+  // ── find and replace in the open file (spec 0029) ────────────────────────────────────
+  // `Ctrl+F` opens the bar; `Ctrl+Alt+F` also shows the replacement row. The bar lives under
+  // the file header, the same place `file-editor` puts it.
+  openFind(cx, replace = false) {
+    if (!this.code) return;
+    this.findOpen = true;
+    if (replace) this.findReplace = true;
+    this.ensureFindInputs(cx);
+    this.search(cx, false);
+    this.findInput?.focus();
+    cx.notify();
+  }
+
+  closeFind(cx) {
+    this.findOpen = false; this.findReplace = false; this.findTyping = false;
+    this.find.error = null;
+    this.code?.focus();
+    cx.notify();
+  }
+
+  // The inputs are created once, on first use: `InputState.new` needs a live host call, so it
+  // cannot be built in `render`.
+  ensureFindInputs(cx) {
+    if (this.findInput) return;
+    this.findInput = InputState.new({ placeholder: "Find in file" });
+    this.replaceInput = InputState.new({ placeholder: "Replace with" });
+    this.findInput.on("change", (_e, cx) => { this.find.query = this.findInput.value(); this.search(cx, false); cx.notify(); });
+    this.findInput.on("focus", (_e, cx) => { this.findTyping = true; cx.notify(); });
+    this.findInput.on("blur", (_e, cx) => { this.findTyping = false; cx.notify(); });
+    this.findInput.on("submit", (_e, cx) => { this.step(1, cx); });
+    this.replaceInput.on("change", (_e, cx) => { this.find.to = this.replaceInput.value(); cx.notify(); });
+    this.replaceInput.on("focus", (_e, cx) => { this.findTyping = true; cx.notify(); });
+    this.replaceInput.on("blur", (_e, cx) => { this.findTyping = false; cx.notify(); });
+    this.replaceInput.on("submit", (_e, cx) => { this.replaceOne(cx); });
+  }
+
+  // Every match in the document's text, as `{start, end}`. A literal query is escaped unless
+  // regex is on, so `a.b` finds `a.b` and not `axb`. An invalid pattern is not a dialog: the
+  // count says `bad pattern` and the arrows do nothing, which is what every editor does.
+  search(cx, keep = true) {
+    const f = this.find, text = this.code?.value();
+    f.error = null; f.matches = []; f.count = 0;
+    if (!text || !f.query) { if (!keep) f.at = -1; cx.notify(); return; }
+    let re;
+    try {
+      const body = f.regex ? f.query : f.query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const word = f.word ? "\\b(?:%s)\\b".replace("%s", body) : body;
+      re = new RegExp(word, f.cs ? "g" : "gi");
+    } catch { f.error = "bad pattern"; f.at = -1; cx.notify(); return; }
+    // Capped: a one-letter query on a large file would build an array big enough to stall a
+    // frame, and nobody steps through 5000 matches.
+    const CAP = 5000;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (!m[0].length) { re.lastIndex++; continue; }
+      f.matches.push({ start: m.index, end: m.index + m[0].length });
+      if (f.matches.length >= CAP) { f.count = CAP; break; }
+    }
+    f.count = f.matches.length;
+    if (!f.matches.length) { f.at = -1; cx.notify(); return; }
+    // Keep the current match if it is still one of them, otherwise take the first at or after
+    // the cursor — which is what makes typing a query not jump to the top of the file.
+    const sel = keep ? this.code.selected_range() : null;
+    let at = sel ? f.matches.findIndex((x) => x.start >= sel.start) : 0;
+    if (at < 0) at = 0;
+    f.at = at;
+    this.selectMatch(cx, false);
+  }
+
+  // Selects match `at`. There is no way to scroll an `Editor` to a range — `EditorState` has
+  // no `reveal` and `ScrollHandle.scroll_to_item` works only on scroll areas and virtual
+  // lists — so the match is selected and the count says where it is. A match far down the
+  // file stays off screen until the person scrolls; that is stated in the spec rather than
+  // papered over.
+  selectMatch(cx, notify = true) {
+    const f = this.find, m = f.matches[f.at];
+    if (!m || !this.code) return;
+    this.code.set_selected_range({ start: m.start, end: m.end });
+    if (notify) cx.notify();
+  }
+
+  step(dir, cx) {
+    const f = this.find;
+    if (!f.matches.length) return;
+    f.at = (f.at + dir + f.matches.length) % f.matches.length;
+    this.selectMatch(cx);
+  }
+
+  // Replaces the current match and moves to the next, one undo step. `replace` is the editor's
+  // own, so it is one edit like typing and `change` fires — which `set_value` does not.
+  replaceOne(cx) {
+    const f = this.find, m = f.matches[f.at];
+    if (!m || !this.code) return;
+    this.code.set_selected_range({ start: m.start, end: m.end });
+    this.code.replace(f.to);
+    // The text moved, so the match list is stale: rebuild around the new cursor.
+    const after = m.start + f.to.length;
+    this.search(cx, false);
+    const next = f.matches.findIndex((x) => x.start >= after);
+    f.at = next < 0 ? 0 : next;
+    this.selectMatch(cx);
+  }
+
+  // Every match in one edit, so one `Ctrl+Z` undoes the lot. Rebuilt as a string and applied
+  // through `replace` over the whole text — `set_value` would raise no `change` event, so
+  // `dirty` would stay false and no draft would be written (measured; see RECIPE).
+  replaceAll(cx) {
+    const f = this.find, text = this.code?.value();
+    if (!text || !f.matches.length) return;
+    let out = "", from = 0;
+    for (const m of f.matches) { out += text.slice(from, m.start) + f.to; from = m.end; }
+    out += text.slice(from);
+    this.code.set_selected_range({ start: 0, end: text.length });
+    this.code.replace(out);
+    this.search(cx, false);
+    cx.notify();
+  }
+
+  // One row: the query, the count, the toggles, the arrows. `Ctrl+F` again closes it; `Esc`
+  // closes it and puts the keyboard back in the text.
+  findBar(t, R) {
+    const f = this.find;
+    const toggle = (id, label, on, tip, act) => h_flex().id(id).h(20).px(5).items_center().rounded(4).cursor_pointer().text_size(11)
+      .when(on, (el) => el.bg(alpha(t.accent, 0.22)).text_color(t.foreground))
+      .when(!on, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .tooltip(tip).on_click((_e, cx) => { act(); this.search(cx, false); cx.notify(); }).child(label);
+    const arrow = (id, label, tip, act) => h_flex().id(id).h(20).w(20).items_center().justify_center().rounded(4).cursor_pointer().text_size(11)
+      .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
+      .on_click((_e, cx) => { act(cx); cx.stop_propagation(); }).child(label);
+    const shown = f.error ?? (f.count ? `${f.at + 1} / ${f.count}${f.count >= 5000 ? "+" : ""}` : f.query ? "no matches" : "");
+    return v_flex().id("ft-find").flex_none().gap(2).px(6).py(4).bg(t.chrome).border_b(1).border_color(t.border)
+      .child(h_flex().h(26).gap(4).items_center()
+        .child(h_flex().flex_1().min_w(0).h(24).px(6).gap(4).items_center().rounded(R).bg(t.background).border_1().border_color(f.error ? t.ansi1 : t.input ?? t.border).cursor_text()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(Input.new(this.findInput).flex_1().h_full().text_size(12).text_color(t.foreground))
+          .child(div().flex_none().text_size(10.5).text_color(f.error ? t.ansi1 : t.dim).child(shown)))
+        .child(toggle("ft-find-cs", "Aa", f.cs, "Match case", () => { f.cs = !f.cs; }))
+        .child(toggle("ft-find-word", "ab", f.word, "Whole word", () => { f.word = !f.word; }))
+        .child(toggle("ft-find-re", ".*", f.regex, "Regular expression", () => { f.regex = !f.regex; }))
+        .child(arrow("ft-find-prev", "↑", "Previous match (Shift+Enter)", (cx) => this.step(-1, cx)))
+        .child(arrow("ft-find-next", "↓", "Next match (Enter)", (cx) => this.step(1, cx)))
+        .child(arrow("ft-find-close", "×", "Close (Esc)", (cx) => this.closeFind(cx))))
+      .when(this.findReplace, (el) => el.child(h_flex().h(26).gap(4).items_center()
+        .child(h_flex().flex_1().min_w(0).h(24).px(6).items_center().rounded(R).bg(t.background).border_1().border_color(t.input ?? t.border).cursor_text()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(Input.new(this.replaceInput).flex_1().h_full().text_size(12).text_color(t.foreground)))
+        .child(h_flex().id("ft-find-one").h(22).px(8).items_center().rounded(4).cursor_pointer().text_size(11)
+          .text_color(t.foreground).hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.replaceOne(cx); cx.stop_propagation(); }).child("Replace"))
+        .child(h_flex().id("ft-find-all").h(22).px(8).items_center().rounded(4).cursor_pointer().text_size(11)
+          .text_color(t.foreground).hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.replaceAll(cx); cx.stop_propagation(); }).child("All"))));
+  }
+
   renderConfirm(cx) {
     const t = theme(), R = frameLook().radius, d = this.cfd;
     const button = (id, text, primary, act) => h_flex().id(id).h(32).px(14).items_center().rounded(8).border_1()
@@ -4177,7 +4357,9 @@ export default class FileTree extends View {
       .child(header);
 
     if (this.file) {
-      return root.child(this.code ? Editor.new(this.code).flex_1().min_h(0)
+      return root
+        .when(this.findOpen, (el) => el.child(this.findBar(t, R)))
+        .child(this.code ? Editor.new(this.code).flex_1().min_h(0)
         : this.img ? this.imagePane(this.img, t)
         : this.md !== null ? div().id("ft-md").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).child(TextView.markdown("ft-md-text", this.md).selectable(true))
         : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…"));

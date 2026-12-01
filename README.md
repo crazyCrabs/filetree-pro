@@ -53,6 +53,7 @@ open at once — they read the same folder and the same repository.
 | Markdown | rendered | rendered, **`Source`** button for its text |
 | Unsaved work | lost when the panel closes | **kept as a draft**, restored on reopen |
 | Images | "no text preview" | **drawn in the pane**, with size and path |
+| Find in a file | — | `Ctrl+F`, with case / whole word / regex, and replace |
 | Delete | — | `d`, **to the Recycle Bin** |
 | Select several | — | `Ctrl`/`Shift`+click, `Ctrl+A` |
 | Git view | a status line | **Changes tab**: groups, per-file diff, stage / unstage / discard / commit, history |
@@ -114,6 +115,7 @@ While a file is open:
 |---|---|
 | `e` / `✎` | take the keyboard (Markdown opens as source first) |
 | `Ctrl+S` | save |
+| `Ctrl+F` | find in this file; `Ctrl+Alt+F` also replaces |
 | `Esc` | leave the editor; with unsaved changes, asks Save / Discard / Cancel |
 | `r` / `↺` | reload from disk |
 | `o` / `↗` | open in the default app |

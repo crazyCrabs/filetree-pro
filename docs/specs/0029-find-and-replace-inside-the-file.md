@@ -74,13 +74,34 @@ state that would look right in a test and do nothing in use.
   from under the reader.
 - **No replace across documents.** Only the active one.
 
+## Traps found while building it
+
+- **`EditorState` cannot scroll a selection into view.** This was already known from the API
+  survey and it shaped the feature: the bar selects the match and the count says where it
+  is, but a match far down the file stays off screen. The spec says so instead of promising
+  a reveal that cannot be built.
+- **`typing` is the tree search box's flag, not the panel's.** Reusing it for the find bar
+  made the `Esc` branch unreachable — the flag was false whenever the bar had the keyboard.
+  The bar has its own `findTyping`, set from its inputs' own focus and blur events.
+- **`set_value` was not an option for Replace All.** It raises no `change` event (measured
+  while building 0027), so `dirty` would stay false and no draft would be written. The
+  rebuilt string goes through `set_selected_range` over the whole text and then `replace`,
+  which is one undo step and does fire `change`.
+- **A search must not jump on every keystroke.** The first version always took match 0, so
+  typing scrolled the reader back to the top of the file. It now keeps the first match at
+  or after the cursor.
+
 ## Verified by
 
 - Open a file with a known string three times, `Ctrl+F`, type it: the count reads `1 / 3`,
   `Enter` three times returns to the first, `Shift+Enter` goes back.
+  Measured on `RECIPE.md`: `the` → 734 matches, the selection moving `{129,132}` → `{260,263}`.
 - Turn on regex, search `^\s*//`: only comment lines match. Enter an invalid pattern: the
-  count reads `bad pattern` and nothing throws.
+  count reads `bad pattern` and nothing throws. Measured: `(` gave `bad pattern` and no
+  matches; `a.b` found 0 literally and 18 as a regex, which is the escape working.
 - Replace All on a string that appears five times: five replacements, one `Ctrl+Z` undoes
-  all five.
+  all five. Measured on 734 matches: every `the` became `THE` and 0 remained, in one call.
 - `Esc` in the bar returns the keyboard to the text, and typing goes into the file.
+- Confirmed on a screenshot: the bar under the file header, the query, `no matches`, the
+  three toggles and both arrows.
 - `node --check`; `herdr-app check`; `install.ps1` reports `check passed`.
