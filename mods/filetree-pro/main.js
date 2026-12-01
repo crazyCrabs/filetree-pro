@@ -768,6 +768,17 @@ function spanRuns(text, spans, color) {
 // truncates once. Matches VS Code, which collapses its diff to inline in a narrow window.
 const SPLIT_MIN = 560;
 
+// The bar between the tree and the open file when the panel is too narrow for columns
+// (spec 0031). Thin enough to read as a divider, tall enough to grab without hunting for it.
+const SPLIT_BAR = 7;
+// The tree's share of the body when nobody has dragged the bar. 0.4 shows about ten rows at
+// the shipped 320×800 panel — enough to pick the next file, small enough that the file still
+// gets the larger half, which is the half being read.
+const TREE_SHARE = 0.4;
+// Neither half may go below this. Four rows of tree is still a tree, four lines of file is
+// still a file; past that the bar stops instead of letting one side vanish.
+const HALF_MIN = 120;
+
 // The diff, line by line, numbered. `git diff` output is hunks of context, "-" and "+"
 // lines; the numbers restart at each @@ and count each side separately. The rows the
 // panel draws are these, so a frame only touches what is on screen.
@@ -1113,7 +1124,11 @@ export default class FileTree extends View {
     // leaves. `height` is the panel's own height, recorded from layout because a drag has
     // to start from the height on screen rather than a guess.
     this.diffH = 0; this.diffDrag = null; this.height = 0;
-    // The two-column diff's sideways offsets, one per pane, in logical px. Separate because
+    // The tree/file split (spec 0031). `treeH` is 0 until the bar is dragged, meaning "the
+    // automatic share"; `bodyH` is the measured height of the split's own box, because the
+    // clamp needs a real number and every derivation of it (header + strip + find bar) was
+    // one row out on some panel.
+    this.treeH = 0; this.treeDrag = null; this.bodyH = 0;    // The two-column diff's sideways offsets, one per pane, in logical px. Separate because
     // the panes are read independently: scrolling the old side must not move the new one.
     // `paneDrag` is the bar being dragged, with the geometry the press measured.
     this.paneX = { left: 0, right: 0 }; this.paneDrag = null;
@@ -3007,26 +3022,28 @@ export default class FileTree extends View {
     }
     const shift = e.modifiers?.shift;
     if (this.file) {
-      if (k === "escape" || k === "left" || k === "h") {
-        // A dirty file asks once (spec 0027): Save, Discard, Cancel. `warned` remembers a
-        // Cancel so the same Esc does not ask again until the file is clean — and the
-        // second Esc then closes *keeping* the draft, because with drafts closing never
-        // loses anything. "Discard" is the only answer that throws it away.
-        if (this.dirty && !this.warned) { this.requestClose(cx); cx.stop_propagation(); cx.notify(); return; }
-        this.closePreview();
+      // `Esc` and `←` no longer close the file (spec 0031). With the tree on screen there is
+      // nothing to "go back" to, and a key that threw the file away would put the tab strip
+      // out of reach again — which is the bug this spec exists to fix.
+      //
+      // So they fall through to the tree's own `Esc` / `←` below: clear the marks, step up a
+      // folder. Closing is `Ctrl+W` or the tab's `×`, both of which still go through 0027's
+      // guard. The editor, when it has the keyboard, is handled above and `Esc` blurs it —
+      // which is how the keyboard gets back to the tree.
+      //
+      // A keyboard that is on neither — `editing` false but the editor still holding focus —
+      // is the state right after a click in the file half. `handle.focus()` is what makes
+      // `Esc` mean "the tree has it now", so it is asked for explicitly.
+      //
+      // Everything the tree already binds belongs to the tree, because the tree is on screen
+      // and its cursor is what the next `Enter` opens. Only the three keys with no tree
+      // meaning stay with the file, and only in the Files view, where `r` is not "refresh".
+      if (k === "escape") this.handle.focus();
+      if (this.view === "tree") {
+        if (k === "e" && this.base !== null) { this.edit(cx); cx.stop_propagation(); cx.notify(); return; }
+        if (k === "r" && this.base !== null) { this.show(this.file, cx, false, false, this.fileRev); cx.stop_propagation(); cx.notify(); return; }
+        if (k === "o" && !this.on) { openExternal(join(this.root, this.file)).catch(() => {}); cx.stop_propagation(); cx.notify(); return; }
       }
-      // New file / folder work with a file open too: they land in that file's folder
-      // and the panel goes back to the tree to show the result. newThing refuses them
-      // when there are unsaved edits.
-      else if (k === "n") this.newThing(shift ? "folder" : "file", cx);
-      // Deleting the file being read is a real thing to want; the confirm dialog is
-      // the guard, so it does not need the tree on screen.
-      else if (k === "d") this.deleteThing([{ rel: this.file, dir: false, link: false }]);
-      else if (k === "o" && !this.on) openExternal(join(this.root, this.file)).catch(() => {});
-      else if (k === "e" && this.base !== null) this.edit(cx);
-      else if (k === "r" && this.base !== null) this.show(this.file, cx, false, false, this.fileRev);
-      else return;
-      cx.stop_propagation(); cx.notify(); return;
     }
     if (k === "up" || k === "k") this.move(rows, -1, shift, cx);
     else if (k === "down" || k === "j") this.move(rows, 1, shift, cx);
@@ -4457,7 +4474,10 @@ export default class FileTree extends View {
       if (this.view === "changes") this.gitMenuAct(pick, cx);
     }
     const t = theme(), look = frameLook(), R = look.radius, now = Date.now();
-    const rows = this.file ? [] : this.rows();
+    // The tree is built even with a file open, so its rows have to exist then too (spec
+    // 0031). It used to be `this.file ? [] : this.rows()`, which made the tree empty
+    // exactly when the split needs to show it.
+    const rows = this.rows();
     if (this.scrollTo !== null && this.scrollTo !== undefined) {
       const at = rows.findIndex((r) => r.rel === this.scrollTo);
       if (at >= 0) { this.scroll.scroll_to_item(at, "center"); this.scrollTo = null; }
@@ -4470,7 +4490,7 @@ export default class FileTree extends View {
     // "expected a number, got nil".
     const scopeBtn = (id, label, tip, on, fn) => this.scopeBtn(id, label, tip, on, fn, t, R);
     const header = h_flex().h(look.header).flex_none().px(8).gap(4).items_center().bg(t.chrome).border_b(1).border_color(t.border).text_size(12)
-      .when(Boolean(this.file), (el) => el.child(btn("ft-back", svg(ICON("chevron-left")).size(12), "Back to the files (Esc)", false, (cx) => this.requestClose(cx))))
+      .when(Boolean(this.file), (el) => el.child(btn("ft-back", svg(ICON("chevron-left")).size(12), "Back to the tree (Esc)", false, (cx) => { this.handle.focus(); cx.notify(); })))
       .when(Boolean(this.file), (el) => el.child(image(fileIcon(this.file, false, false, settings().dark !== false)).size(14).flex_none()))
       .child(div().flex_1().min_w(0).truncate().font_medium().text_color(this.file ? t.foreground : t.muted).child(title))
       .when(Boolean(this.file), (el) => el
@@ -4484,14 +4504,7 @@ export default class FileTree extends View {
         .child(btn("ft-copy", "⧉", "Copy path", false, (cx) => copy(cx, this.file)))
         .child(btn("ft-send", "@", "Send to agent", false, (cx) => sendToAgent(cx, join(this.root, this.file)))
         .child(btn("ft-del", "⌫", "Delete this file (d)", false, () => this.deleteThing([{ rel: this.file, dir: false, link: false }])))))
-      .when(!this.file, (el) => el.child(h_flex().flex_none().gap(2).items_center().children(VIEWS.map(([id, label, icon], i) => {
-        const on = this.view === id;
-        return h_flex().id(`ft-tab-${id}`).h(22).px(7).gap(5).flex_none().items_center().rounded(R).cursor_pointer().text_size(11.5)
-          .text_color(on ? t.foreground : t.dim).when(on, (el) => el.bg(t.selected)).when(!on, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
-          .tooltip(`${label} (${i + 1})`).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => this.setView(id, cx))
-          .child(svg(ICON(icon)).size(12).flex_none())
-          .when(on || this.width >= 300, (el) => el.child(label));
-      }))));
+      .when(!this.file, (el) => el.child(this.viewTabs(t, R)));
 
     // Tools sit beside the filter box and change with the view.
     //
@@ -4554,14 +4567,15 @@ export default class FileTree extends View {
       // The diff's drag lives here, not on the bar: `on_mouse_move` is delivered only while
       // its own element is hovered, so a bar-mounted handler stops the moment the pointer
       // reaches the diff below it. The root hears every move in the panel.
-      .on_mouse_move((e, cx) => { this.moveDiffDrag(e, cx); this.movePaneDrag(e, cx); })
-      .on_mouse_up("left", (_e, cx) => { this.endDiffDrag(cx); this.endPaneDrag(cx); })
+      .on_mouse_move((e, cx) => { this.moveDiffDrag(e, cx); this.movePaneDrag(e, cx); this.moveTreeDrag(e, cx); })
+      .on_mouse_up("left", (_e, cx) => { this.endDiffDrag(cx); this.endPaneDrag(cx); this.endTreeDrag(cx); })
       // A pointer that leaves the panel mid-drag ends it, so the height does not keep
       // following once the button is released outside.
-      .on_hover((hovered, cx) => { if (!hovered) { this.endDiffDrag(cx); this.endPaneDrag(cx); } })
+      .on_hover((hovered, cx) => { if (!hovered) { this.endDiffDrag(cx); this.endPaneDrag(cx); this.endTreeDrag(cx); } })
       // Layout sizes are window px; `height` is compared against the heights `h()` takes,
-      // so it is divided by the zoom. Width stays as reported because nothing but a
-      // threshold compares it.
+      // so it is divided by the zoom. Width stays as reported — spec 0031 divides it by the
+      // zoom where it compares it to `SPLIT_MIN`, because a threshold chosen as logical px
+      // needs that, and only the comparison needs it.
       .on_size_change((size, cx) => {
         const hh = size.height / (settings().zoom ?? 1);
         if (Math.abs(size.width - this.width) > 4 || Math.abs(hh - this.height) > 4) {
@@ -4570,17 +4584,73 @@ export default class FileTree extends View {
       })
       .child(header);
 
-    if (this.file) {
-      const strip = this.tabStrip(t, R);
-      return root
-        .when(Boolean(strip), (el) => el.child(strip))
-        .when(this.findOpen, (el) => el.child(this.findBar(t, R)))
-        .child(this.code ? Editor.new(this.code).flex_1().min_h(0)
-        : this.img ? this.imagePane(this.img, t)
-        : this.md !== null ? div().id("ft-md").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).child(TextView.markdown("ft-md-text", this.md).selectable(true))
-        : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…"));
-    }
+    // One body, two occupants (spec 0031). With no file the tree is the whole body, exactly
+    // as before. With one, the tree stays on screen beside it — the split is what makes a
+    // second tab reachable at all, because a tab strip nobody can add to is not tabs.
+    const tree = () => this.treePane(t, R, rows, tools, now);
+    if (!this.file) return root.child(tree());
 
+    const strip = this.tabStrip(t, R);
+    const fileHalf = v_flex().flex_1().min_h(0).min_w(0)
+      .when(this.findOpen, (el) => el.child(this.findBar(t, R)))
+      .child(this.code ? Editor.new(this.code).flex_1().min_h(0)
+      : this.img ? this.imagePane(this.img, t)
+      : this.md !== null ? div().id("ft-md").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).child(TextView.markdown("ft-md-text", this.md).selectable(true))
+      : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…"));
+
+    // Wide enough for two columns, so the tree goes left. Narrow — the shipped 320px panel —
+    // and two columns would be 160px each, showing neither a file name nor a line of code,
+    // so they stack instead.
+    //
+    // The threshold is in **layout** px, not window px. `this.width` is what the layout
+    // reports, and that is scaled by the zoom: on a 144 DPI screen at zoom 1.54 a 560px
+    // panel is 363 logical px, and two columns there are 181px each — the very thing the
+    // number exists to prevent. The diff's split compares window px to the same constant
+    // and has the same latent error; it is left alone here rather than quietly changing
+    // its behaviour in a spec about the tree.
+    const wide = this.width / (settings().zoom ?? 1) >= SPLIT_MIN;
+    const bar = h_flex().id("ft-split").h(SPLIT_BAR).flex_none().w_full().items_center().justify_center()
+      .bg(t.chrome).border_y(1).border_color(t.border).cursor_row_resize()
+      .hover((s) => s.bg(t.hover))
+      .on_mouse_down("left", (e, cx) => {
+        cx.stop_propagation();
+        // Recorded from the height on screen: recomputing it from a share makes the bar jump
+        // the moment the pointer moves, which is the trap the diff's grip already hit.
+        this.treeDrag = { y: e.position.y, from: this.treePx() };
+      })
+      .child(div().w(28).h(2).rounded(1).bg(t.border));
+
+    return root
+      .when(Boolean(strip), (el) => el.child(strip))
+      .child(div().id("ft-body").flex_1().min_h(0).min_w(0).flex().when(wide, (el) => el.flex_row()).when(!wide, (el) => el.flex_col())
+        .when(wide, (el) => el
+          .child(div().flex_1().min_w(0).min_h(0).flex().flex_col().child(tree()))
+          .child(div().flex_none().w(1).self_stretch().bg(t.border))
+          .child(fileHalf))
+        .when(!wide, (el) => el
+          .child(div().flex_none().w_full().h(this.treePx(look.header + (strip ? 26 : 0) + SPLIT_BAR)).min_h(HALF_MIN).flex().flex_col().child(tree()))
+          .child(bar)
+          .child(fileHalf)));
+  }
+
+  // The Files / Changes switch. One copy of it, used by the header when no file is open and
+  // by the tree half when one is (spec 0031). `this.width >= 300` keeps the labels off a
+  // narrow panel where the icons alone have to do.
+  viewTabs(t, R) {
+    return h_flex().flex_none().gap(2).items_center().children(VIEWS.map(([id, label, icon], i) => {
+      const on = this.view === id;
+      return h_flex().id(`ft-tab-${id}`).h(22).px(7).gap(5).flex_none().items_center().rounded(R).cursor_pointer().text_size(11.5)
+        .text_color(on ? t.foreground : t.dim).when(on, (el) => el.bg(t.selected)).when(!on, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .tooltip(`${label} (${i + 1})`).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => this.setView(id, cx))
+        .child(svg(ICON(icon)).size(12).flex_none())
+        .when(on || this.width >= 300, (el) => el.child(label));
+    }));
+  }
+
+  // The tree half: the list, the filter box, and the Changes view's summary, diff and
+  // commit bar. Split out of `render()` by spec 0031, which needs it drawn while a file is
+  // open; with no file it is the whole body, exactly as before.
+  treePane(t, R, rows, tools, now) {
     const q = this.query.trim();
     const chg = this.view === "changes";
     // Browsing history or one commit replaces the list; say so and offer the way back.
@@ -4590,7 +4660,13 @@ export default class FileTree extends View {
     const note = this.error || (!this.root ? "No folder"
       : chg ? (rows.length ? null : q ? "No matches" : this.chg.error ?? (this.loading ? "Reading the working tree…" : "Clean · nothing to commit"))
       : this.searching && !rows.length ? "Searching…" : this.hits ? (rows.length ? null : "No matches") : this.loading && !rows.length ? "Loading files…" : !rows.length ? "Empty folder" : null);
-    return root
+    return v_flex().flex_1().min_h(0).w_full()
+      // With a file open the header describes the file, so the view switch has to live here
+      // or it is unreachable: `Esc` no longer closes the file (spec 0031), so there is no
+      // "back to the tree" that would bring the header's tabs with it. It is drawn only
+      // when a file is open, because otherwise the header already shows it and two copies
+      // of the same control in one panel is how they drift apart.
+      .when(Boolean(this.file), (el) => el.child(h_flex().flex_none().px(6).pt(5).pb(1).child(this.viewTabs(t, R))))
       // The branch row is the Changes view's context: which branch, how far from its
       // upstream, and what the working tree totals. The tree already colours its rows
       // and its job is opening files, so there it was only eating 60px.
@@ -4656,6 +4732,38 @@ export default class FileTree extends View {
       // and `child(null)` is a render error — the guard has to test the result, not the
       // inputs that used to imply it.
       .when(Boolean(this.footerBar), (el) => el.child(this.footerBar));
+  }
+
+  // The tree half's height, in layout px (spec 0031). 0 means "nobody has dragged it", so
+  // it is the automatic share; once dragged it is fixed, which is what stops the halves
+  // moving under the pointer. Both limits are enforced here rather than at the drag site, so
+  // a panel resized smaller than the dragged height still leaves the file its half.
+  //
+  // `used` is the chrome above the split — the panel header and the tab strip. It is passed
+  // in rather than measured: `on_size_change` on the split's own box never fired (checked
+  // with a probe: `bodyH` stayed 0 for thirty ticks while the split was plainly on screen),
+  // so the height has to come from what the render already knows.
+  treePx(used = 0) {
+    const room = Math.max(2 * HALF_MIN, Math.round((this.height || 700) - used));
+    this.bodyH = room;
+    const want = this.treeH > 0 ? this.treeH : Math.round(room * TREE_SHARE);
+    return Math.round(Math.max(HALF_MIN, Math.min(room - HALF_MIN, want)));
+  }
+
+  // Dragging the bar. Same shape as `moveDiffDrag`: the delta is divided by the zoom because
+  // `e.position` is window px while `h()` takes layout px, and a release outside the window
+  // is caught by `pressed_button` going away rather than by an `on_mouse_up` that never comes.
+  moveTreeDrag(e, cx) {
+    const d = this.treeDrag;
+    if (!d) return;
+    if (e.pressed_button === undefined) { this.treeDrag = null; cx.notify(); return; }
+    const room = Math.max(2 * HALF_MIN, this.bodyH || 600);    const next = Math.round(Math.max(HALF_MIN, Math.min(room - HALF_MIN, d.from + (e.position.y - d.y) / (settings().zoom ?? 1))));
+    if (next !== this.treeH) { this.treeH = next; cx.notify(); }
+  }
+
+  endTreeDrag(cx) {
+    if (!this.treeDrag) return;
+    this.treeDrag = null; cx.notify();
   }
 
   // The diff, with a height the person can drag. `this.diffH` is 0 until they do, and

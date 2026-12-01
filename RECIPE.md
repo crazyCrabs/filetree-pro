@@ -554,6 +554,18 @@ its own `config.json`. No network.
   specific section is the one that wins. A branch for them in `key()` is dead code that
   looks alive — written once, then found by checking `keys.json` rather than by testing,
   because no key can be injected here. Step a list with on-screen buttons instead.
+- **`on_size_change` on a plain `div()` does not fire.** Measuring a layout box that way
+  looks right and silently does nothing: a probe logged the value for thirty ticks and it
+  stayed 0 while the box was plainly on screen. The panel root's own `on_size_change`
+  works. Anywhere else, derive the height from `this.height` and the chrome you already
+  know, and write it back to a field so the drag and the layout agree.
+- **`this.width` is window px; a threshold chosen as logical px needs `/ zoom`.** The
+  layout reports the panel scaled by the zoom, so `this.width >= 560` at zoom 1.54 splits
+  at 363 logical px — two 181 px columns, which is what the number was picked to avoid.
+  Divide before comparing.
+- **`children()` takes an array, not one element.** Passing a single element throws
+  `value is not iterable` at render, which the panel reports as "This view could not be
+  re-rendered". `child()` is the one-element form.
 - **The editor takes the keyboard only on focus.** A key handler that always treats
   letters as tree commands will steal `j`/`k` from the editor; check `this.editing`.
 - **`on_click` hands the handler `(event, cx)`, not `(cx)`.** Writing

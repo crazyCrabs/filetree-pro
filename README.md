@@ -55,6 +55,7 @@ open at once — they read the same folder and the same repository.
 | Images | "no text preview" | **drawn in the pane**, with size and path |
 | Find in a file | — | `Ctrl+F`, with case / whole word / regex, and replace |
 | Several files open | one at a time | **tabs**, with pinning and `Ctrl+W` |
+| Tree while a file is open | the tree is replaced | **both on screen**: side by side when the panel is wide, tree above the file when it is narrow |
 | Delete | — | `d`, **to the Recycle Bin** |
 | Select several | — | `Ctrl`/`Shift`+click, `Ctrl+A` |
 | Git view | a status line | **Changes tab**: groups, per-file diff, stage / unstage / discard / commit, history |
@@ -110,6 +111,16 @@ Without it the tree still works; rows just show blank icons.
 
 ## Keys
 
+The tree and the open file are **on screen at once**. When the panel is at least 560 px
+wide they sit side by side; below that — including the shipped 320 px panel — the tree is
+on top and the file below, with a bar between them you can drag. Either half keeps at least
+120 px, so neither can be dragged away.
+
+That is what makes a second tab reachable: the tree stays clickable while a file is open, so
+a second double-click adds a second tab instead of replacing the first. `Esc` and `←` put
+the keyboard back on the tree rather than closing the file; closing is `Ctrl+W` or the tab's
+`×`.
+
 While a file is open:
 
 | Key | What |
@@ -119,7 +130,7 @@ While a file is open:
 | `Ctrl+F` | find in this file; `Ctrl+Alt+F` also replaces |
 | `Ctrl+W` | close this tab; a dirty one asks Save / Discard / Cancel |
 | tab strip `‹` `›` | previous / next tab; clicking a tab switches to it |
-| `Esc` | leave the editor; with unsaved changes, asks Save / Discard / Cancel |
+| `Esc` | leave the editor and put the keyboard back on the tree — the file stays open |
 | `r` / `↺` | reload from disk |
 | `o` / `↗` | open in the default app |
 | `n` / `Shift+n` / `+` | new file / new folder, beside the open file |
@@ -332,8 +343,8 @@ creates both directories and the file in one step.
 - A **folder** selected in the tree is where the new thing goes; a **file** (or
   nothing) puts it beside, in that file's folder.
 - **With a file open in the editor**, the new thing goes in that file's folder and
-  the panel returns to the tree to show it. `n`, `Shift+n` and the header's `+` all
-  work there, so you don't have to `Esc` out first. Unsaved edits are kept as a draft
+  the tree shows it. `n`, `Shift+n` and the header's `+` all work there, so you don't have
+  to leave the file first. Unsaved edits are kept as a draft
   when the file closes, so creating something never asks you to save first.
 - A new file opens in the editor with the caret in it, ready to type — no extra click on
   the pencil. The editor is given the keyboard by the same task that opened the file,
