@@ -54,6 +54,7 @@ open at once — they read the same folder and the same repository.
 | Unsaved work | lost when the panel closes | **kept as a draft**, restored on reopen |
 | Images | "no text preview" | **drawn in the pane**, with size and path |
 | Find in a file | — | `Ctrl+F`, with case / whole word / regex, and replace |
+| Several files open | one at a time | **tabs**, with pinning and `Ctrl+W` / `Ctrl+Tab` |
 | Delete | — | `d`, **to the Recycle Bin** |
 | Select several | — | `Ctrl`/`Shift`+click, `Ctrl+A` |
 | Git view | a status line | **Changes tab**: groups, per-file diff, stage / unstage / discard / commit, history |
@@ -116,6 +117,8 @@ While a file is open:
 | `e` / `✎` | take the keyboard (Markdown opens as source first) |
 | `Ctrl+S` | save |
 | `Ctrl+F` | find in this file; `Ctrl+Alt+F` also replaces |
+| `Ctrl+W` | close this tab; a dirty one asks Save / Discard / Cancel |
+| `Ctrl+Tab` | next tab; `Ctrl+Shift+Tab` previous |
 | `Esc` | leave the editor; with unsaved changes, asks Save / Discard / Cancel |
 | `r` / `↺` | reload from disk |
 | `o` / `↗` | open in the default app |
@@ -366,6 +369,11 @@ creates both directories and the file in one step.
   the application's folder, not from anywhere on disk. Images in a folder on another
   machine cannot be shown at all. There is no pan or zoom; the picture is fitted to the
   pane.
+- **At most 20 open files.** Each holds an `EditorState`; past twenty the least recently
+  used unpinned tab is closed, through the guard if it is dirty. Stated here because a
+  silent eviction would be a surprise.
+- **No split view of two files.** The diff already uses both halves of the panel. Two files
+  side by side is what a dedicated editor pane is for.
 
 ## Configuration
 

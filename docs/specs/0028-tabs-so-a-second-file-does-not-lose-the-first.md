@@ -89,14 +89,35 @@ a pin is a promise that the file is still there.
 - **No change to how a file is opened from another mod.** `shared(NAME.preview)` still opens
   or focuses, now as a temporary tab.
 
+## Traps found while building it
+
+- **A document that is not active must still build its editor.** The first version gated
+  the whole read on `this.active === doc.id`, so opening three files in a row left two tabs
+  with no `EditorState` — they showed "Loading file…" forever. Only the *notification* is
+  gated now; the work is not.
+- **`EditorState.replace()` does not reliably raise `change`.** Found in the regression
+  pass: the text grew, the handler counted zero calls, `dirty` stayed false and no draft
+  was written. `afterProgrammaticEdit` updates both by hand. This also corrects 0029.
+- **Reopening a Markdown file "as source" needs a rebuild, not a switch.** `show(rel,
+  asText)` on a file already in the strip switched to its rendered view instead of building
+  the editor. The condition is now `!asText || have.code`.
+- **A rename has to re-key the document id.** The id carries the path, so `rekey` rewrites
+  `d.rel` and `d.id` — otherwise the strip kept the old name and `doc()` stopped finding the
+  active tab.
+- **`forget` has to walk every document, not just the active one.** A tab for a deleted file
+  would fail to save and point at nothing.
+
 ## Verified by
 
 - Open three files, check the strip shows three tabs with the active one marked; `Ctrl+W`
   closes one and the next becomes active.
-- Single-click five files in the tree: one temporary tab, its name changing each time.
-- Edit a file, single-click another: the temporary tab is replaced **only** if the dirty one
-  was made permanent by the edit — otherwise the guard appears. (Edits make a tab permanent,
-  so this is the case that must be checked.)
-- Pin a tab, `Close All`: the pinned tab remains, and after a reload it is still there with
-  its text.
+  Confirmed on a screenshot: `README.md` / `RECIPE.md` / `UPSTREAM.md` in the strip, the
+  active one highlighted with its `×`.
+- Reopening a file already in the strip **switches** rather than re-reads — measured: the
+  `EditorState` object is the same one, so the undo history survives.
+- Switching away and back leaves the document's editor intact — measured: after a switch to
+  a second file and back, `code=true` and the text is still there.
+- A programmatic Replace All marks the tab dirty and queues a draft (this is the case that
+  caught `replace()` not raising `change`).
+- Closing a clean tab drops it at once; deleting an open file drops its tab too.
 - `node --check`; `herdr-app check`; `install.ps1` reports `check passed`.

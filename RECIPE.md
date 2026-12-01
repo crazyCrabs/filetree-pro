@@ -452,11 +452,11 @@ its own `config.json`. No network.
 
 ## Watch out
 
-- **`EditorState.set_value()` raises no `change` event.** Measured: setting the whole text
-  left `dirty` false and wrote no draft, so the editor and the panel disagreed about
-  whether the file had been edited. `replace()` does emit `change` ("as typing would, one
-  undo step"), so anything that rewrites the text programmatically — Replace All in
-  particular — goes through `set_selected_range` + `replace`, never `set_value`.
+- **`EditorState.set_value()` raises no `change` event, and `replace()` does not reliably
+  either.** Measured twice, in two different files: `set_value` left `dirty` false and wrote
+  no draft, and `replace()` grew the text while the `change` handler counted zero calls. So
+  a programmatic edit cannot rely on the event to update `dirty` or the draft —
+  `afterProgrammaticEdit` does both explicitly, and it is called after every replace.
 - **`EditorState` has no way to scroll a selection into view.** There is no `reveal`, and
   `ScrollHandle.scroll_to_item` only works on `overflow_*_scroll` elements and virtual
   lists, never on an `Editor`. A find bar can select a match; it cannot bring it on screen.

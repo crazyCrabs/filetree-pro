@@ -60,8 +60,9 @@ state that would look right in a test and do nothing in use.
   once per match.
 
   It must go through `set_selected_range` + `replace`, **not** `set_value`: measured,
-  `set_value` raises no `change` event, so `dirty` stayed false and no draft was written —
-  the editor and the panel would disagree about whether the file had been edited.
+  `set_value` raises no `change` event, so `dirty` stayed false and no draft was written.
+  And `replace` does not reliably raise it either — measured in 0028's regression pass — so
+  `afterProgrammaticEdit` sets `dirty` and queues the draft explicitly after the call.
 
 ## What this deliberately does not do
 
@@ -83,10 +84,10 @@ state that would look right in a test and do nothing in use.
 - **`typing` is the tree search box's flag, not the panel's.** Reusing it for the find bar
   made the `Esc` branch unreachable — the flag was false whenever the bar had the keyboard.
   The bar has its own `findTyping`, set from its inputs' own focus and blur events.
-- **`set_value` was not an option for Replace All.** It raises no `change` event (measured
-  while building 0027), so `dirty` would stay false and no draft would be written. The
-  rebuilt string goes through `set_selected_range` over the whole text and then `replace`,
-  which is one undo step and does fire `change`.
+- **`replace()` does not reliably raise `change` either.** Found while building 0028's
+  regression pass: the text grew and the `change` handler counted zero calls, so `dirty`
+  stayed false and no draft was written. `afterProgrammaticEdit` now updates both by hand
+  after every programmatic replace.
 - **A search must not jump on every keystroke.** The first version always took match 0, so
   typing scrolled the reader back to the top of the file. It now keeps the first match at
   or after the cursor.

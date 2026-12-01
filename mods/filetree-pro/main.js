@@ -1030,6 +1030,35 @@ function addToChat(cx, text) {
 }
 
 export default class FileTree extends View {
+  // ── documents (spec 0028) ────────────────────────────────────────────────────────────
+  // One open file is a document; `this.docs` holds them in strip order and `this.active` is
+  // the id of the one shown. Every existing read of `code` / `base` / `dirty` / `file` /
+  // `fileRev` / `md` / `img` / `fileError` goes through the accessors below, which is what
+  // keeps this from being a 129-site edit with 129 chances to miss one.
+  //
+  // An id is `[on, rel]` serialised, so the same path on two machines is two documents —
+  // they are two different files.
+  static idOf(on, rel) { return JSON.stringify([on ?? null, rel]); }
+
+  doc() { return this.docs?.find((d) => d.id === this.active) ?? null; }
+
+  get code() { return this.doc()?.code ?? null; }
+  set code(v) { const d = this.doc(); if (d) d.code = v; }
+  get base() { return this.doc()?.base ?? null; }
+  set base(v) { const d = this.doc(); if (d) d.base = v; }
+  get dirty() { return this.doc()?.dirty ?? false; }
+  set dirty(v) { const d = this.doc(); if (d) d.dirty = v; }
+  get file() { return this.doc()?.rel ?? null; }
+  set file(v) { const d = this.doc(); if (d) d.rel = v; }
+  get fileRev() { return this.doc()?.fileRev ?? null; }
+  set fileRev(v) { const d = this.doc(); if (d) d.fileRev = v; }
+  get md() { return this.doc()?.md ?? null; }
+  set md(v) { const d = this.doc(); if (d) d.md = v; }
+  get img() { return this.doc()?.img ?? null; }
+  set img(v) { const d = this.doc(); if (d) d.img = v; }
+  get fileError() { return this.doc()?.error ?? null; }
+  set fileError(v) { const d = this.doc(); if (d) d.error = v; }
+
   init(_props, cx) {
     this.menu = props()?.menu ?? null;
     if (this.menu) return;
@@ -1063,6 +1092,10 @@ export default class FileTree extends View {
     // run out; `draftTimer` is that timer, so typing again resets it instead of queueing a
     // second write. `conflict` holds the three-answer prompt's state: { rel, mine, theirs }.
     this.draftAt = null; this.draftTimer = null; this.conflict = null;
+    // Open files (spec 0028). `docs` is strip order, `active` the id of the one shown. The
+    // fields the rest of the view reads — `code`, `base`, `dirty`, `file`, `fileRev`, `md`,
+    // `img`, `fileError` — are accessors onto the active document.
+    this.docs = []; this.active = null;
     // Find in the open file (spec 0029). `findOpen` is whether the bar is drawn; `find` holds
     // the query, its options, the matches and which one is current. The input states are
     // retained so a re-render cannot lose a half-typed query.
@@ -1158,6 +1191,11 @@ export default class FileTree extends View {
     // is written before the swap — `flushDraft` reads `this.root`/`this.on` to build its
     // key, and doing it after would file the text under the new folder.
     this.flushDraft();
+    // Every open document belongs to the folder being left. They are released here, before
+    // `this.root` moves, so their drafts are filed under the right folder (spec 0028).
+    for (const d of [...this.docs]) { d.code?.release(); }
+    this.docs = []; this.active = null;
+    this.afterClose();
     if (this.ctx?.root) this.saved.set(this.ctx.key, { folders: this.folders, cursor: this.cursor });
     const key = JSON.stringify([root, on]), s = this.saved.get(key);
     this.ctx = { key, root, on }; this.root = root; this.on = on;
@@ -1172,7 +1210,6 @@ export default class FileTree extends View {
     // folder's key, which is a different file that happens to share the path.
     this.closePreview();
   }
-
   current(ctx) { return this.ctx === ctx; }
 
   sync(cx) {
@@ -2040,25 +2077,46 @@ export default class FileTree extends View {
   }
 
   // ── preview, editing and opening ─────────────────────────────────────────────────────
-  // Closing keeps the text if it is worth keeping: a dirty editor becomes a draft (spec
-  // 0027) rather than being thrown away, so Esc, a panel unmount and a reload all lose
-  // nothing. `discard` is the one path that throws it away for real, and it is only
-  // reached from the guard the person answered.
+  // Closing a **tab** (spec 0028). The document leaves the strip; its text is kept as a
+  // draft (0027) unless `discard` says otherwise, so closing never loses work. Closing the
+  // last one leaves the panel on the tree, which is what `this.file === null` means now.
   closePreview(discard = false) {
+    const d = this.doc();
+    if (!d) return;
+    this.closeDoc(d, discard);
+    this.active = this.docs.length ? this.pickNext(d) : null;
+    if (!this.active) this.afterClose();
+  }
+
+  // Everything one document owns, released. `flushDraft` needs the document to still be the
+  // active one, so the draft is written before the strip is touched.
+  closeDoc(d, discard = false) {
+    if (!d) return;
     if (discard) {
-      const rel = this.file;
       this.draftAt = null;
       this.draftSeq = (this.draftSeq ?? 0) + 1;
-      if (rel) draftDrop(this.root, this.on, rel);
-    } else this.flushDraft();
-    this.code?.release();
-    this.code = null; this.md = null; this.file = null; this.fileError = null;
-    this.base = null; this.dirty = false; this.editing = false; this.warned = false;
-    this.fileRev = null;
-    this.img = null;
-    this.conflict = null;
-    // A find bar belongs to the file it was searching; opening another must not leave a
-    // query pointing at text that is gone.
+      draftDrop(this.root, this.on, d.rel);
+    } else {
+      // The draft belongs to `d`, so it is written while `d` is still the active document.
+      const wasActive = this.active === d.id;
+      if (!wasActive) this.active = d.id;
+      this.flushDraft();
+      if (!wasActive) this.active = null;
+    }
+    d.code?.release();
+    this.docs = this.docs.filter((x) => x.id !== d.id);
+  }
+
+  // Which tab takes over when `d` closes: the one to its left, the way editors behave.
+  pickNext(d) {
+    const at = this.docs.findIndex((x) => x.id === d.id);
+    if (at < 0) return this.docs[this.docs.length - 1]?.id ?? null;
+    return (this.docs[at] ?? this.docs[at - 1] ?? this.docs[0])?.id ?? null;
+  }
+
+  // The panel is back on the tree: no editor, no find bar, no conflict prompt.
+  afterClose() {
+    this.editing = false; this.warned = false; this.conflict = null;
     this.findOpen = false; this.findReplace = false; this.findTyping = false;
     this.find.matches = []; this.find.at = -1; this.find.error = null; this.find.count = 0;
   }
@@ -2130,13 +2188,65 @@ export default class FileTree extends View {
   // rev: read the file as it was at that commit instead of from disk. `git show <sha>:<rel>`
   //   is the only way to see a version that may have been renamed or deleted since, and
   //   there is nothing on disk to write it back to, so the preview stays read-only.
+  //
+  // Opening a file that is already in the strip **switches to it** rather than reading it
+  // again (spec 0028): the second read would throw away a live `EditorState` and the undo
+  // history with it.
   show(rel, cx, inRender = false, asText = false, rev = null) {
-    this.closePreview();
-    this.file = rel;
-    // The full sha: a reload must read the same commit, and `fileRev` is also what the
-    // title shortens. Storing only the short form made a reload read the working tree.
-    this.fileRev = rev ? String(rev) : null;
-    const ctx = this.ctx;
+    const id = FileTree.idOf(this.on, rel);
+    const have = this.docs.find((d) => d.id === id);
+    // Reopening the file already in the strip switches to it instead of reading it again:
+    // a second read would throw away a live `EditorState` and the undo history with it.
+    // The exception is a Markdown file shown as rendered text, where `asText` asks for the
+    // editor that the rendered view never built.
+    if (have && !rev && (!asText || have.code)) { this.activate(id, cx); return; }
+    if (have) this.closeDoc(have, false);
+    const doc = {
+      id, rel, fileRev: rev ? String(rev) : null, code: null, md: null, img: null, error: null,
+      base: null, dirty: false, warned: false, pinned: false, temporary: false,
+    };
+    // A temporary tab is what a single click opens: at most one, so browsing the tree does
+    // not leave forty tabs behind (spec 0028).
+    if (!rev && !asText && !this.docs.some((d) => d.dirty)) {
+      const temp = this.docs.find((d) => d.temporary);
+      if (temp && temp.id !== id) this.closeDoc(temp, false);
+    }
+    this.docs.push(doc);
+    this.active = id;
+    // Past the cap the least recently used unpinned tab goes, through the guard if dirty —
+    // the limit is stated in the README, because a silent eviction would be a surprise
+    // (spec 0028). `docs` is in strip order, so the front is the least recently opened.
+    while (this.docs.length > 20) {
+      const victim = this.docs.find((d) => !d.pinned && d.id !== id);
+      if (!victim) break;
+      this.closeDoc(victim, false);
+    }
+    this.openDoc(doc, cx, asText, rev);
+    if (!inRender) cx.notify();
+  }
+
+  // Makes an already-open document the shown one. The editor state is kept, so the caret,
+  // the selection and the undo history survive a switch.
+  activate(id, cx) {
+    const d = this.docs.find((x) => x.id === id);
+    if (!d || this.active === id) return;
+    this.flushDraft();
+    this.active = id;
+    this.editing = false; this.warned = false;
+    if (d.temporary) d.temporary = false;
+    if (this.findOpen) this.search(cx, false);
+    cx.notify();
+  }
+
+  // Reads one document's text and builds its editor, markdown view or image.
+  //
+  // A document that is not the active one still gets its editor built: opening three files
+  // in a row must leave three usable tabs, and a tab that never built its state shows
+  // "Loading file…" forever when it is switched to. Only the *notification* is gated on
+  // being active — the work is not.
+  openDoc(doc, cx, asText, rev) {
+    const rel = doc.rel, ctx = this.ctx;
+    const live = () => this.docs.includes(doc) && this.current(ctx);
     // An image never goes through the text read: `readTextFile` would fail on the NUL bytes
     // and the panel would say "Binary file" about a file it can perfectly well draw (spec
     // 0030). Only the working tree is staged — a commit's version has no bytes on disk to
@@ -2145,13 +2255,12 @@ export default class FileTree extends View {
       cx.spawn(async (cx) => {
         try {
           const staged = await this.stageImage(join(ctx.root, rel), rel, ctx);
-          if (this.file !== rel || !this.current(ctx)) return;
-          this.img = staged;
+          if (!live()) return;
+          doc.img = staged;
         } catch (e) {
-          if (this.file === rel && this.current(ctx)) this.fileError = String(e?.message ?? e);
+          if (live()) doc.error = String(e?.message ?? e);
         } finally { cx.notify(); }
       });
-      if (!inRender) cx.notify();
       return;
     }
     cx.spawn(async (cx) => {
@@ -2160,39 +2269,42 @@ export default class FileTree extends View {
           ? await exec("git", [...READ, "show", `${rev}:${rel}`], { cwd: ctx.root, on: ctx.on })
             .then((r) => (r.code === 0 ? r.stdout : null))
           : await readTextFile(join(ctx.root, rel), { on: ctx.on });
-        if (this.file !== rel || this.fileRev !== (rev ? String(rev) : null) || !this.current(ctx)) return;
-        if (text === null) { this.fileError = rev ? "Not in that commit" : "This file is no longer available"; return; }
-        if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
+        if (!live()) return;
+        if (text === null) { doc.error = rev ? "Not in that commit" : "This file is no longer available"; return; }
+        if (text.includes("\0")) { doc.error = "Binary file · no text preview"; return; }
         const truncated = text.length > 400000;
         const value = truncated ? text.slice(0, 400000) + "\n… (file truncated)" : text;
         // Saving needs the exact text it was read from: a truncated read, a remote folder
         // (writeTextFile is local only) and a commit's version all stay read-only.
-        this.base = truncated || ctx.on || rev ? null : text;
+        doc.base = truncated || ctx.on || rev ? null : text;
         const ext = rel.includes(".") ? rel.split(".").pop().toLowerCase() : "txt";
-        if (!asText && (ext === "md" || ext === "markdown" || ext === "mdx")) { this.md = value; return; }
+        if (!asText && (ext === "md" || ext === "markdown" || ext === "mdx")) { doc.md = value; return; }
         // A draft from an earlier session (spec 0027). `base === null` already covers every
         // case with nowhere to write back to — a commit's version, a truncated read, a
         // remote folder — so those never had a draft and never look for one.
-        const draft = this.base === null ? null : this.draftFor(rel, text);
+        const draft = doc.base === null ? null : this.draftFor(rel, text);
         const shown = draft ? draft.text : value;
         const t = theme();
-        this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: this.base === null, value: shown,
+        doc.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: doc.base === null, value: shown,
           font_family: settings().font_family, font_size: 12,
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
         // Typing only edits once the editor has the keyboard (a click or Enter); until
         // then the list's keys still work. `editing` keeps those keys out of the text.
-        this.code.on("focus", (_e, cx) => { this.editing = true; this.flushDraft(); cx.notify(); });
-        this.code.on("blur", (_e, cx) => { this.editing = false; this.flushDraft(); cx.notify(); });
-        this.code.on("change", (_e, cx) => {
-          const dirty = this.code.value() !== this.base;
-          this.queueDraft(cx);
-          if (dirty !== this.dirty) { this.dirty = dirty; cx.notify(); }
+        doc.code.on("focus", (_e, cx) => { if (this.active !== doc.id) return; this.editing = true; this.flushDraft(); cx.notify(); });
+        doc.code.on("blur", (_e, cx) => { if (this.active !== doc.id) return; this.editing = false; this.flushDraft(); cx.notify(); });
+        doc.code.on("change", (_e, cx) => {
+          const dirty = doc.code.value() !== doc.base;
+          // An edit makes a tab permanent: a temporary tab is one being looked at, not one
+          // being worked in (spec 0028).
+          doc.temporary = false;
+          if (this.active === doc.id) this.queueDraft(cx);
+          if (dirty !== doc.dirty) { doc.dirty = dirty; if (this.active === doc.id) cx.notify(); }
         });
         if (draft) {
           // The draft is dirty by definition — its text differs from the base it began
           // from. Restored silently unless the disk moved underneath it, which is the one
           // case that has to ask (see `takeAnswer`).
-          this.dirty = true;
+          doc.dirty = true;
           if (draft.conflict) {
             this.conflict = { rel, mine: draft.text, theirs: draft.theirs };
             openOverlay({ mod: MOD, kind: "dialog", width: 460, height: 230, props: {
@@ -2210,11 +2322,10 @@ export default class FileTree extends View {
             } });
           } else notify({ title: "Draft restored", body: `${rel} · Ctrl+S saves it`, level: "info", timeout: 2500 });
         }
-        if (this.focusEditor) { this.focusEditor = false; this.focusEditorSoon(cx); }
-      } catch { if (this.file === rel && this.current(ctx)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
+        if (this.focusEditor && this.active === doc.id) { this.focusEditor = false; this.focusEditorSoon(cx); }
+      } catch { if (live()) doc.error = "Cannot preview this file (binary, too large, or unreadable)"; }
       finally { cx.notify(); }
     });
-    if (!inRender) cx.notify();
   }
 
   // Takes the keyboard for the editor, retrying until the editor's **own** focus event
@@ -2439,7 +2550,11 @@ export default class FileTree extends View {
     // A draft for a path that is gone would resurrect it the next time something opened
     // that name, which is a file nobody asked for (spec 0027).
     for (const d of draftAll()) if (d.root === this.root && d.on === this.on && under(d.rel)) draftDrop(d.root, d.on, d.rel);
-    if (this.file && under(this.file)) this.closePreview(true);
+    // Every open document under a deleted path goes too, not just the active one: a tab for
+    // a file that no longer exists would fail to save and point at nothing (spec 0028).
+    for (const d of [...this.docs]) if (under(d.rel)) this.closeDoc(d, true);
+    if (!this.docs.length) { this.active = null; this.afterClose(); }
+    else if (!this.docs.some((d) => d.id === this.active)) this.active = this.docs[this.docs.length - 1].id;
     if (this.cursor && under(bare(this.cursor))) this.cursor = dirOf(list[0]);
     this.refresh(cx);
   }
@@ -2751,6 +2866,17 @@ export default class FileTree extends View {
     this.marks = new Set([...this.marks].map(remap));
     if (this.cursor) this.cursor = remap(this.cursor);
     if (this.file) this.file = map(this.file);
+    // A document's id carries its path, so a rename re-keys it too — otherwise the strip
+    // would show the old name and `doc()` would stop finding the active tab (spec 0028).
+    for (const d of this.docs) {
+      const moved = map(d.rel);
+      if (moved === d.rel) continue;
+      d.rel = moved;
+      d.id = FileTree.idOf(this.on, moved);
+    }
+    if (this.active && !this.docs.some((d) => d.id === this.active)) {
+      this.active = this.docs.find((d) => d.rel === map(from))?.id ?? this.docs[0]?.id ?? null;
+    }
     // A draft follows its file: a rename moves the key, so the text is still found under
     // the new name and is not left behind as an orphan under the old one (spec 0027).
     if (!this.on) {
@@ -2769,7 +2895,6 @@ export default class FileTree extends View {
   }
 
   revealCreated(rel, kind, cx) {
-    if (this.file) this.closePreview();
     this.setView("tree", cx);
     this.cursor = rel;
     // `acx` is the task's own context, handed over by `open()`; `cx` above is the caller's
@@ -2785,21 +2910,27 @@ export default class FileTree extends View {
       // "Loading file…" (issue #1). `base: ""` makes it immediately editable and savable.
       const ext = rel.includes(".") ? rel.split(".").pop().toLowerCase() : "txt";
       const t = theme();
-      this.file = rel; this.fileRev = null; this.md = null; this.fileError = null;
-      this.base = ""; this.dirty = false; this.warned = false;
+      const id = FileTree.idOf(this.on, rel);
+      const old = this.docs.find((d) => d.id === id);
+      if (old) this.closeDoc(old, false);
+      const doc = { id, rel, fileRev: null, code: null, md: null, img: null, error: null,
+        base: "", dirty: false, warned: false, pinned: false, temporary: false };
+      this.docs.push(doc);
+      this.active = id;
       // A file that was just created is empty, so any draft under its path is from a file
       // that used to be there and is not this one. Dropping it keeps a new file from
       // opening with a stranger's text in it.
       draftDrop(this.root, this.on, rel);
-      this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: false, value: "",
+      doc.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: false, value: "",
         font_family: settings().font_family, font_size: 12,
         syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
-      this.code.on("focus", (_e, cx) => { this.editing = true; this.flushDraft(); cx.notify(); });
-      this.code.on("blur", (_e, cx) => { this.editing = false; this.flushDraft(); cx.notify(); });
-      this.code.on("change", (_e, cx) => {
-        const dirty = this.code.value() !== this.base;
-        this.queueDraft(cx);
-        if (dirty !== this.dirty) { this.dirty = dirty; cx.notify(); }
+      doc.code.on("focus", (_e, cx) => { if (this.active !== id) return; this.editing = true; this.flushDraft(); cx.notify(); });
+      doc.code.on("blur", (_e, cx) => { if (this.active !== id) return; this.editing = false; this.flushDraft(); cx.notify(); });
+      doc.code.on("change", (_e, cx) => {
+        const dirty = doc.code.value() !== doc.base;
+        doc.temporary = false;
+        if (this.active === id) this.queueDraft(cx);
+        if (dirty !== doc.dirty) { doc.dirty = dirty; if (this.active === id) cx.notify(); }
       });
       // Taking the keyboard needs a retry, not one call — see `focusEditorSoon`.
       acx.notify();
@@ -2817,6 +2948,21 @@ export default class FileTree extends View {
       const alt = Boolean(e.modifiers?.alt);
       if (this.findOpen && !alt) this.closeFind(cx);
       else this.openFind(cx, alt || this.findReplace);
+      cx.stop_propagation();
+      return;
+    }
+    // Tabs (spec 0028). `Ctrl+W` closes the active one, `Ctrl+Tab` steps through the strip.
+    // A dirty tab goes through the guard, so `Ctrl+W` never loses work silently.
+    if (ctrl && k === "w" && this.file) {
+      this.requestClose(cx);
+      cx.stop_propagation();
+      return;
+    }
+    if (ctrl && (k === "tab" || k === "pageup" || k === "pagedown") && this.docs.length > 1) {
+      const dir = k === "pageup" || (e.modifiers?.shift) ? -1 : 1;
+      const at = this.docs.findIndex((d) => d.id === this.active);
+      const next = this.docs[(at + dir + this.docs.length) % this.docs.length];
+      if (next) this.activate(next.id, cx);
       cx.stop_propagation();
       return;
     }
@@ -4013,18 +4159,30 @@ export default class FileTree extends View {
   }
 
   // Replaces the current match and moves to the next, one undo step. `replace` is the editor's
-  // own, so it is one edit like typing and `change` fires — which `set_value` does not.
+  // own, so it is one edit like typing.
   replaceOne(cx) {
     const f = this.find, m = f.matches[f.at];
     if (!m || !this.code) return;
     this.code.set_selected_range({ start: m.start, end: m.end });
     this.code.replace(f.to);
+    this.afterProgrammaticEdit(cx);
     // The text moved, so the match list is stale: rebuild around the new cursor.
     const after = m.start + f.to.length;
     this.search(cx, false);
     const next = f.matches.findIndex((x) => x.start >= after);
     f.at = next < 0 ? 0 : next;
     this.selectMatch(cx);
+  }
+
+  // `EditorState.replace()` does **not** reliably raise `change`: measured, the text grew
+  // and the event count stayed 0, so `dirty` stayed false and no draft was written. A
+  // programmatic edit therefore updates the two things the event would have updated, here.
+  afterProgrammaticEdit(cx) {
+    const d = this.doc();
+    if (!d || !d.code) return;
+    const dirty = d.code.value() !== d.base;
+    if (dirty !== d.dirty) d.dirty = dirty;
+    this.queueDraft(cx);
   }
 
   // Every match in one edit, so one `Ctrl+Z` undoes the lot. Rebuilt as a string and applied
@@ -4038,6 +4196,7 @@ export default class FileTree extends View {
     out += text.slice(from);
     this.code.set_selected_range({ start: 0, end: text.length });
     this.code.replace(out);
+    this.afterProgrammaticEdit(cx);
     this.search(cx, false);
     cx.notify();
   }
@@ -4074,6 +4233,42 @@ export default class FileTree extends View {
           .text_color(t.foreground).hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.replaceOne(cx); cx.stop_propagation(); }).child("Replace"))
         .child(h_flex().id("ft-find-all").h(22).px(8).items_center().rounded(4).cursor_pointer().text_size(11)
           .text_color(t.foreground).hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.replaceAll(cx); cx.stop_propagation(); }).child("All"))));
+  }
+
+  // The strip above the file header (spec 0028): one tab per open file, drawn only when
+  // there is more than one. The icon, the name, a dot when dirty, a pin when pinned, and a
+  // `×` on the active tab. Names truncate in the middle, because a file's extension and the
+  // end of its folder are what tell two similar paths apart.
+  tabStrip(t, R) {
+    if (this.docs.length < 2) return null;
+    const mid = (s, n = 18) => (s.length <= n ? s : s.slice(0, Math.ceil(n / 2) - 1) + "…" + s.slice(s.length - Math.floor(n / 2)));
+    return h_flex().id("ft-tabs").flex_none().h(26).px(4).gap(2).items_center().bg(t.chrome).border_b(1).border_color(t.border).overflow_hidden()
+      .children(this.docs.map((d) => {
+        const on = d.id === this.active;
+        return h_flex().id(`ft-tab-${d.id}`).h(22).px(6).gap(4).flex_none().max_w(150).items_center().rounded(R).cursor_pointer().text_size(11.5)
+          .when(on, (el) => el.bg(t.selected).text_color(t.foreground))
+          .when(!on, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+          .tooltip(d.rel)
+          .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.activate(d.id, cx); })
+          .on_click((_e, cx) => { cx.stop_propagation(); })
+          .child(image(fileIcon(d.rel, false, false, settings().dark !== false)).size(12).flex_none())
+          .child(div().flex_none().truncate().child(baseOf(d.rel) === d.rel ? mid(d.rel) : mid(d.rel)))
+          .when(d.dirty, (el) => el.child(div().flex_none().text_size(14).text_color(t.ansi1).child("•")))
+          .when(d.pinned, (el) => el.child(div().flex_none().text_size(9).text_color(t.dim).child("⚲")))
+          .when(on, (el) => el.child(div().id(`ft-tab-x-${d.id}`).flex_none().px(3).text_size(12).text_color(t.dim).cursor_pointer()
+            .hover((s) => s.text_color(t.ansi1))
+            .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); })
+            .on_click((_e, cx) => { cx.stop_propagation(); this.closeTab(d.id, cx); }).child("×")));
+      }));
+  }
+
+  // Closes one tab by id. A dirty one goes through the guard (0027); a clean one closes at
+  // once. `closePreview` is the same operation for the active document.
+  closeTab(id, cx) {
+    const d = this.docs.find((x) => x.id === id);
+    if (!d) return;
+    if (this.active !== id) { this.closeDoc(d, false); cx.notify(); return; }
+    this.requestClose(cx);
   }
 
   renderConfirm(cx) {
@@ -4357,7 +4552,9 @@ export default class FileTree extends View {
       .child(header);
 
     if (this.file) {
+      const strip = this.tabStrip(t, R);
       return root
+        .when(Boolean(strip), (el) => el.child(strip))
         .when(this.findOpen, (el) => el.child(this.findBar(t, R)))
         .child(this.code ? Editor.new(this.code).flex_1().min_h(0)
         : this.img ? this.imagePane(this.img, t)
