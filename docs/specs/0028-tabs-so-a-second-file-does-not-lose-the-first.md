@@ -52,12 +52,17 @@ each shows the shortest parent that distinguishes them, the way `file-editor` do
 | Key | What |
 |---|---|
 | `Ctrl+W` | close the active tab; a dirty one goes through 0027's guard |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` | next / previous tab |
-| `Ctrl+1`…`Ctrl+9` | the n-th tab |
+| tab strip `‹` `›` | previous / next tab; clicking a tab switches to it |
 
-`Ctrl+W` and `Ctrl+Tab` are registered in `keys.json` under `mod:filetree-pro`, not handled
-in `key()`, for the reason `RECIPE.md` already records: a `Ctrl` chord that reaches `key()`
-has already been claimed by the application. They arrive through `nextCommand()`.
+Stepping the strip has **no keyboard shortcut**, and that is a constraint rather than a
+choice: the app binds `Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+PageUp` and `Ctrl+PageDown`
+globally to `tab.next` / `tab.prev`, so none of them ever reaches a mod. Any other chord
+would be a key the person did not ask for, and the tabs are already clickable. The strip
+carries its own arrows instead.
+
+`Ctrl+W` is handled in `key()`, not in `keys.json`: it is free globally, so it arrives at the
+panel normally. `Ctrl+S` is the one that has to be bound per mod, because a global binding
+would take it from every terminal (`RECIPE.md`).
 
 ### Closing
 
@@ -112,7 +117,7 @@ a pin is a promise that the file is still there.
 - Open three files, check the strip shows three tabs with the active one marked; `Ctrl+W`
   closes one and the next becomes active.
   Confirmed on a screenshot: `README.md` / `RECIPE.md` / `UPSTREAM.md` in the strip, the
-  active one highlighted with its `×`.
+  active one highlighted with its `×`, and the `‹` `›` arrows at the right.
 - Reopening a file already in the strip **switches** rather than re-reads — measured: the
   `EditorState` object is the same one, so the undo history survives.
 - Switching away and back leaves the document's editor intact — measured: after a switch to

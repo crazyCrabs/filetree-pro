@@ -1146,13 +1146,16 @@ export default class FileTree extends View {
     });
     this.watchActivity(cx);
     // keys.json can reach this copy: "filetree-pro.save", ".edit", ".reload", ".close".
+    // There is no "next"/"prev" here: `Ctrl+Tab` is bound globally to `tab.next`, so a
+    // private chord would have to be a different key, and the strip already steps by
+    // clicking its own arrows. A binding nobody asked for is worse than a button.
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
         if (c === "save") this.save(cx);
         else if (c === "edit") this.edit(cx);
         else if (c === "reload") { if (this.file) this.show(this.file, cx, false, false, this.fileRev); }
-        else if (c === "close") this.closePreview();
+        else if (c === "close") this.requestClose(cx);
         cx.notify();
       }
     });
@@ -2951,18 +2954,14 @@ export default class FileTree extends View {
       cx.stop_propagation();
       return;
     }
-    // Tabs (spec 0028). `Ctrl+W` closes the active one, `Ctrl+Tab` steps through the strip.
-    // A dirty tab goes through the guard, so `Ctrl+W` never loses work silently.
+    // Tabs (spec 0028). `Ctrl+W` closes the active one; a dirty tab goes through the guard,
+    // so it never loses work silently.
+    //
+    // `Ctrl+Tab` / `Ctrl+PageUp` / `Ctrl+PageDown` are **not** handled here: the app binds
+    // all three globally (`tab.next` / `tab.prev`), so they never arrive. Stepping the strip
+    // is `filetree-pro.next` / `.prev` in keys.json, arriving through `nextCommand`.
     if (ctrl && k === "w" && this.file) {
       this.requestClose(cx);
-      cx.stop_propagation();
-      return;
-    }
-    if (ctrl && (k === "tab" || k === "pageup" || k === "pagedown") && this.docs.length > 1) {
-      const dir = k === "pageup" || (e.modifiers?.shift) ? -1 : 1;
-      const at = this.docs.findIndex((d) => d.id === this.active);
-      const next = this.docs[(at + dir + this.docs.length) % this.docs.length];
-      if (next) this.activate(next.id, cx);
       cx.stop_propagation();
       return;
     }
@@ -4242,6 +4241,13 @@ export default class FileTree extends View {
   tabStrip(t, R) {
     if (this.docs.length < 2) return null;
     const mid = (s, n = 18) => (s.length <= n ? s : s.slice(0, Math.ceil(n / 2) - 1) + "…" + s.slice(s.length - Math.floor(n / 2)));
+    const arrow = (id, label, tip, dir) => h_flex().id(id).h(22).w(16).flex_none().items_center().justify_center().rounded(4).cursor_pointer().text_size(11)
+      .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
+      .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); })
+      .on_click((_e, cx) => { cx.stop_propagation(); this.stepTab(dir, cx); }).child(label);
+    // The arrows are the way to step the strip. `Ctrl+Tab` is bound globally to `tab.next`,
+    // so a keyboard shortcut here would need a key nobody asked for — and the tabs
+    // themselves are already clickable.
     return h_flex().id("ft-tabs").flex_none().h(26).px(4).gap(2).items_center().bg(t.chrome).border_b(1).border_color(t.border).overflow_hidden()
       .children(this.docs.map((d) => {
         const on = d.id === this.active;
@@ -4259,7 +4265,20 @@ export default class FileTree extends View {
             .hover((s) => s.text_color(t.ansi1))
             .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); })
             .on_click((_e, cx) => { cx.stop_propagation(); this.closeTab(d.id, cx); }).child("×")));
-      }));
+      }))
+      .child(div().flex_none().w(1).h(14).bg(t.border))
+      .child(arrow("ft-tab-prev", "‹", "Previous tab", -1))
+      .child(arrow("ft-tab-next", "›", "Next tab", 1));
+  }
+
+  // Steps the strip by `dir`, wrapping. Driven by the strip's own arrows: `Ctrl+Tab` is
+  // bound globally to `tab.next`, so a keyboard step would need a key nobody asked for.
+  stepTab(dir, cx) {
+    if (this.docs.length < 2) return;
+    const at = this.docs.findIndex((d) => d.id === this.active);
+    if (at < 0) return;
+    const next = this.docs[(at + dir + this.docs.length) % this.docs.length];
+    if (next) this.activate(next.id, cx);
   }
 
   // Closes one tab by id. A dirty one goes through the guard (0027); a clean one closes at

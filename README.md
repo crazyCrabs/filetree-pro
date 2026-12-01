@@ -54,7 +54,7 @@ open at once — they read the same folder and the same repository.
 | Unsaved work | lost when the panel closes | **kept as a draft**, restored on reopen |
 | Images | "no text preview" | **drawn in the pane**, with size and path |
 | Find in a file | — | `Ctrl+F`, with case / whole word / regex, and replace |
-| Several files open | one at a time | **tabs**, with pinning and `Ctrl+W` / `Ctrl+Tab` |
+| Several files open | one at a time | **tabs**, with pinning and `Ctrl+W` |
 | Delete | — | `d`, **to the Recycle Bin** |
 | Select several | — | `Ctrl`/`Shift`+click, `Ctrl+A` |
 | Git view | a status line | **Changes tab**: groups, per-file diff, stage / unstage / discard / commit, history |
@@ -118,7 +118,7 @@ While a file is open:
 | `Ctrl+S` | save |
 | `Ctrl+F` | find in this file; `Ctrl+Alt+F` also replaces |
 | `Ctrl+W` | close this tab; a dirty one asks Save / Discard / Cancel |
-| `Ctrl+Tab` | next tab; `Ctrl+Shift+Tab` previous |
+| tab strip `‹` `›` | previous / next tab; clicking a tab switches to it |
 | `Esc` | leave the editor; with unsaved changes, asks Save / Discard / Cancel |
 | `r` / `↺` | reload from disk |
 | `o` / `↗` | open in the default app |

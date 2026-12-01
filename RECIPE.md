@@ -549,6 +549,11 @@ its own `config.json`. No network.
   `readTextFile(...) !== null` first and reports "already there".
 - **`Ctrl+S` is bound per mod**, in `keys.json` under `mod:filetree-pro`, never
   globally: a global binding would eat it from every terminal.
+- **`Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+PageUp`, `Ctrl+PageDown` never reach a mod.** The
+  shipped `keys.json` binds all four globally to `tab.next` / `tab.prev`, and the more
+  specific section is the one that wins. A branch for them in `key()` is dead code that
+  looks alive — written once, then found by checking `keys.json` rather than by testing,
+  because no key can be injected here. Step a list with on-screen buttons instead.
 - **The editor takes the keyboard only on focus.** A key handler that always treats
   letters as tree commands will steal `j`/`k` from the editor; check `this.editing`.
 - **`on_click` hands the handler `(event, cx)`, not `(cx)`.** Writing
