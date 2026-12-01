@@ -329,9 +329,8 @@ creates both directories and the file in one step.
   work there, so you don't have to `Esc` out first. Creating is refused while the
   open file has unsaved edits, because the new file takes its place.
 - A new file opens in the editor with the caret in it, ready to type — no extra click on
-  the pencil. Closing the dialog leaves the window with **no** focus owner, so the panel is
-  focused first and the editor one frame later; a single `focus()` right after the dialog
-  closes silently does nothing, and the two calls cannot share a tick.
+  the pencil. The editor is given the keyboard by the same task that opened the file,
+  because a `cx` captured in `render()` is dead by the time that task resumes.
 - An existing name is refused — `"new.ts" is already there` — and **nothing is
   emptied**. The check happens before the write, because
   `writeTextFile(path, "", null)` answers a duplicate with a "changed outside

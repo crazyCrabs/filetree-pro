@@ -452,6 +452,17 @@ its own `config.json`. No network.
 
 ## Watch out
 
+- **A `cx` from `render()` is dead after an `await`.** A `Context` "is valid only for the
+  call that produced it". Passing one into a closure that a task later runs throws
+  `cx is no longer valid: it was captured during an earlier call and used later` — and if
+  that closure lives inside a `cx.spawn`, the rejection is swallowed and the work simply
+  never happens, with no message anywhere. `open()` now hands its callback the task's own
+  `cx`; use that. This is why a new file opened without focus for three rounds: the focus
+  helper's first line was `cx.timer.after`, it threw, and nothing said so.
+- **A probe must enter through the same door as the real flow.** The 0023 fixes were tested
+  by probes that called `cx.spawn` themselves — so they held a valid `AsyncContext` and the
+  same code passed in the probe and failed in use. Drive the real entry point
+  (`shared(NAME.created)` here), not a convenient one.
 - **`copy` on a directory exits 0 and writes a corrupt file.** Handed a folder, `cmd /c copy`
   does not fail — it writes one *file* containing the first file it found inside, plus a
   `\x1a`. Measured: exit 0, `is a directory: no`, content `b'world\n\x1a'`. So choosing

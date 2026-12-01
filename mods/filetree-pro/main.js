@@ -1212,7 +1212,15 @@ export default class FileTree extends View {
         catch { this.folders.delete(d); }
         finally { this.pending.delete(d); }
       }));
-      if (this.current(ctx)) then?.();
+      // The task's own `cx`, not the caller's. This callback runs after an `await`, and a
+      // `Context` "is valid only for the call that produced it": the caller's `cx` is dead
+      // by now, and anything that uses it — `cx.timer.after` in particular — throws
+      // "cx is no longer valid: it was captured during an earlier call and used later".
+      // That is why a newly created file opened with its editor never focused: the throw
+      // happened inside `focusEditorSoon`, before its first timer, and `open`'s spawn
+      // swallowed it. `then` therefore receives the async context, and every caller that
+      // schedules work must use that one.
+      if (this.current(ctx)) then?.(cx);
       cx.notify();
     });
   }
@@ -2499,7 +2507,10 @@ export default class FileTree extends View {
     if (this.file) this.closePreview();
     this.setView("tree", cx);
     this.cursor = rel;
-    this.open(ancestors(rel), cx, () => {
+    // `acx` is the task's own context, handed over by `open()`; `cx` above is the caller's
+    // and is dead by the time this runs. Everything that schedules work from here on uses
+    // `acx` — see the note in `open()`.
+    this.open(ancestors(rel), cx, (acx) => {
       this.scrollTo = rel;
       if (kind !== "file") return;
       // A file this code just created is empty, so there is nothing to read and nothing to
@@ -2520,10 +2531,9 @@ export default class FileTree extends View {
         const dirty = this.code.value() !== this.base;
         if (dirty !== this.dirty) { this.dirty = dirty; cx.notify(); }
       });
-      // Taking the keyboard needs a retry, not one call — see `focusEditorSoon`, which
-      // explains why and why `editing` is never set optimistically.
-      cx.notify();
-      this.focusEditorSoon(cx);
+      // Taking the keyboard needs a retry, not one call — see `focusEditorSoon`.
+      acx.notify();
+      this.focusEditorSoon(acx);
     });
   }
 
