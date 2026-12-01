@@ -72,6 +72,25 @@ saves and clears the draft in one step.
   which is already in the panel.
 - **No draft for the Changes view or the tree.** They hold no text.
 
+## Traps found while building it
+
+- **`cx.timer.after` cannot be cancelled.** The debounce is a one-shot that compares a
+  sequence number instead: every keystroke bumps `draftSeq`, and a timer whose number no
+  longer matches returns without writing. The first attempt called `this.draftTimer()` as if
+  it were a cancel handle; it is not one, and nothing says so until the draft never lands.
+- **`reset()` changes `this.root` before closing the editor.** A draft is keyed by root, so
+  writing it after the swap files the text under the *new* folder. `reset()` now flushes
+  before the swap, and the close after it does not discard — `discard` there would delete a
+  draft under the new root that belongs to a different file with the same path.
+- **`EditorState.set_value()` raises no `change` event.** Measured: the whole text was
+  replaced, `dirty` stayed false and no draft was written. Restoring a draft does not depend
+  on it (the state is built around the draft's text and `dirty` is set explicitly), but
+  anything that rewrites the text programmatically must use `set_selected_range` +
+  `replace` instead. That is recorded in `RECIPE.md` and it changes 0029.
+- **A stale draft is the normal case after a test run.** The probe's first open came up
+  `dirty=true` because the previous run had left a draft behind — which is the feature
+  working, but it makes a "first open is clean" assertion wrong.
+
 ## Verified by
 
 - Type into a new file, press `Esc`, reopen it: the text is there and the title shows the

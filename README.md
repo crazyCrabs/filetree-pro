@@ -51,6 +51,7 @@ open at once — they read the same folder and the same repository.
 | Rename | — | `F2`, right-click menu |
 | Cut / copy / paste | — | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` on the system clipboard |
 | Markdown | rendered | rendered, **`Source`** button for its text |
+| Unsaved work | lost when the panel closes | **kept as a draft**, restored on reopen |
 | Delete | — | `d`, **to the Recycle Bin** |
 | Select several | — | `Ctrl`/`Shift`+click, `Ctrl+A` |
 | Git view | a status line | **Changes tab**: groups, per-file diff, stage / unstage / discard / commit, history |
@@ -112,7 +113,7 @@ While a file is open:
 |---|---|
 | `e` / `✎` | take the keyboard (Markdown opens as source first) |
 | `Ctrl+S` | save |
-| `Esc` | leave the editor; with unsaved changes, warns once, then discards |
+| `Esc` | leave the editor; with unsaved changes, asks Save / Discard / Cancel |
 | `r` / `↺` | reload from disk |
 | `o` / `↗` | open in the default app |
 | `n` / `Shift+n` / `+` | new file / new folder, beside the open file |
@@ -326,8 +327,8 @@ creates both directories and the file in one step.
   nothing) puts it beside, in that file's folder.
 - **With a file open in the editor**, the new thing goes in that file's folder and
   the panel returns to the tree to show it. `n`, `Shift+n` and the header's `+` all
-  work there, so you don't have to `Esc` out first. Creating is refused while the
-  open file has unsaved edits, because the new file takes its place.
+  work there, so you don't have to `Esc` out first. Unsaved edits are kept as a draft
+  when the file closes, so creating something never asks you to save first.
 - A new file opens in the editor with the caret in it, ready to type — no extra click on
   the pencil. The editor is given the keyboard by the same task that opened the file,
   because a `cx` captured in `render()` is dead by the time that task resumes.
@@ -349,6 +350,12 @@ creates both directories and the file in one step.
   and arrive a moment after the names, because the fast listing carries names only.
 - **No date column.** It cost a second process per folder and was removed for that.
   `Σ` now toggles sizes only.
+- **Drafts are capped.** One per path, kept while the text differs from the file, written
+  400 ms after typing stops. Up to 40 drafts, 256 KB each; past either the oldest go.
+  They are **plain text** in Herdr's own storage, exactly as `prefs` is — a secret typed
+  into a file and not saved is a secret in a file on disk.
+- **No draft for a read-only file.** A commit's version, a truncated read and a folder on
+  another machine have nothing to write back to, so nothing is kept for them.
 
 ## Configuration
 

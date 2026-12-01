@@ -201,6 +201,68 @@ function splitName(raw) {
   return { segs };
 }
 
+// ── drafts ────────────────────────────────────────────────────────────────────────────
+// What the editor holds that the disk does not, kept in `localStorage` so a panel that is
+// closed, reloaded or unmounted does not take three typed lines with it.
+//
+// One key per path rather than one growing blob: a keystroke rewrites one small string
+// instead of re-serialising every draft, and reading the set is a key scan. The key
+// carries the folder and the machine, so `src/a.ts` in two folders is two drafts — they
+// are two different files.
+const DRAFT = "draft:";
+// A draft larger than this is not kept. `localStorage` is a file the host writes, and a
+// 400 KB draft per file would fill it; the ceiling is stated in the README rather than
+// discovered when a save fails.
+const DRAFT_MAX = 256 * 1024;
+// Oldest go first past this many. A cap rather than an age: an age would drop the one
+// draft a person cared about after a week away, which is exactly the wrong one.
+const DRAFT_KEEP = 40;
+
+const draftKey = (root, on, rel) => DRAFT + JSON.stringify([root, on ?? null, rel]);
+
+function draftRead(root, on, rel) {
+  try {
+    const d = JSON.parse(localStorage.getItem(draftKey(root, on, rel)) ?? "null");
+    return d && typeof d.text === "string" && typeof d.base === "string" ? d : null;
+  } catch { return null; }
+}
+
+function draftWrite(root, on, rel, text, base) {
+  if (text.length > DRAFT_MAX) return false;
+  try {
+    localStorage.setItem(draftKey(root, on, rel), JSON.stringify({ text, base, at: Date.now() }));
+    return true;
+  } catch { return false; }
+}
+
+function draftDrop(root, on, rel) {
+  try { localStorage.removeItem(draftKey(root, on, rel)); } catch {}
+}
+
+// Every draft, newest first. `localStorage` has no prefix scan, so this walks the keys —
+// a few dozen at most, by the cap.
+function draftAll() {
+  const out = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(DRAFT)) continue;
+      try {
+        const d = JSON.parse(localStorage.getItem(key) ?? "null");
+        const [root, on, rel] = JSON.parse(key.slice(DRAFT.length));
+        if (d && typeof d.text === "string") out.push({ key, root, on, rel, at: d.at ?? 0 });
+      } catch {}
+    }
+  } catch {}
+  return out.sort((a, b) => b.at - a.at);
+}
+
+// Keeps the newest `DRAFT_KEEP`. Runs right after a write, so the cap costs one key walk
+// on a keystroke that already wrote, and never during a frame.
+function draftPrune() {
+  for (const d of draftAll().slice(DRAFT_KEEP)) { try { localStorage.removeItem(d.key); } catch {} }
+}
+
 // Deletes a file or a folder. Recoverable by default: on Windows it goes to the
 // Recycle Bin and on macOS to the Trash, so a mis-aimed Delete is not the end of
 // the file. Only Linux falls back to a plain unlink, since a trash CLI is not
@@ -933,6 +995,8 @@ export default class FileTree extends View {
     if (this.dialog) return this.initDialog(cx);
     this.confirm = props()?.confirm ?? null;
     if (this.confirm) return this.initConfirm(cx);
+    this.ask = props()?.ask ?? null;
+    if (this.ask) return this.initAsk(cx);
     this.handle = cx.focus_handle();
     this.scroll = VirtualListScrollHandle.new();
     // The diff's own position, so a new file starts at its first line rather than wherever
@@ -953,6 +1017,10 @@ export default class FileTree extends View {
     // Folders whose file sizes have already been read, so the pass runs once each.
     this.sizedDirs = new Set();
     this.chip = null; this.branchFlash = null; this.width = 320; this.query = ""; this.hits = null; this.searchSeq = 0;
+    // Drafts (spec 0027). `draftAt` is the path whose text is waiting for the debounce to
+    // run out; `draftTimer` is that timer, so typing again resets it instead of queueing a
+    // second write. `conflict` holds the three-answer prompt's state: { rel, mine, theirs }.
+    this.draftAt = null; this.draftTimer = null; this.conflict = null;
     // The Changes view's split: which section is folded, and how tall the diff was dragged.
     // The diff's height is a number of pixels the person set; 0 means "automatic", where the
     // list and the diff share what is left.
@@ -973,7 +1041,7 @@ export default class FileTree extends View {
     // branches is not a per-session mood.
     this.logLimit = LOG_PAGE; this.moreAsked = 0;
     this.logScope = { all: Boolean(prefs.logAll) };
-    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0; this.seenClip = shared(`${NAME}.clip`)?.n ?? 0; this.seenRename = shared(`${NAME}.rename`)?.n ?? 0; this.seenPaste = shared(`${NAME}.paste`)?.n ?? 0; this.seenRenamed = shared(`${NAME}.renamed`)?.n ?? 0;
+    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0; this.seenClip = shared(`${NAME}.clip`)?.n ?? 0; this.seenRename = shared(`${NAME}.rename`)?.n ?? 0; this.seenPaste = shared(`${NAME}.paste`)?.n ?? 0; this.seenRenamed = shared(`${NAME}.renamed`)?.n ?? 0; this.seenAnswer = shared(`${NAME}.answer`)?.n ?? 0;
     this.input = InputState.new({ placeholder: "Filter files" });
     this.input.on("change", (_e, cx) => this.search(this.input.value(), cx));
     this.input.on("submit", (_e, cx) => this.jump(cx));
@@ -1038,6 +1106,10 @@ export default class FileTree extends View {
   }
 
   reset(root, on) {
+    // The draft belongs to the folder being left, and `this.root` is about to change, so it
+    // is written before the swap — `flushDraft` reads `this.root`/`this.on` to build its
+    // key, and doing it after would file the text under the new folder.
+    this.flushDraft();
     if (this.ctx?.root) this.saved.set(this.ctx.key, { folders: this.folders, cursor: this.cursor });
     const key = JSON.stringify([root, on]), s = this.saved.get(key);
     this.ctx = { key, root, on }; this.root = root; this.on = on;
@@ -1047,6 +1119,9 @@ export default class FileTree extends View {
     this.sizes = new Map(); this.sizing = new Set(); this.error = null; this.limited = false;
     this.loading = false; this.again = false; this.watched = null; this.scrollTo = this.cursor || null;
     if (this.query) { this.query = ""; this.input?.set_value(""); }
+    // `this.root` has already moved, so the old folder's draft is safely stored above. This
+    // close only has to drop the editor: `discard` would delete a draft under the *new*
+    // folder's key, which is a different file that happens to share the path.
     this.closePreview();
   }
 
@@ -1917,11 +1992,84 @@ export default class FileTree extends View {
   }
 
   // ── preview, editing and opening ─────────────────────────────────────────────────────
-  closePreview() {
+  // Closing keeps the text if it is worth keeping: a dirty editor becomes a draft (spec
+  // 0027) rather than being thrown away, so Esc, a panel unmount and a reload all lose
+  // nothing. `discard` is the one path that throws it away for real, and it is only
+  // reached from the guard the person answered.
+  closePreview(discard = false) {
+    if (discard) {
+      const rel = this.file;
+      this.draftAt = null;
+      this.draftSeq = (this.draftSeq ?? 0) + 1;
+      if (rel) draftDrop(this.root, this.on, rel);
+    } else this.flushDraft();
     this.code?.release();
     this.code = null; this.md = null; this.file = null; this.fileError = null;
     this.base = null; this.dirty = false; this.editing = false; this.warned = false;
     this.fileRev = null;
+    this.conflict = null;
+  }
+
+  // A close the person asked for, on a file with unsaved work: ask first, in the same
+  // three-answer shape `file-editor` uses. Clean files close at once — a dialog on every
+  // second Esc would be a tax, not a guard.
+  requestClose(cx) {
+    if (!this.file) { this.closePreview(); cx.notify(); return; }
+    if (!this.dirty) { this.closePreview(); cx.notify(); return; }
+    this.flushDraft();
+    openOverlay({ mod: MOD, kind: "dialog", width: 420, height: 210, props: {
+      ask: {
+        kind: "guard", rel: this.file, root: this.root, on: this.on,
+        title: "Unsaved changes",
+        body: this.file,
+        detail: "Closing keeps a draft, so nothing is lost either way.",
+        acts: [
+          { id: "save", label: "Save", primary: true },
+          { id: "discard", label: "Discard" },
+          { id: "cancel", label: "Cancel" },
+        ],
+      },
+    } });
+  }
+
+  // Writes the pending draft now. Called on blur, on save, on close and by the debounce.
+  flushDraft() {
+    const rel = this.draftAt;
+    this.draftAt = null;
+    this.draftSeq = (this.draftSeq ?? 0) + 1;
+    if (!rel || rel !== this.file || !this.code) return;
+    // Only a writable editor has a draft: a commit's version, a truncated read and a
+    // remote folder all have `base === null`, and there is nothing to write back to.
+    if (this.base === null) return;
+    const text = this.code.value();
+    if (text === this.base) { draftDrop(this.root, this.on, rel); return; }
+    if (draftWrite(this.root, this.on, rel, text, this.base)) draftPrune();
+  }
+
+  // A keystroke changed the text: remember the path and restart the 400 ms window. The
+  // write itself happens in `flushDraft`, so a burst of typing is one `setItem`.
+  //
+  // `cx.timer.after` cannot be cancelled, so each keystroke bumps `draftSeq` and the timer
+  // compares it: only the last one to fire still matches, and the earlier ones return. A
+  // one-shot that re-checks, because there is no cancel to call.
+  queueDraft(cx) {
+    if (!this.file || !this.code || this.base === null) return;
+    this.draftAt = this.file;
+    const seq = this.draftSeq = (this.draftSeq ?? 0) + 1;
+    cx.timer.after(400, () => {
+      if (this.draftSeq !== seq) return;
+      this.flushDraft();
+    });
+  }
+
+  // The draft a freshly opened path should start from, or null. A draft whose `base` still
+  // matches the disk is restored silently — the common case is "I pressed Esc by mistake"
+  // and a dialog there is a second interruption. A draft whose base moved is a conflict.
+  draftFor(rel, disk) {
+    const d = draftRead(this.root, this.on, rel);
+    if (!d || d.text === disk) { if (d) draftDrop(this.root, this.on, rel); return null; }
+    if (d.base === disk) return { text: d.text, conflict: false };
+    return { text: d.text, conflict: true, theirs: disk };
   }
 
   // inRender: called while drawing (a request from another mod), where notify is refused.
@@ -1952,18 +2100,46 @@ export default class FileTree extends View {
         this.base = truncated || ctx.on || rev ? null : text;
         const ext = rel.includes(".") ? rel.split(".").pop().toLowerCase() : "txt";
         if (!asText && (ext === "md" || ext === "markdown" || ext === "mdx")) { this.md = value; return; }
+        // A draft from an earlier session (spec 0027). `base === null` already covers every
+        // case with nowhere to write back to — a commit's version, a truncated read, a
+        // remote folder — so those never had a draft and never look for one.
+        const draft = this.base === null ? null : this.draftFor(rel, text);
+        const shown = draft ? draft.text : value;
         const t = theme();
-        this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: this.base === null, value,
+        this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: this.base === null, value: shown,
           font_family: settings().font_family, font_size: 12,
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
         // Typing only edits once the editor has the keyboard (a click or Enter); until
         // then the list's keys still work. `editing` keeps those keys out of the text.
-        this.code.on("focus", (_e, cx) => { this.editing = true; cx.notify(); });
-        this.code.on("blur", (_e, cx) => { this.editing = false; cx.notify(); });
+        this.code.on("focus", (_e, cx) => { this.editing = true; this.flushDraft(); cx.notify(); });
+        this.code.on("blur", (_e, cx) => { this.editing = false; this.flushDraft(); cx.notify(); });
         this.code.on("change", (_e, cx) => {
           const dirty = this.code.value() !== this.base;
+          this.queueDraft(cx);
           if (dirty !== this.dirty) { this.dirty = dirty; cx.notify(); }
         });
+        if (draft) {
+          // The draft is dirty by definition — its text differs from the base it began
+          // from. Restored silently unless the disk moved underneath it, which is the one
+          // case that has to ask (see `takeAnswer`).
+          this.dirty = true;
+          if (draft.conflict) {
+            this.conflict = { rel, mine: draft.text, theirs: draft.theirs };
+            openOverlay({ mod: MOD, kind: "dialog", width: 460, height: 230, props: {
+              ask: {
+                kind: "conflict", rel, root: ctx.root, on: ctx.on,
+                title: "This file changed on disk",
+                body: `${rel} was edited while your draft was open.`,
+                detail: "Keep yours, use the disk's version, or see both side by side.",
+                acts: [
+                  { id: "mine", label: "Keep mine", primary: true },
+                  { id: "theirs", label: "Use theirs" },
+                  { id: "both", label: "Show both" },
+                ],
+              },
+            } });
+          } else notify({ title: "Draft restored", body: `${rel} · Ctrl+S saves it`, level: "info", timeout: 2500 });
+        }
         if (this.focusEditor) { this.focusEditor = false; this.focusEditorSoon(cx); }
       } catch { if (this.file === rel && this.current(ctx)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
       finally { cx.notify(); }
@@ -2029,6 +2205,10 @@ export default class FileTree extends View {
         await writeTextFile(abs, text, expected);
         if (this.file !== rel) return;
         this.base = text; this.dirty = false;
+        // The disk has it now, so there is nothing left to restore (spec 0027).
+        this.draftAt = null;
+        this.draftSeq = (this.draftSeq ?? 0) + 1;
+        draftDrop(ctx.root, ctx.on, rel);
         notify({ title: "Saved", body: rel, level: "info", timeout: 1500 });
         this.refresh(cx);
       } catch (e) {
@@ -2186,7 +2366,10 @@ export default class FileTree extends View {
     // Marks are keys: "section:path" in the Changes view, the path in the tree.
     const bare = (k) => (k.includes(":") ? k.slice(k.indexOf(":") + 1) : k);
     for (const m of [...this.marks]) if (under(bare(m))) this.marks.delete(m);
-    if (this.file && under(this.file)) this.closePreview();
+    // A draft for a path that is gone would resurrect it the next time something opened
+    // that name, which is a file nobody asked for (spec 0027).
+    for (const d of draftAll()) if (d.root === this.root && d.on === this.on && under(d.rel)) draftDrop(d.root, d.on, d.rel);
+    if (this.file && under(this.file)) this.closePreview(true);
     if (this.cursor && under(bare(this.cursor))) this.cursor = dirOf(list[0]);
     this.refresh(cx);
   }
@@ -2199,10 +2382,10 @@ export default class FileTree extends View {
   // replaces this one, which would drop the edits without a word.
   newThing(kind, cx) {
     if (!this.root) return;
-    if (this.file && this.dirty) {
-      notify({ title: "Unsaved changes", body: `${this.file} · Ctrl+S saves before creating here`, level: "warning", timeout: 4000 });
-      return;
-    }
+    // Unsaved text is no longer a reason to refuse: creating a file closes this one, and
+    // closing writes a draft (spec 0027), so nothing is lost. It used to notify and stop,
+    // which meant "Ctrl+S first" for work the panel was perfectly able to keep.
+    if (this.file && this.dirty) this.flushDraft();
     let dir;
     if (this.file) dir = dirOf(this.file);
     else {
@@ -2498,6 +2681,18 @@ export default class FileTree extends View {
     this.marks = new Set([...this.marks].map(remap));
     if (this.cursor) this.cursor = remap(this.cursor);
     if (this.file) this.file = map(this.file);
+    // A draft follows its file: a rename moves the key, so the text is still found under
+    // the new name and is not left behind as an orphan under the old one (spec 0027).
+    if (!this.on) {
+      for (const d of draftAll()) {
+        if (d.root !== this.root || d.on !== null || d.rel !== from && !d.rel.startsWith(from + "/")) continue;
+        const next = map(d.rel);
+        try {
+          const raw = localStorage.getItem(d.key);
+          if (raw) { localStorage.setItem(draftKey(this.root, null, next), raw); localStorage.removeItem(d.key); }
+        } catch {}
+      }
+    }
     // The editor's `base` was read from the old path; saving writes to the new one, so the
     // snapshot still matches — the bytes did not change, only the name.
     this.refresh(cx);
@@ -2522,13 +2717,18 @@ export default class FileTree extends View {
       const t = theme();
       this.file = rel; this.fileRev = null; this.md = null; this.fileError = null;
       this.base = ""; this.dirty = false; this.warned = false;
+      // A file that was just created is empty, so any draft under its path is from a file
+      // that used to be there and is not this one. Dropping it keeps a new file from
+      // opening with a stranger's text in it.
+      draftDrop(this.root, this.on, rel);
       this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: false, value: "",
         font_family: settings().font_family, font_size: 12,
         syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
-      this.code.on("focus", (_e, cx) => { this.editing = true; cx.notify(); });
-      this.code.on("blur", (_e, cx) => { this.editing = false; cx.notify(); });
+      this.code.on("focus", (_e, cx) => { this.editing = true; this.flushDraft(); cx.notify(); });
+      this.code.on("blur", (_e, cx) => { this.editing = false; this.flushDraft(); cx.notify(); });
       this.code.on("change", (_e, cx) => {
         const dirty = this.code.value() !== this.base;
+        this.queueDraft(cx);
         if (dirty !== this.dirty) { this.dirty = dirty; cx.notify(); }
       });
       // Taking the keyboard needs a retry, not one call — see `focusEditorSoon`.
@@ -2575,10 +2775,12 @@ export default class FileTree extends View {
     const shift = e.modifiers?.shift;
     if (this.file) {
       if (k === "escape" || k === "left" || k === "h") {
-        if (this.dirty && !this.warned) {
-          this.warned = true;
-          notify({ title: "Unsaved changes", body: `${this.file} · Ctrl+S saves, Esc again discards`, level: "warning", timeout: 4000 });
-        } else this.closePreview();
+        // A dirty file asks once (spec 0027): Save, Discard, Cancel. `warned` remembers a
+        // Cancel so the same Esc does not ask again until the file is clean — and the
+        // second Esc then closes *keeping* the draft, because with drafts closing never
+        // loses anything. "Discard" is the only answer that throws it away.
+        if (this.dirty && !this.warned) { this.requestClose(cx); cx.stop_propagation(); cx.notify(); return; }
+        this.closePreview();
       }
       // New file / folder work with a file open too: they land in that file's folder
       // and the panel goes back to the tree to show the result. newThing refuses them
@@ -3471,6 +3673,114 @@ export default class FileTree extends View {
     });
   }
 
+  // A question with N answers (spec 0027). One dialog copy, one shape: the guard on a
+  // dirty close and the three-answer draft conflict are the same widget with different
+  // rows, because both are "this cannot proceed without you choosing".
+  //
+  // The answer goes out through `shared()`: this copy is an overlay and cannot touch the
+  // panel's state. `act` names which answer, and the panel decides what it means — so the
+  // dialog stays a question and never grows an opinion about drafts.
+  initAsk(cx) {
+    const p = props().ask;
+    this.askState = {
+      kind: p.kind ?? "guard", rel: p.rel ?? null, root: p.root ?? "", on: p.on ?? null,
+      title: p.title ?? "", body: p.body ?? "", detail: p.detail ?? "",
+      acts: Array.isArray(p.acts) ? p.acts.map((a) => ({ id: a.id, label: a.label, primary: Boolean(a.primary) })) : [],
+    };
+    this.askHandle = cx.focus_handle();
+    this.askHandle.focus();
+  }
+
+  answer(id) {
+    const a = this.askState;
+    setShared(`${NAME}.answer`, { root: a.root, on: a.on, rel: a.rel, kind: a.kind, answer: id, n: Date.now() });
+    closeOverlay(props().overlay);
+  }
+
+  renderAsk(cx) {
+    const t = theme(), R = frameLook().radius, a = this.askState;
+    const button = (id, text, primary) => h_flex().id(`ft-ask-${id}`).h(32).px(14).items_center().rounded(8).border_1()
+      .border_color(primary ? t.ansi1 : t.input).bg(primary ? t.ansi1 : t.raised)
+      .text_color(primary ? t.background : t.foreground).text_size(12.5).font_medium().cursor_pointer()
+      .hover((s) => s.opacity(0.88)).on_click((_e, cx) => { this.answer(id); cx.stop_propagation(); }).child(text);
+    return v_flex().id("ft-ask").size_full().min_h(0).p(18).gap(0).rounded(R).bg(t.popover).text_color(t.foreground)
+      .track_focus(this.askHandle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") { this.answer("cancel"); cx.stop_propagation(); }
+        else if (e.key === "enter") {
+          const first = a.acts.find((x) => x.primary) ?? a.acts[0];
+          if (first) this.answer(first.id);
+          cx.stop_propagation();
+        }
+      })
+      .child(h_flex().items_center().pb(10)
+        .child(div().flex_1().text_size(15).font_semibold().child(a.title))
+        .child(div().text_size(11).text_color(t.dim).child("Esc")))
+      .child(div().pb(6).text_size(12.5).whitespace_normal().child(a.body))
+      .when(Boolean(a.detail), (el) => el.child(div().pb(14).text_size(11.5).text_color(t.dim).whitespace_normal().child(a.detail)))
+      .child(h_flex().gap(8).justify_end().children(a.acts.map((x) => button(x.id, x.label, x.primary))));
+  }
+
+  // What an answer from the ask dialog means (spec 0027). Two kinds share the widget:
+  // "guard" is the close of a dirty file, "conflict" is a draft whose base moved on disk.
+  takeAnswer(ans, cx) {
+    if (ans.kind === "guard") {
+      if (ans.answer === "save") { this.save(cx); return; }
+      if (ans.answer === "discard") { this.closePreview(true); cx.notify(); return; }
+      // Cancel: stay exactly where the person was, and remember the answer so Esc does not
+      // ask again for the same file until it is clean (the guard is a guard, not a loop).
+      this.warned = true;
+      cx.notify();
+      return;
+    }
+    if (ans.kind === "conflict") {
+      const c = this.conflict;
+      if (!c || c.rel !== ans.rel) return;
+      if (ans.answer === "mine") {
+        // Keep the draft's text, but take the disk's bytes as the new base: the next save
+        // then replaces what is on disk instead of being refused as a stale write.
+        this.base = c.theirs;
+        this.conflict = null;
+        this.dirty = true;
+        notify({ title: "Kept your draft", body: `${c.rel} · Ctrl+S replaces the file`, level: "info", timeout: 2500 });
+      } else if (ans.answer === "theirs") {
+        // The disk wins and the draft goes with it, so reopening does not resurrect it.
+        draftDrop(this.root, this.on, c.rel);
+        this.conflict = null;
+        const rel = c.rel, rev = this.fileRev;
+        this.show(rel, cx, false, false, rev);
+        return;
+      } else if (ans.answer === "both") {
+        // Both sides in the diff, which already draws two panes of one path.
+        this.conflict = null;
+        this.showConflict(c.rel, c.mine, c.theirs, cx);
+      } else { this.conflict = null; }
+      cx.notify();
+    }
+  }
+
+  // The two sides of a draft conflict, in the panel's own two-column diff. Reuses
+  // `diffSides`/`splitRow` rather than a second renderer: a conflict is two texts and that
+  // is exactly what the diff view already draws.
+  showConflict(rel, mine, theirs, cx) {
+    const rows = [];
+    const a = theirs.split("\n"), b = mine.split("\n");
+    // A plain line-by-line pairing is enough here: the two texts are the same file, so
+    // their lines mostly line up, and a real LCS would only matter for a rewrite.
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      if (a[i] === b[i]) rows.push({ kind: " ", o: i + 1, n: i + 1, number: i + 1, text: a[i] ?? "" });
+      else {
+        if (a[i] !== undefined) rows.push({ kind: "-", o: i + 1, number: i + 1, text: a[i] });
+        if (b[i] !== undefined) rows.push({ kind: "+", n: i + 1, number: i + 1, text: b[i] });
+      }
+    }
+    this.view = "changes";
+    this.chg = { ...emptyChg(), diffOf: `conflict:${rel}`, diff: rows, diffNote: "disk ← → your draft" };
+    this.closePreview();
+    this.conflict = null;
+    cx.notify();
+  }
+
   renderConfirm(cx) {
     const t = theme(), R = frameLook().radius, d = this.cfd;
     const button = (id, text, primary, act) => h_flex().id(id).h(32).px(14).items_center().rounded(8).border_1()
@@ -3567,6 +3877,7 @@ export default class FileTree extends View {
     if (this.menu) return this.renderMenu(cx);
     if (this.dialog) return this.renderDialog(cx);
     if (this.confirm) return this.renderConfirm(cx);
+    if (this.ask) return this.renderAsk(cx);
     this.sync(cx);
     const req = shared(`${NAME}.preview`);
     if (req && req.n !== this.seenPreview) { this.seenPreview = req.n; if (req.root === this.root) this.show(req.rel, cx, true); }
@@ -3581,6 +3892,13 @@ export default class FileTree extends View {
     if (made && made.n !== this.seenCreated) {
       this.seenCreated = made.n;
       if (made.root === this.root) this.revealCreated(made.rel, made.kind, cx);
+    }
+    // An answer from the ask dialog (spec 0027): the close guard, or a draft conflict.
+    // It arrives as data because the dialog is a second copy of this mod.
+    const ans = shared(`${NAME}.answer`);
+    if (ans && ans.n !== this.seenAnswer) {
+      this.seenAnswer = ans.n;
+      if (ans.root === this.root) this.takeAnswer(ans, cx);
     }
     // A confirm copy deleted something: drop the path (and a folder's subtree) from
     // the tree at once, then re-read so git counts and the summary follow.
@@ -3643,7 +3961,7 @@ export default class FileTree extends View {
     // "expected a number, got nil".
     const scopeBtn = (id, label, tip, on, fn) => this.scopeBtn(id, label, tip, on, fn, t, R);
     const header = h_flex().h(look.header).flex_none().px(8).gap(4).items_center().bg(t.chrome).border_b(1).border_color(t.border).text_size(12)
-      .when(Boolean(this.file), (el) => el.child(btn("ft-back", svg(ICON("chevron-left")).size(12), "Back to the files (Esc)", false, () => this.closePreview())))
+      .when(Boolean(this.file), (el) => el.child(btn("ft-back", svg(ICON("chevron-left")).size(12), "Back to the files (Esc)", false, (cx) => this.requestClose(cx))))
       .when(Boolean(this.file), (el) => el.child(image(fileIcon(this.file, false, false, settings().dark !== false)).size(14).flex_none()))
       .child(div().flex_1().min_w(0).truncate().font_medium().text_color(this.file ? t.foreground : t.muted).child(title))
       .when(Boolean(this.file), (el) => el

@@ -41,9 +41,14 @@ the count reads `5000+` in that case.
 
 `Enter` and `Ctrl+G` go to the next match, `Shift+Enter` and `Ctrl+Shift+G` to the previous,
 wrapping at the ends. Stepping selects the match with
-`code.set_selected_range({ start, end })` and scrolls it into view. The editor is a native
-element with its own scrolling, so the scroll is requested through the editor rather than by
-the panel — the panel has no scroll handle for it.
+`code.set_selected_range({ start, end })`.
+
+**It cannot scroll the match into view.** `EditorState` exposes no `reveal`/`scroll_to`, and
+`ScrollHandle.scroll_to_item` works only on `overflow_*_scroll` elements and virtual lists —
+never on an `Editor` (measured against `gpui-kit.d.ts`). So the match is selected and the
+count says where it is, but a match far down the file stays off screen until the person
+scrolls. This is stated here rather than papered over: the alternative was a fake "revealed"
+state that would look right in a test and do nothing in use.
 
 ### Replacing
 
@@ -52,7 +57,11 @@ the panel — the panel has no scroll handle for it.
 - **Replace** replaces the current match and steps to the next, one undo step.
 - **Replace All** does every match in **one** `code.replace` over a rebuilt string, not one
   call per match, so it is one undo step and does not fight the editor's own change events
-  once per match. The rebuilt text goes through `set_value`, and `dirty` is recomputed.
+  once per match.
+
+  It must go through `set_selected_range` + `replace`, **not** `set_value`: measured,
+  `set_value` raises no `change` event, so `dirty` stayed false and no draft was written —
+  the editor and the panel would disagree about whether the file had been edited.
 
 ## What this deliberately does not do
 

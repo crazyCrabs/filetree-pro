@@ -452,6 +452,14 @@ its own `config.json`. No network.
 
 ## Watch out
 
+- **`EditorState.set_value()` raises no `change` event.** Measured: setting the whole text
+  left `dirty` false and wrote no draft, so the editor and the panel disagreed about
+  whether the file had been edited. `replace()` does emit `change` ("as typing would, one
+  undo step"), so anything that rewrites the text programmatically — Replace All in
+  particular — goes through `set_selected_range` + `replace`, never `set_value`.
+- **`EditorState` has no way to scroll a selection into view.** There is no `reveal`, and
+  `ScrollHandle.scroll_to_item` only works on `overflow_*_scroll` elements and virtual
+  lists, never on an `Editor`. A find bar can select a match; it cannot bring it on screen.
 - **A `cx` from `render()` is dead after an `await`.** A `Context` "is valid only for the
   call that produced it". Passing one into a closure that a task later runs throws
   `cx is no longer valid: it was captured during an earlier call and used later` — and if
