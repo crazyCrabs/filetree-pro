@@ -68,11 +68,21 @@ function relTo(root, abs) {
   if (!root || !abs) return null;
   // The folder watch reports Windows paths in their long form (`\\?\C:\...`), which
   // shares no prefix with the root as the panel holds it. Left alone, every changed path
-  // resolved to null and the refresh fell back to reloading every open folder.
+  // resolved to null and the refresh fell back to reloading every open folder. The system
+  // clipboard reports them that way too, so both sides are cleaned here.
   const clean = (p) => p.replace(/^\\\\\?\\/, "").replace(/\\/g, "/");
   const a = clean(abs), r = clean(root).replace(/\/+$/, "");
-  if (a === r) return "";
-  return a.startsWith(r + "/") ? a.slice(r.length + 1) : null;
+  // Windows paths are case-insensitive, so a clipboard path that differs only in case is
+  // the same file. Folding both sides for the comparison — and only for it — is what makes
+  // `c:\users\...` and `C:\Users\...` the same folder. The returned relative path keeps the
+  // clipboard's own spelling, so the move still names the file as it really is.
+  //
+  // Read from the path, not from `window().platform`: a remote folder is a POSIX tree even
+  // when the panel runs on Windows, and folding case there would merge `A` with `a`.
+  const win = /^[a-zA-Z]:[\\/]/.test(abs) || /^[a-zA-Z]:[\\/]/.test(root);
+  const fold = (p) => (win ? p.toLowerCase() : p);
+  if (fold(a) === fold(r)) return "";
+  return fold(a).startsWith(fold(r) + "/") ? a.slice(r.length + 1) : null;
 }
 const stronger = (a, b) => (!a ? b : (RANK[b] ?? 0) > (RANK[a] ?? 0) ? b : a);
 
@@ -2391,23 +2401,34 @@ export default class FileTree extends View {
       }
       // The names already in the target folder, read from disk rather than from `rows()`:
       // `rows()` is built from the cached listing, which does not yet know about a file the
-      // previous paste in this same loop just wrote — that is why a second paste collided
-      // instead of becoming `name (2)`. `listDir` is the same reader the tree uses, so a
-      // remote folder and a folder too big for `readdir` behave the same way here.
+      // previous paste in this same loop just wrote. `listDir` is the same reader the tree
+      // uses, so a remote folder and a folder too big for `readdir` behave the same way.
+      //
+      // A failure here is reported and the paste stops. It used to be swallowed, and an
+      // empty `taken` then made `freeName` return the original name — so the paste collided
+      // with what was already in the folder, and the failure read as "a file of that name
+      // already exists" rather than "the folder could not be read".
       const taken = new Set();
       try {
         for (const e of (await listDir(join(root, into), null)).entries) taken.add(e.name);
-      } catch { /* an unlistable folder will fail on the move anyway */ }
+      } catch (e) {
+        notify({ title: "Cannot read that folder", body: `${into || "."}: ${String(e?.message ?? e)}`, level: "error", timeout: 4000 });
+        return;
+      }
       const failed = [], moved = [], made = [];
       for (const abs of inside) {
         const src = relTo(root, abs);
         const base = baseOf(src);
+        // A cut into the folder the file already lives in is a no-op, not a rename. Checked
+        // before `freeName`, because `freeName` would hand back `name (2)` — the target
+        // listing already holds the name — and the file would be renamed by a cut that was
+        // asked to do nothing. A *copy* into that folder is the case that wants `(2)`.
+        if (clip.cut && dirOf(src) === into) continue;
         const name = freeName(base, taken, "");
         const dir = into ? `${into}/${name}` : name;
         const dest = join(root, dir);
-        if (dir === src) { failed.push(`${src}: already here`); continue; }
         try {
-          await (clip.cut ? movePath(abs, dest, null) : copyPath(abs, dest, null, this.dirOfRel(src)));
+          await (clip.cut ? movePath(abs, dest, null) : copyPath(abs, dest, null, await this.dirOfRel(src, ctx)));
           taken.add(name);
           (clip.cut ? moved : made).push(dir);
         } catch (e) { failed.push(`${src}: ${String(e?.message ?? e)}`); }
@@ -2425,10 +2446,22 @@ export default class FileTree extends View {
     });
   }
 
-  // Whether a path in the tree is a folder, for `copyPath`'s choice of `copy` vs `xcopy`.
-  dirOfRel(rel) {
-    const row = this.rows().find((r) => r.rel === rel);
-    return Boolean(row?.e?.dir);
+  // Whether a path is a folder, for `copyPath`'s choice of `copy` vs `xcopy`. This used to
+  // ask `rows()`, which only holds folders that are **open** in the tree — so a collapsed
+  // folder answered "no", and `copyPath` ran `copy` instead of `xcopy`. Measured: `copy` on
+  // a directory exits 0 and writes a *file* containing the first file inside it plus a
+  // Ctrl-Z, silently replacing the folder with corrupt data.
+  //
+  // The answer is a fact about the filesystem, not about what is on screen, so it is read
+  // from the listing of the path's parent — the same `listDir` the tree uses, which reports
+  // `dir` per entry. `stat` would be more direct, but `fs/promises` here is a whitelist and
+  // `stat` is not on it; a missing export makes the whole module fail to load.
+  async dirOfRel(rel, ctx) {
+    const parent = dirOf(rel), name = baseOf(rel);
+    try {
+      const { entries } = await listDir(join(ctx.root, parent), ctx.on);
+      return Boolean(entries.find((e) => e.name === name)?.dir);
+    } catch { return false; }
   }
 
   // Every place a path is a key has to move with the file: the cached listing entry, the

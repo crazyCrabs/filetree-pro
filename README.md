@@ -173,6 +173,15 @@ duplicates instead of moving something that is no longer there.
   about where its folder goes, and that is a drag-and-drop question, not a paste one.
 - **Local folders only.** The system file clipboard holds local paths; on a folder on
   another machine the cut and copy items say so instead of writing paths that cannot work.
+- A **folder** is copied as a tree, whether or not it is expanded in the panel. The choice
+  between copying a file and copying a tree is made by looking at the path, not at what is
+  on screen — asking the tree once made a collapsed folder be copied as a single file.
+- Windows reports some paths in long form (`\\?\C:\...`) and the clipboard can hand back a
+  path in a different case. Both are recognised as the same file, because on Windows they
+  are. On a Linux or macOS folder, case is still significant.
+- If the target folder cannot be read, the paste says so and does nothing. It used to
+  proceed with no known names and then collide, which read as "a file of that name already
+  exists".
 
 ## Changes
 

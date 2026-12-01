@@ -452,6 +452,25 @@ its own `config.json`. No network.
 
 ## Watch out
 
+- **`copy` on a directory exits 0 and writes a corrupt file.** Handed a folder, `cmd /c copy`
+  does not fail — it writes one *file* containing the first file it found inside, plus a
+  `\x1a`. Measured: exit 0, `is a directory: no`, content `b'world\n\x1a'`. So choosing
+  `copy` over `xcopy` is not a cosmetic mistake, it replaces a folder with garbage and
+  reports success. The choice must come from the filesystem, not from `rows()`: `rows()`
+  only holds folders that are **open**, so a collapsed folder used to answer "not a folder".
+- **`move` and `copy` disagree about collisions.** `move /y` onto an existing file replaces
+  it; `move` of a *locked* file fails with exit 1. Neither ever says "already exists" — that
+  message came from this mod's own name check, which ran against an empty listing when the
+  target folder could not be read.
+- **`relTo` must fold case on Windows and must not on POSIX.** A clipboard path in a
+  different case is the same file on Windows and a different one on Linux. Deciding from
+  the path (`/^[a-zA-Z]:[\\/]/`) rather than from `window().platform` keeps a remote POSIX
+  folder correct while the panel runs on Windows. The returned relative path keeps the
+  clipboard's spelling — the move needs the real name.
+- **`fs/promises` has no `stat` here.** It is a whitelist (`exists, mkdir, readFile, readdir,
+  rmdir, unlink, writeFile`) and importing a name that is not on it makes the whole module
+  fail to load, which shows as "filetree-pro did not load". To learn whether a path is a
+  folder, list its parent and read `dir` from the entry.
 - **A `git` call costs ~20 ms in this runtime before `git` does anything.** Measured on a
   small repository: 25–36 ms run directly, 45–57 ms through the mod's `exec`. So the number
   of processes matters more than the work each one does — four reads in a row was the whole
