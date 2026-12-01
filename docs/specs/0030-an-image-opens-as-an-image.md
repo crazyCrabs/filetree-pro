@@ -73,9 +73,29 @@ same ceiling.
 - **No cleanup of `data/preview`.** A stale copy is inert. Pruning it would need a policy
   about when a name might still be on screen; the folder is small and is the mod's own.
 
+## Traps found while building it
+
+- **`NativeElement` has no `object_fit`.** `image()` returns a `NativeElement`, and the
+  builder chain it carries has `max_w_full`/`max_h_full` but nothing that says "contain".
+  So the image is given a clipping box and kept inside it; a very tall image shows at its
+  natural height and is cropped. That is the honest result of the API rather than a fit
+  mode this spec promised and could not deliver.
+- **`cmd`'s `%~zI` does not survive `exec`'s argument form.** A `for %I in (...)` loop needs
+  `%I` to reach `cmd` unexpanded, and the array form does not guarantee that — measured: the
+  size came back `null` and the mtime fell back to `Date.now()`, which meant every open
+  produced a new staged name. Size and mtime now come from one PowerShell `Get-Item`.
+- **A probe that reads state too early sees `null`.** The staging task finishes after
+  `show()` returns, so `this.img` was still null when the probe looked. Two diagnostics
+  said the guard blocked the assignment; the guard was fine and the read was early. The
+  same shape as the 0026 lesson: measure the thing that runs, not the thing that returned.
+
 ## Verified by
 
 - Open a PNG from the tree: the image is drawn, the line under it names its size and path.
+  Confirmed on a screenshot of `preview.png`: drawn centred in the panel, the footer reading
+  `preview.png  229 KB`.
+- The staged copy lands in `mods/filetree-pro/data/preview/<hash>-<mtime>.png`, and its name
+  changes when the file does — measured across two runs of the same file.
 - Overwrite that PNG from a shell, press `r`: the new bytes are shown (the name changed).
 - Open a 60 MB file: refused with the size named, and no copy is made.
 - Open a file with no extension that is really a PNG: it stays "no text preview", because the

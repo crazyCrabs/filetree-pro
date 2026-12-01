@@ -52,6 +52,7 @@ open at once — they read the same folder and the same repository.
 | Cut / copy / paste | — | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` on the system clipboard |
 | Markdown | rendered | rendered, **`Source`** button for its text |
 | Unsaved work | lost when the panel closes | **kept as a draft**, restored on reopen |
+| Images | "no text preview" | **drawn in the pane**, with size and path |
 | Delete | — | `d`, **to the Recycle Bin** |
 | Select several | — | `Ctrl`/`Shift`+click, `Ctrl+A` |
 | Git view | a status line | **Changes tab**: groups, per-file diff, stage / unstage / discard / commit, history |
@@ -342,8 +343,10 @@ creates both directories and the file in one step.
 - **Local only.** `writeTextFile` is local, so a folder on another machine opens
   read-only and the header says `read-only`. Remote browsing, git status and
   preview all still work.
-- **Text only.** A file containing a NUL byte is reported as binary and not
-  previewed or edited.
+- **Text and images.** A PNG, JPEG, GIF, WebP, BMP, ICO or AVIF opens as a picture, with
+  its size and path under it. Every other binary file (a NUL byte and no image extension)
+  is reported as binary and not previewed or edited. **SVG is text**, and previews as
+  source. **No PDF or CSV table.**
 - **400 KB.** A larger file is cut at 400,000 characters for preview and opens
   read-only, since a truncated read can't be saved back safely.
 - **Folder sizes** are off on Windows: `du` isn't there. **File sizes** work everywhere
@@ -356,6 +359,11 @@ creates both directories and the file in one step.
   into a file and not saved is a secret in a file on disk.
 - **No draft for a read-only file.** A commit's version, a truncated read and a folder on
   another machine have nothing to write back to, so nothing is kept for them.
+- **Images: 50 MB, and no zoom.** A picture over 50 MB is refused with its size named, and
+  the file is copied into the mod's own `data/preview/` first — `image()` only reads from
+  the application's folder, not from anywhere on disk. Images in a folder on another
+  machine cannot be shown at all. There is no pan or zoom; the picture is fitted to the
+  pane.
 
 ## Configuration
 

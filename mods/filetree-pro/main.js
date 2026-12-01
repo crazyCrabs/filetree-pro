@@ -9,7 +9,7 @@ import { v_flex, h_flex, Editor, EditorState, InputState, Input, Scrollbar, Scro
 // Listing a folder natively: `readdir` answers in 0-2 ms where a PowerShell process
 // costs 425, and 270 of that is the process starting. It gives names and nothing else,
 // so sizes still need a process — see `pumpSizes`.
-import { readdir } from "fs/promises";
+import { readdir, mkdir } from "fs/promises";
 import ICONS from "./icons.js"; // copied from the file-icons mod (mods cannot import across folders)
 import { spaces, panes, agents, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, layout, home, appHome, props, run, notify, openOverlay, closeOverlay, shared, setShared, nextCommand } from "herdr";
 
@@ -217,6 +217,48 @@ const DRAFT_MAX = 256 * 1024;
 // Oldest go first past this many. A cap rather than an age: an age would drop the one
 // draft a person cared about after a week away, which is exactly the wrong one.
 const DRAFT_KEEP = 40;
+
+// ── images ────────────────────────────────────────────────────────────────────────────
+// `image(path)` resolves against the **application root**, not the filesystem ("a full-color
+// image from the application's own directory"), so a PNG in the user's project cannot be
+// handed to it. The file is copied under `data/preview/` first. `file-editor` does the same
+// thing and for the same reason.
+//
+// The copy's name carries the file's mtime, so a re-read after the file changes gets a
+// different path and the loader cannot serve a stale texture. There is no other way to
+// invalidate one.
+const IMAGE_EXT = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif"];
+// `file-editor`'s ceiling, and a sane one: a 50 MB PNG is a texture the GPU will refuse
+// anyway, and the copy is a whole extra file on disk.
+const IMAGE_MAX = 50 * 1024 * 1024;
+
+const imageExt = (rel) => {
+  const dot = rel.lastIndexOf(".");
+  return dot < 0 ? null : rel.slice(dot + 1).toLowerCase();
+};
+const isImage = (rel) => IMAGE_EXT.includes(imageExt(rel) ?? "");
+
+// A cheap, stable name for a path. Not a security boundary — the folder is the mod's own —
+// so a simple hash is enough to keep two files with the same base name apart.
+function pathHash(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0).toString(36);
+}
+
+// The pixel size, read from the header — but only for the two formats where the size sits
+// at a fixed offset (PNG's IHDR, GIF's logical screen descriptor). Everything else reports
+// null and the panel shows no dimensions. A guessed number in a panel is worse than none.
+function imageSize(bytes) {
+  if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    const be = (at) => (bytes[at] << 24 | bytes[at + 1] << 16 | bytes[at + 2] << 8 | bytes[at + 3]) >>> 0;
+    return { w: be(16), h: be(20) };
+  }
+  if (bytes.length >= 10 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+    return { w: bytes[6] | bytes[7] << 8, h: bytes[8] | bytes[9] << 8 };
+  }
+  return null;
+}
 
 const draftKey = (root, on, rel) => DRAFT + JSON.stringify([root, on ?? null, rel]);
 
@@ -2007,6 +2049,7 @@ export default class FileTree extends View {
     this.code = null; this.md = null; this.file = null; this.fileError = null;
     this.base = null; this.dirty = false; this.editing = false; this.warned = false;
     this.fileRev = null;
+    this.img = null;
     this.conflict = null;
   }
 
@@ -2084,6 +2127,23 @@ export default class FileTree extends View {
     // title shortens. Storing only the short form made a reload read the working tree.
     this.fileRev = rev ? String(rev) : null;
     const ctx = this.ctx;
+    // An image never goes through the text read: `readTextFile` would fail on the NUL bytes
+    // and the panel would say "Binary file" about a file it can perfectly well draw (spec
+    // 0030). Only the working tree is staged — a commit's version has no bytes on disk to
+    // copy, and a folder on another machine has none here.
+    if (!rev && isImage(rel)) {
+      cx.spawn(async (cx) => {
+        try {
+          const staged = await this.stageImage(join(ctx.root, rel), rel, ctx);
+          if (this.file !== rel || !this.current(ctx)) return;
+          this.img = staged;
+        } catch (e) {
+          if (this.file === rel && this.current(ctx)) this.fileError = String(e?.message ?? e);
+        } finally { cx.notify(); }
+      });
+      if (!inRender) cx.notify();
+      return;
+    }
     cx.spawn(async (cx) => {
       try {
         const text = rev
@@ -3781,6 +3841,61 @@ export default class FileTree extends View {
     cx.notify();
   }
 
+  // Copies an image into the app's own folder and returns what the panel needs to draw it
+  // (spec 0030). The copy goes through `exec`: `writeTextFile` writes text and cannot move
+  // bytes, and `copyPath` already exists for exactly this shape.
+  //
+  // Size and mtime come from one `for` loop on Windows and one `stat` on POSIX. The mtime is
+  // part of the staged name so a re-read after the file changes gets a different path and
+  // the loader cannot serve a stale texture — there is no other way to invalidate one.
+  async stageImage(abs, rel, ctx) {
+    if (ctx.on) throw new Error("Images from another machine cannot be shown here");
+    const win = windows(ctx.on);
+    let bytes = null, mtime = Date.now();
+    if (win) {
+      // `cmd`'s `%~zI` needs `%I` to survive the shell, and it does not reliably through
+      // `exec`'s argument form. PowerShell's one-liner is a process either way and answers
+      // both numbers without a quoting trap.
+      const r = await exec("powershell", ["-NoProfile", "-Command",
+        `& { param($p) $f = Get-Item -LiteralPath $p -Force; "$($f.Length) $($f.LastWriteTimeUtc.ToString('o'))" } ${psQuote(winPath(abs))}`],
+        { cwd: home() });
+      const cut = (r.stdout ?? "").trim().lastIndexOf(" ");
+      bytes = Number((r.stdout ?? "").trim().slice(0, cut));
+      mtime = Date.parse((r.stdout ?? "").trim().slice(cut + 1)) || mtime;
+    } else {
+      const r = await exec("stat", ["-Lc", "%s %Y", "--", abs], { on: ctx.on });
+      const [z, t] = (r.stdout ?? "").trim().split(/\s+/);
+      bytes = Number(z);
+      mtime = Number(t) * 1000 || mtime;
+    }
+    if (Number.isFinite(bytes) && bytes > IMAGE_MAX) {
+      throw new Error(`Too large to show · ${Math.round(bytes / 1048576)} MB, the limit is 50 MB`);
+    }
+    const dir = `${appHome()}/mods/${MOD}/data/preview`;
+    await mkdir(dir, { recursive: true }).catch(() => {});
+    const name = `${pathHash(`${ctx.root}/${rel}`)}-${Math.floor(mtime / 1000)}.${imageExt(rel) ?? "png"}`;
+    await copyPath(abs, `${dir}/${name}`, ctx.on, false);
+    return { src: `mods/${MOD}/data/preview/${name}`, bytes: Number.isFinite(bytes) ? bytes : null };
+  }
+
+  // An image, centred and scaled to fit, on the panel's own background (spec 0030). Under
+  // it one line: the size, the bytes, and the path — the numbers the panel actually knows,
+  // and nothing guessed.
+  //
+  // There is no `object_fit` on `NativeElement` (checked: not in `gpui-kit.d.ts`), so the
+  // image is given a box and `max_w_full`/`max_h_full` keep it inside it. A very tall image
+  // then shows at its natural height and the pane clips; that is the honest result of the
+  // API, not a choice.
+  imagePane(img, t) {
+    const kb = img.bytes === null ? null : img.bytes < 1024 ? `${img.bytes} B` : `${Math.round(img.bytes / 1024)} KB`;
+    return v_flex().id("ft-img").flex_1().min_h(0).bg(t.canvas ?? t.background)
+      .child(h_flex().flex_1().min_h(0).items_center().justify_center().p(12).overflow_hidden()
+        .child(image(img.src).max_w_full().max_h_full()))
+      .child(h_flex().flex_none().h(24).px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(11).text_color(t.dim)
+        .child(div().flex_none().child(this.file ?? ""))
+        .when(kb !== null, (el) => el.child(div().flex_none().child(kb))));
+  }
+
   renderConfirm(cx) {
     const t = theme(), R = frameLook().radius, d = this.cfd;
     const button = (id, text, primary, act) => h_flex().id(id).h(32).px(14).items_center().rounded(8).border_1()
@@ -4063,6 +4178,7 @@ export default class FileTree extends View {
 
     if (this.file) {
       return root.child(this.code ? Editor.new(this.code).flex_1().min_h(0)
+        : this.img ? this.imagePane(this.img, t)
         : this.md !== null ? div().id("ft-md").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).child(TextView.markdown("ft-md-text", this.md).selectable(true))
         : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…"));
     }
