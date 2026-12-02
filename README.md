@@ -54,7 +54,7 @@ open at once — they read the same folder and the same repository.
 | Unsaved work | lost when the panel closes | **kept as a draft**, restored on reopen |
 | Images | "no text preview" | **drawn in the pane**, with size and path |
 | Find in a file | — | `Ctrl+F`, with case / whole word / regex, and replace |
-| Several files open | one at a time | **tabs**, with pinning and `Ctrl+W` |
+| Several files open | one at a time | **tabs**, with pinning, a `×` on each, and `Ctrl+W` |
 | Tree while a file is open | the tree is replaced | **both on screen**: side by side when the panel is wide, tree above the file when it is narrow |
 | Delete | — | `d`, **to the Recycle Bin** |
 | Select several | — | `Ctrl`/`Shift`+click, `Ctrl+A` |
@@ -118,8 +118,12 @@ on top and the file below, with a bar between them you can drag. Either half kee
 
 That is what makes a second tab reachable: the tree stays clickable while a file is open, so
 a second double-click adds a second tab instead of replacing the first. `Esc` and `←` put
-the keyboard back on the tree rather than closing the file; closing is `Ctrl+W` or the tab's
-`×`.
+the keyboard back on the tree rather than closing the file.
+
+**The tab strip is drawn for one file too**, with its `×`: that is the visible way to close,
+and it is the only one, since `Esc` no longer closes. The `‹` `›` arrows appear once there is
+a second tab, because stepping a list of one does nothing. A dirty tab's `×` — like `Ctrl+W`
+— asks Save / Discard / Cancel first.
 
 While a file is open:
 
@@ -129,7 +133,8 @@ While a file is open:
 | `Ctrl+S` | save |
 | `Ctrl+F` | find in this file; `Ctrl+Alt+F` also replaces |
 | `Ctrl+W` | close this tab; a dirty one asks Save / Discard / Cancel |
-| tab strip `‹` `›` | previous / next tab; clicking a tab switches to it |
+| tab `×` | close that tab; the same guard |
+| tab strip `‹` `›` | previous / next tab (shown from the second tab on) |
 | `Esc` | leave the editor and put the keyboard back on the tree — the file stays open |
 | `r` / `↺` | reload from disk |
 | `o` / `↗` | open in the default app |

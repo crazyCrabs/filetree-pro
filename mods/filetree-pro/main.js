@@ -4324,7 +4324,12 @@ export default class FileTree extends View {
   // `×` on the active tab. Names truncate in the middle, because a file's extension and the
   // end of its folder are what tell two similar paths apart.
   tabStrip(t, R) {
-    if (this.docs.length < 2) return null;
+    // Drawn whenever a document is open, not only when there are two (spec 0033). With one
+    // tab it is the only visible way to close the file: 0031 changed the header's back arrow
+    // to "put the keyboard on the tree", so `Ctrl+W` was the only route left and it is on no
+    // button. Drawing it for one tab also keeps the file half from shrinking by 26px the
+    // moment a second tab opens.
+    if (!this.docs.length) return null;
     const mid = (s, n = 18) => (s.length <= n ? s : s.slice(0, Math.ceil(n / 2) - 1) + "…" + s.slice(s.length - Math.floor(n / 2)));
     const arrow = (id, label, tip, dir) => h_flex().id(id).h(22).w(16).flex_none().items_center().justify_center().rounded(4).cursor_pointer().text_size(11)
       .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
@@ -4332,7 +4337,8 @@ export default class FileTree extends View {
       .on_click((_e, cx) => { cx.stop_propagation(); this.stepTab(dir, cx); }).child(label);
     // The arrows are the way to step the strip. `Ctrl+Tab` is bound globally to `tab.next`,
     // so a keyboard shortcut here would need a key nobody asked for — and the tabs
-    // themselves are already clickable.
+    // themselves are already clickable. With one tab there is nowhere to step, so they are
+    // not drawn at all: a button that cannot act is worse than no button.
     return h_flex().id("ft-tabs").flex_none().h(26).px(4).gap(2).items_center().bg(t.chrome).border_b(1).border_color(t.border).overflow_hidden()
       .children(this.docs.map((d) => {
         const on = d.id === this.active;
@@ -4343,7 +4349,7 @@ export default class FileTree extends View {
           .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.activate(d.id, cx); })
           .on_click((_e, cx) => { cx.stop_propagation(); })
           .child(image(fileIcon(d.rel, false, false, settings().dark !== false)).size(12).flex_none())
-          .child(div().flex_none().truncate().child(baseOf(d.rel) === d.rel ? mid(d.rel) : mid(d.rel)))
+          .child(div().flex_none().truncate().child(mid(d.rel)))
           .when(d.dirty, (el) => el.child(div().flex_none().text_size(14).text_color(t.ansi1).child("•")))
           .when(d.pinned, (el) => el.child(div().flex_none().text_size(9).text_color(t.dim).child("⚲")))
           .when(on, (el) => el.child(div().id(`ft-tab-x-${d.id}`).flex_none().px(3).text_size(12).text_color(t.dim).cursor_pointer()
@@ -4351,9 +4357,10 @@ export default class FileTree extends View {
             .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); })
             .on_click((_e, cx) => { cx.stop_propagation(); this.closeTab(d.id, cx); }).child("×")));
       }))
-      .child(div().flex_none().w(1).h(14).bg(t.border))
-      .child(arrow("ft-tab-prev", "‹", "Previous tab", -1))
-      .child(arrow("ft-tab-next", "›", "Next tab", 1));
+      .when(this.docs.length > 1, (el) => el
+        .child(div().flex_none().w(1).h(14).bg(t.border))
+        .child(arrow("ft-tab-prev", "‹", "Previous tab", -1))
+        .child(arrow("ft-tab-next", "›", "Next tab", 1)));
   }
 
   // Steps the strip by `dir`, wrapping. Driven by the strip's own arrows: `Ctrl+Tab` is
