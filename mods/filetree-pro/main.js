@@ -4666,7 +4666,12 @@ export default class FileTree extends View {
     if (!this.file) return root.child(tree());
 
     const strip = this.tabStrip(t, R);
+    // The strip is the file half's own first row, not the panel's (spec 0034). It names the
+    // file, so it has to be next to it: on `root` it sat above the tree, describing something
+    // two rows below it, and in the wide layout it spanned the panel while the file it named
+    // was in one column.
     const fileHalf = v_flex().flex_1().min_h(0).min_w(0)
+      .when(Boolean(strip), (el) => el.child(strip))
       .when(this.findOpen, (el) => el.child(this.findBar(t, R)))
       .child(this.code ? Editor.new(this.code).flex_1().min_h(0)
       : this.img ? this.imagePane(this.img, t)
@@ -4696,14 +4701,16 @@ export default class FileTree extends View {
       .child(div().w(28).h(2).rounded(1).bg(t.border));
 
     return root
-      .when(Boolean(strip), (el) => el.child(strip))
       .child(div().id("ft-body").flex_1().min_h(0).min_w(0).flex().when(wide, (el) => el.flex_row()).when(!wide, (el) => el.flex_col())
         .when(wide, (el) => el
           .child(div().flex_1().min_w(0).min_h(0).flex().flex_col().child(tree()))
           .child(div().flex_none().w(1).self_stretch().bg(t.border))
           .child(fileHalf))
         .when(!wide, (el) => el
-          .child(div().flex_none().w_full().h(this.treePx(look.header + (strip ? 26 : 0) + SPLIT_BAR)).min_h(HALF_MIN).flex().flex_col().child(tree()))
+          // The strip is inside `fileHalf` now, so it no longer takes from the tree's share:
+          // the `+ 26` this used to subtract for a strip above the split is gone rather than
+          // left as a zero (spec 0034).
+          .child(div().flex_none().w_full().h(this.treePx(look.header + SPLIT_BAR)).min_h(HALF_MIN).flex().flex_col().child(tree()))
           .child(bar)
           .child(fileHalf)));
   }

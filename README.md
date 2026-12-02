@@ -120,7 +120,11 @@ That is what makes a second tab reachable: the tree stays clickable while a file
 a second double-click adds a second tab instead of replacing the first. `Esc` and `←` put
 the keyboard back on the tree rather than closing the file.
 
-**The tab strip is drawn for one file too**, with its `×`: that is the visible way to close,
+**The tab strip belongs to the file half**, not to the panel: it is the first row above the
+editor, so it is always next to what it names. In the wide layout it sits inside the right
+column only, and the tree column has no tab row above it.
+
+**It is drawn for one file too**, with its `×`: that is the visible way to close,
 and it is the only one, since `Esc` no longer closes. The `‹` `›` arrows appear once there is
 a second tab, because stepping a list of one does nothing. A dirty tab's `×` — like `Ctrl+W`
 — asks Save / Discard / Cancel first.
