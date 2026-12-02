@@ -1153,12 +1153,35 @@ export default class FileTree extends View {
     // Open files (spec 0028). `docs` is strip order, `active` the id of the one shown. The
     // fields the rest of the view reads — `code`, `base`, `dirty`, `file`, `fileRev`, `md`,
     // `img`, `fileError` — are accessors onto the active document.
-    this.docs = []; this.active = null;
+    //
+    // The host mounts the panel twice at start, about 1.5 s apart (measured: `mounts=38994 ;
+    // 40469`). A second mount is the same panel being attached again, not a different one, so
+    // the documents are carried across instead of being emptied — an image opened during that
+    // window was read, drawn, and then dropped by the second mount (spec 0035).
+    //
+    // Only the documents are kept. Focus handles, scroll handles and input states are bound
+    // to the mount that made them and are rebuilt below; a stale handle is worse than a new
+    // one. `EditorState` is *not* rebuilt, which is the point: the caret, the selection and
+    // the undo history are still there.
+    //
+    // **A re-mount is a new `this`.** Measured: four mounts in one start, each logging `NEW`.
+    // So the documents cannot live on the view — the next mount's `this.docs` is simply
+    // `undefined`. They live on `globalThis`, keyed by this mod, and each mount picks them up.
+    const carried = globalThis.__filetreeDocs;
+    const again = Array.isArray(carried);
+    this.docs = again ? carried : [];
+    this.active = again ? (globalThis.__filetreeActive ?? null) : null;
+    // The next mount reads these back. Assigned here rather than at each mutation so there is
+    // one place that decides what survives a mount.
+    globalThis.__filetreeDocs = this.docs;
     // Find in the open file (spec 0029). `findOpen` is whether the bar is drawn; `find` holds
     // the query, its options, the matches and which one is current. The input states are
-    // retained so a re-render cannot lose a half-typed query.
-    this.findOpen = false; this.findReplace = false; this.findTyping = false;
-    this.find = { query: "", to: "", cs: false, word: false, regex: false, matches: [], at: -1, error: null, count: 0 };
+    // retained so a re-render cannot lose a half-typed query. Kept across a re-mount for the
+    // same reason the documents are: it belongs to the document, not to the mount.
+    if (!again) {
+      this.findOpen = false; this.findReplace = false; this.findTyping = false;
+      this.find = { query: "", to: "", cs: false, word: false, regex: false, matches: [], at: -1, error: null, count: 0 };
+    }
     this.findInput = null; this.replaceInput = null;
     // The Changes view's split: which section is folded, and how tall the diff was dragged.
     // The diff's height is a number of pixels the person set; 0 means "automatic", where the
@@ -1197,7 +1220,11 @@ export default class FileTree extends View {
     this.commitInput.on("submit", (_e, cx) => { this.commit(cx); this.handle.focus(); cx.notify(); });
     this.commitInput.on("focus", (_e, cx) => { this.commitTyping = true; cx.notify(); });
     this.commitInput.on("blur", (_e, cx) => { this.commitTyping = false; cx.notify(); });
-    this.reset(null, null);
+    // A first mount starts with no folder and nothing open. A re-mount already has a folder
+    // and may have documents, so it re-reads that folder with `keepDocs` rather than going
+    // back to `null` — which is what dropped an image opened during the start (spec 0035).
+    if (!again) this.reset(null, null);
+    else if (this.root) this.reset(this.root, this.on, true);
     cx.spawn(async (cx) => {
       try {
         const text = await readTextFile(`${appHome()}/mods/${MOD}/config.json`);
@@ -1251,16 +1278,27 @@ export default class FileTree extends View {
     return { root: loc.cwd, on: loc.on };
   }
 
-  reset(root, on) {
-    // The draft belongs to the folder being left, and `this.root` is about to change, so it
-    // is written before the swap — `flushDraft` reads `this.root`/`this.on` to build its
-    // key, and doing it after would file the text under the new folder.
-    this.flushDraft();
-    // Every open document belongs to the folder being left. They are released here, before
-    // `this.root` moves, so their drafts are filed under the right folder (spec 0028).
-    for (const d of [...this.docs]) { d.code?.release(); }
-    this.docs = []; this.active = null;
-    this.afterClose();
+  // `keepDocs` is for a first folder, not a change of folder (spec 0035): there is no old
+  // folder to leave, so there is nothing to release, no draft to file under a path the
+  // documents never belonged to, and no find bar to close. Everything else — the entry maps,
+  // the git cache, the folder read — is needed either way, which is why this is a flag here
+  // rather than a second copy of this method.
+  reset(root, on, keepDocs = false) {
+    if (!keepDocs) {
+      // The draft belongs to the folder being left, and `this.root` is about to change, so it
+      // is written before the swap — `flushDraft` reads `this.root`/`this.on` to build its
+      // key, and doing it after would file the text under the new folder.
+      this.flushDraft();
+      // Every open document belongs to the folder being left. They are released here, before
+      // `this.root` moves, so their drafts are filed under the right folder (spec 0028).
+      for (const d of [...this.docs]) { d.code?.release(); }
+      // Emptied in place, not replaced (spec 0035). `globalThis.__filetreeDocs` holds this
+      // very array so the next mount can pick the documents up; assigning a new `[]` here
+      // left the global pointing at the old array while the panel used the new one, and the
+      // next mount then restored documents this mount had already closed.
+      this.docs.length = 0; this.active = null;
+      this.afterClose();
+    }
     if (this.ctx?.root) this.saved.set(this.ctx.key, { folders: this.folders, cursor: this.cursor });
     const key = JSON.stringify([root, on]), s = this.saved.get(key);
     this.ctx = { key, root, on }; this.root = root; this.on = on;
@@ -1272,16 +1310,47 @@ export default class FileTree extends View {
     if (this.query) { this.query = ""; this.input?.set_value(""); }
     // `this.root` has already moved, so the old folder's draft is safely stored above. This
     // close only has to drop the editor: `discard` would delete a draft under the *new*
-    // folder's key, which is a different file that happens to share the path.
-    this.closePreview();
+    // folder's key, which is a different file that happens to share the path. Under
+    // `keepDocs` there is no editor to drop, and this would be the one line that undid it.
+    if (!keepDocs) this.closePreview();
   }
   current(ctx) { return this.ctx === ctx; }
 
+  // Which folder the panel shows, and when a change of folder throws the open documents away
+  // (spec 0035).
+  //
+  // `wanted()` answers `null` for a folder the app does not know yet: for the first second or
+  // two after a start, `focused()` is not ready, so `location()` alternates between `null` and
+  // the real folder. Treating `null` as a folder made every one of those flips a folder
+  // change, and `reset()` closes with `this.docs = []` — so a file opened during that window
+  // was drawn once and then dropped. Measured: five resets in one start, after the image had
+  // already been assigned. An image is what made it visible, because `stageImage` runs a
+  // PowerShell process and a copy (~400 ms) and so spans a flip; a text file is read in
+  // milliseconds and usually lands between them, which is why the same bug looked like
+  // "an image flashes away".
+  //
+  // `null` therefore means "no answer yet", not "nowhere": a missing answer is waited out,
+  // not acted on. A folder that goes away (its terminal closed) is the same case and keeps
+  // what is on screen, which is better than going blank.
   sync(cx) {
     const { root, on } = this.wanted();
     if (root === this.root && on === this.on) return;
+    // No answer yet: keep the folder and every open document.
+    if (!root) return;
+    // The first real answer: take the folder without disturbing what is open. `ctx` has to
+    // move too, because `live()` compares `this.ctx === ctx` and a read that started against
+    // the null folder would otherwise decide its folder is gone and drop its result.
+    if (!this.root) { this.adopt(root, on); this.refresh(cx); return; }
     this.reset(root, on);
     this.refresh(cx);
+  }
+
+  // Takes a folder for the first time, leaving the documents alone (spec 0035). It is
+  // `reset()` with `keepDocs`, because everything else `reset()` does — rebuilding the entry
+  // maps, dropping the git cache, re-reading the folder — is needed here too; only the part
+  // that closes documents is wrong, and only because there was no old folder to leave.
+  adopt(root, on) {
+    this.reset(root, on, true);
   }
 
   // `dirs` narrows the folder pass to the ones that changed; everything else — git, the
@@ -2169,7 +2238,10 @@ export default class FileTree extends View {
       if (!wasActive) this.active = null;
     }
     d.code?.release();
-    this.docs = this.docs.filter((x) => x.id !== d.id);
+    // In place, for the same reason `reset` empties in place (spec 0035): the global that
+    // carries the documents to the next mount points at this array.
+    const at = this.docs.findIndex((x) => x.id === d.id);
+    if (at >= 0) this.docs.splice(at, 1);
   }
 
   // Which tab takes over when `d` closes: the one to its left, the way editors behave.
@@ -4479,6 +4551,11 @@ export default class FileTree extends View {
     if (this.dialog) return this.renderDialog(cx);
     if (this.confirm) return this.renderConfirm(cx);
     if (this.ask) return this.renderAsk(cx);
+    // The documents and the active one outlive this mount (spec 0035). Written on every
+    // render because `active` changes from a dozen places and a re-mount can arrive at any
+    // point between them; two assignments per frame is cheaper than a stale tab.
+    globalThis.__filetreeDocs = this.docs;
+    globalThis.__filetreeActive = this.active;
     this.sync(cx);
     const req = shared(`${NAME}.preview`);
     if (req && req.n !== this.seenPreview) { this.seenPreview = req.n; if (req.root === this.root) this.show(req.rel, cx, true); }

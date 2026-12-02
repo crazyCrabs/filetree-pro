@@ -574,6 +574,18 @@ its own `config.json`. No network.
   has to be drawn from boxes, which is why `laneGraph` stacks 24 of them. `git-panel` calls
   `window.paint_path(...)` on the bare global, which in a mod is the `herdr` function; that
   line is not drawing on this host either.
+- **A re-mount is a new `this`, not the same one re-initialised.** The host builds a new view
+  and calls `init()` on it, so every field set by the previous mount is simply absent —
+  `this.docs` is `undefined`, not `[]`. Measured by stamping `globalThis.__same = this` at the
+  top of `init` and logging `SAME`/`NEW`: four mounts in one start, all `NEW`. Anything that
+  must outlive a mount goes on `globalThis`; anything that must *not* (focus handles, scroll
+  handles, input states) is rebuilt each time.
+- **An array kept on `globalThis` must never be replaced, only mutated.** `this.docs = []` and
+  `this.docs = this.docs.filter(...)` both hand back a different array, leaving the global
+  pointing at the old one — so the next mount restored an empty list, or documents that had
+  already been closed. Use `length = 0` and `splice`. This is what made an image opened during
+  start flash away (spec 0035): the assignment succeeded, the mount arrived, and the global
+  was still the array from before the push.
 - **The editor takes the keyboard only on focus.** A key handler that always treats
   letters as tree commands will steal `j`/`k` from the editor; check `this.editing`.
 - **`on_click` hands the handler `(event, cx)`, not `(cx)`.** Writing
