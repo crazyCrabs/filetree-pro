@@ -718,6 +718,34 @@ its own `config.json`. No network.
   answered to, `changeTargets()` returned empty, and a commit afterwards committed only what
   had been staged before. When an action changes what a key names, rebuild the set from the
   paths, not from the keys.
+- **`exec`'s array form quotes each argument whole, which `explorer.exe /select,` rejects.**
+  `exec("explorer.exe", ["/select,C:\\a b\\c.txt"])` arrives as `"/select,C:\a b\c.txt"` — one
+  token, not a switch plus a path. Explorer opens **nothing**, and what the person sees is
+  whatever window was already in front, which is why "Show in folder" looked like it jumped to
+  Documents. Measured with a COM window walk: the whole-token form opens no window with a
+  space and without one; `/select,"<path>"` opens the folder. Anything whose *first* argument
+  is a switch fused to a value has to go through `Start-Process -ArgumentList`, where the
+  pieces can be quoted separately.
+- **A single-quoted PowerShell string does not interpret a backtick, so `$` must not be
+  escaped there.** `'cost`$5.txt'` is literally ``cost`$5.txt``; the backtick stays and the
+  path stops existing. Inside `'...'` the only escape is `''` for an apostrophe — everything
+  else, including `$` and a backtick, is literal. This was the first attempt at the fix above
+  and it broke only file names containing `$`, which is exactly the kind of case a smoke test
+  with `a b.txt` misses.
+- **`this.find` was created only on a first mount, and `afterClose()` writes to it.** A
+  re-mount is a new `this` (spec 0035), so the `if (!again)` guard skipped it and the field was
+  `undefined`; closing the **last** tab then threw `cannot set property 'matches' of
+  undefined` inside `requestClose`, *before* `cx.notify()`. No notify, no frame: the panel kept
+  drawing a tab that was already closed until a timer happened to redraw, measured at 8068 ms.
+  Two lessons: a field the render path writes unconditionally belongs to the mount and must be
+  built on every mount; and a close that notifies afterwards needs `try/finally`, or any throw
+  in between costs a frame.
+- **One PowerShell process per path is the wrong shape for a batch.** Recycle Bin deletion
+  needs `Microsoft.VisualBasic.FileIO.FileSystem`, and calling it once per file meant ten
+  start-ups of 202–220 ms each. One `-Command` with the list as a PowerShell array literal and
+  the loop inside it does the same work in 675 ms for four paths. Report per path as
+  `OK<TAB>path` / `FAIL<TAB>path<TAB>message` rather than by exit code — the exit code is one
+  number for the whole batch, and "which one stayed behind" is the only thing worth reporting.
 
 ## Done when
 

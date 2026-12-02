@@ -342,9 +342,10 @@ confirms.
   visible pause for no reason; the notification arrives when it does.
 
 **Several at once.** With rows selected, `d` asks `Delete N items?`, lists the first
-three, and deletes them one by one. A folder that holds another selected path is
-dropped from the list, since deleting the parent takes the child anyway. If one fails
-the rest still go, and a notification names what did not.
+three, and deletes them in **one** Recycle Bin pass: a single PowerShell process handles
+the whole list, so ten files cost one process start instead of ten. A folder that holds
+another selected path is dropped from the list, since deleting the parent takes the child
+anyway. If one fails the rest still go, and a notification names what did not.
 
 **On a folder on another machine** there is no Recycle Bin to use, so the delete is
 permanent. The dialog says so before you confirm.

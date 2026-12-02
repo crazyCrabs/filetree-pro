@@ -305,6 +305,61 @@ function draftPrune() {
   for (const d of draftAll().slice(DRAFT_KEEP)) { try { localStorage.removeItem(d.key); } catch {} }
 }
 
+// Deletes several paths at once. Windows gets **one** PowerShell process for the whole list
+// (spec 0036): `removePath` is one process per path, and start-up is 202–220 ms (`RECIPE.md`),
+// so ten files was two seconds of process launches before any work. Measured: two paths in
+// one process, 642 ms, against 2 × ~400 ms serial, and the gap grows with the count.
+//
+// `entries` is `{ abs, dir, link }`. The answer is a `Map` from `abs` to the failure message,
+// empty when everything went — the caller already reports per path, and a batch must not lose
+// that: one locked file has to leave the other nine deleted and say which one stayed.
+//
+// The list is passed as a PowerShell array literal and the loop runs inside the one process.
+// Paths are emitted as `OK<TAB>path` / `FAIL<TAB>path<TAB>message` rather than as an exit
+// code, because the exit code is one number for the whole batch.
+async function removePaths(entries, on) {
+  const failed = new Map();
+  if (!entries.length) return failed;
+  if (!windows(on)) {
+    // POSIX and remote folders: one `rm` per path, for the same per-path reporting. The
+    // measured problem is Windows; this keeps the code one shape rather than two.
+    for (const e of entries) {
+      try { await removePath(e.abs, on, e.dir, e.link); }
+      catch (err) { failed.set(e.abs, String(err?.message ?? err)); }
+    }
+    return failed;
+  }
+  // `DeleteDirectory` and `DeleteFile` are different calls, so each entry carries `d` or `f`.
+  // A symlink is unlinked, never followed — `DeleteFile` on a link removes the link.
+  const spec = entries.map((e) => `@{p=${psQuote(e.abs)};d=${e.dir && !e.link ? "$true" : "$false"}}`).join(",");
+  const script = `& { $ErrorActionPreference='Continue'; Add-Type -AssemblyName Microsoft.VisualBasic; ` +
+    `$spec=@(${spec}); foreach ($s in $spec) { try { ` +
+    `if ($s.d) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($s.p,'OnlyErrorDialogs','SendToRecycleBin') } ` +
+    `else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($s.p,'OnlyErrorDialogs','SendToRecycleBin') }; ` +
+    `Write-Output ('OK' + [char]9 + $s.p) } ` +
+    `catch { Write-Output ('FAIL' + [char]9 + $s.p + [char]9 + $_.Exception.Message) } } }`;
+  const r = await exec("powershell", ["-NoProfile", "-Command", script]);
+  // Every path the script did not report OK counts as failed, so a script that died before
+  // reaching an entry cannot look like success.
+  const ok = new Set();
+  for (const line of String(r.stdout ?? "").split("\n")) {
+    const at = line.indexOf("\t");
+    if (at < 0) continue;
+    const tag = line.slice(0, at), rest = line.slice(at + 1);
+    if (tag === "OK") ok.add(rest.trim());
+    else if (tag === "FAIL") {
+      const tab = rest.indexOf("\t");
+      const p = tab < 0 ? rest : rest.slice(0, tab);
+      failed.set(p.trim(), (tab < 0 ? "" : rest.slice(tab + 1)).trim() || "Cannot delete this");
+    }
+  }
+  for (const e of entries) {
+    if (ok.has(e.abs)) { failed.delete(e.abs); continue; }
+    if (!failed.has(e.abs)) failed.set(e.abs, r.code !== 0 ? (r.stderr.trim() || "Cannot delete this") : "Cannot delete this");
+  }
+  return failed;
+}
+
 // Deletes a file or a folder. Recoverable by default: on Windows it goes to the
 // Recycle Bin and on macOS to the Trash, so a mis-aimed Delete is not the end of
 // the file. Only Linux falls back to a plain unlink, since a trash CLI is not
@@ -1043,10 +1098,31 @@ async function openExternal(abs) {
     : await exec("xdg-open", [abs]);
   if (r.code !== 0) throw new Error(r.stderr.trim() || "No app opens this file");
 }
+// Opens the containing folder with the file selected. On Windows this cannot go through
+// `exec`'s array form (spec 0036): that quotes each argument as a whole, so
+// `/select,C:\a b\c.txt` becomes `"/select,C:\a b\c.txt"` — one token Explorer does not parse
+// as a switch plus a path, and it opens nothing at all. What the person then sees is whatever
+// Explorer window was already in front, which for most people is Documents. Measured with a
+// COM window walk: the whole-token-quoted form opens no window, for a path with a space and
+// for one without; `/select,"<path>"` with only the path quoted opens the folder.
+//
+// `Start-Process` takes the argument list as one string, so `/select,` and the quoted path can
+// be built separately. It costs a PowerShell start (~200 ms, `RECIPE.md`), which is invisible
+// next to a window opening.
+//
+// The PowerShell string is single-quoted, so `$` and a backtick in a path are already literal
+// and must **not** be escaped — the only thing that needs doubling is an apostrophe, which is
+// how a single-quoted PowerShell string escapes itself. Escaping `$` with a backtick here was
+// wrong: inside single quotes a backtick is literal, so a file named `cost$5.txt` came out as
+// ``cost`$5.txt`` and Explorer opened nothing. Measured with that exact name.
 async function revealExternal(abs) {
   const platform = window()?.platform;
+  const win = String(abs).replace(/\//g, "\\");
   if (platform === "macos") await exec("open", ["-R", "--", abs]);
-  else if (platform === "windows") await exec("explorer.exe", [`/select,${abs.replace(/\//g, "\\")}`]);
+  else if (platform === "windows") {
+    const inner = win.replace(/'/g, "''");
+    await exec("powershell", ["-NoProfile", "-Command", `Start-Process explorer.exe -ArgumentList '/select,"${inner}"'`]);
+  }
   else await exec("xdg-open", [abs.replace(/\/[^/]*$/, "") || "/"]);
 }
 function copy(cx, text) {
@@ -1175,13 +1251,18 @@ export default class FileTree extends View {
     // one place that decides what survives a mount.
     globalThis.__filetreeDocs = this.docs;
     // Find in the open file (spec 0029). `findOpen` is whether the bar is drawn; `find` holds
-    // the query, its options, the matches and which one is current. The input states are
-    // retained so a re-render cannot lose a half-typed query. Kept across a re-mount for the
-    // same reason the documents are: it belongs to the document, not to the mount.
-    if (!again) {
-      this.findOpen = false; this.findReplace = false; this.findTyping = false;
-      this.find = { query: "", to: "", cs: false, word: false, regex: false, matches: [], at: -1, error: null, count: 0 };
-    }
+    // the query, its options, the matches and which one is current.
+    //
+    // **Always**, not only on a first mount (spec 0036). This used to sit inside the `again`
+    // check on the theory that it belongs to the document, but it does not: it holds match
+    // offsets into an `EditorState` that is rebuilt on every mount, so carrying it across
+    // would be stale. Worse, skipping it left `this.find` **undefined** on every mount after
+    // the first, and `afterClose()` opens with `this.find.matches = []` — so closing the last
+    // tab threw `cannot set property 'matches' of undefined` *before* `cx.notify()`, and the
+    // panel sat on a stale frame until some timer happened to redraw it. Measured: the next
+    // frame arrived 8068 ms later.
+    this.findOpen = false; this.findReplace = false; this.findTyping = false;
+    this.find = { query: "", to: "", cs: false, word: false, regex: false, matches: [], at: -1, error: null, count: 0 };
     this.findInput = null; this.replaceInput = null;
     // The Changes view's split: which section is folded, and how tall the diff was dragged.
     // The diff's height is a number of pixels the person set; 0 means "automatic", where the
@@ -2261,9 +2342,15 @@ export default class FileTree extends View {
   // A close the person asked for, on a file with unsaved work: ask first, in the same
   // three-answer shape `file-editor` uses. Clean files close at once — a dialog on every
   // second Esc would be a tax, not a guard.
+  //
+  // `finally` rather than a plain sequence (spec 0036). The close runs first and the notify
+  // second, so anything that throws in between used to cost a frame: the tab was already
+  // gone from `docs` but the panel kept drawing it until some timer redrew. The throw still
+  // reaches the host's log — it is a real bug and should be visible — but the frame is asked
+  // for either way, so what is on screen always matches what the strip holds.
   requestClose(cx) {
-    if (!this.file) { this.closePreview(); cx.notify(); return; }
-    if (!this.dirty) { this.closePreview(); cx.notify(); return; }
+    if (!this.file) { try { this.closePreview(); } finally { cx.notify(); } return; }
+    if (!this.dirty) { try { this.closePreview(); } finally { cx.notify(); } return; }
     this.flushDraft();
     openOverlay({ mod: MOD, kind: "dialog", width: 420, height: 210, props: {
       ask: {
@@ -4019,9 +4106,11 @@ export default class FileTree extends View {
       const drop = (rel) => setShared(`${NAME}.deleted`, { root: d.root, rels: [rel], n: Date.now() });
       // One failure must not stop the rest: report what did not go, keep the ones that did.
       const failed = [];
-      for (const it of d.items) {
-        try {
-          if (d.discard) {
+      if (d.discard) {
+        // A discard is a `git checkout` per path — git has no batch form, and the count is
+        // usually one or two — so it stays a loop.
+        for (const it of d.items) {
+          try {
             // Discard: put the file back the way git has it. An untracked file has no
             // earlier version, so it goes to the Recycle Bin like a delete — that is the
             // only way to undo it, and `git clean` would not be.
@@ -4035,12 +4124,22 @@ export default class FileTree extends View {
                 if (rm.code !== 0) throw new Error((r.stderr || r.stdout).trim());
               }
             }
-          } else await removePath(join(d.root, it.rel), d.on, it.dir, it.link);
+          }
+          catch (e) { failed.push(`${it.rel}: ${String(e?.message ?? e)}`); }
+          if (!failed.some((f) => f.startsWith(it.rel + ":"))) {
+            setShared(`${NAME}.discarded`, { root: d.root, rels: [it.rel], n: Date.now() });
+          }
         }
-        catch (e) { failed.push(`${it.rel}: ${String(e?.message ?? e)}`); }
-        if (!failed.some((f) => f.startsWith(it.rel + ":"))) {
-          if (d.discard) setShared(`${NAME}.discarded`, { root: d.root, rels: [it.rel], n: Date.now() });
-          else drop(it.rel);
+      } else {
+        // A delete is one PowerShell process for the whole batch (spec 0036): one process per
+        // path meant ten files took ten start-ups of 202–220 ms each before any work. The
+        // rows still leave the tree per entry as the batch reports back.
+        const bad = await removePaths(
+          d.items.map((it) => ({ abs: join(d.root, it.rel), dir: Boolean(it.dir), link: Boolean(it.link) })), d.on);
+        for (const it of d.items) {
+          const why = bad.get(join(d.root, it.rel));
+          if (why === undefined) drop(it.rel);
+          else failed.push(`${it.rel}: ${why}`);
         }
       }
       // Closed here, after the work: closing it earlier would have cancelled this task.
