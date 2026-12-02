@@ -568,6 +568,16 @@ const REF_MAX = 22;
 const LANE_TONES = ["#0085d9", "#d9008f", "#00d90a", "#d98500", "#a300d9", "#ff0000",
   "#00d9cc", "#e138e8", "#85d900", "#dc5b23", "#6f24d6", "#ffcc00"];
 
+// The author circle's diameter (spec 0032). 16 fits a 26px row with air above and below.
+const CHIP = 16;
+
+// The author circles' colours (spec 0032). Theme tones rather than literals, because a
+// person's colour has to survive a theme switch — the lane palette above is literal on
+// purpose (it copies a picture), but this one is a label on whatever theme is on.
+// Twelve, like the lanes, but the two lists answer different questions and may diverge.
+const AUTHOR_TONES = ["ansi4", "ansi2", "ansi5", "ansi3", "ansi6", "ansi1",
+  "ansi12", "ansi10", "ansi13", "ansi11", "ansi14", "ansi9"];
+
 // One pass over the log. `parent` lists a commit's parents in order, so the first parent
 // stays on the same lane (that is the "main line" Git Graph draws) and the rest branch off.
 // The result is per row: the lane it sits on, the lanes passing through, and the edges
@@ -709,10 +719,47 @@ function refPills(refs) {
   return pills;
 }
 
+// ── the author circle (spec 0032) ───────────────────────────────────────────────────────
+// A row's second column used to be the 7-character sha, which is an identifier rather than
+// information: nobody scans a history to read `4dec461`, and the one time it is wanted is a
+// right-click menu, not a column every row pays for. The author is what the row is actually
+// asked — "whose work is this?" — and initials make one person's commits findable without
+// reading the name.
+
+// A stable small integer for a string. FNV-1a: one multiply and one xor per byte, so a
+// 300-row history costs nothing, and it spreads names better than summing char codes (which
+// makes "Ana" and "Anb" collide, and short names in one alphabet cluster).
+function hash(text) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+// A name as one or two letters: `Ana Ruiz` → `AR`, `Ana` → `AN`, `A B` → `AB`. No letters at
+// all (a name in an alphabet this does not split on, or a broken author line) gives `?`
+// rather than an empty circle, which would read as a missing row.
+function initials(name) {
+  const words = String(name ?? "").trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return "?";
+  if (words.length === 1) {
+    const w = words[0];
+    const letters = [...w].filter((c) => /\p{L}/u.test(c));
+    if (!letters.length) return "?";
+    // One letter stays one letter: `X` is not `XX`.
+    return (letters.length === 1 ? letters[0] : letters[0] + letters[1]).toUpperCase();
+  }
+  const first = [...words[0]].find((c) => /\p{L}/u.test(c));
+  const last = [...words[words.length - 1]].find((c) => /\p{L}/u.test(c));
+  if (!first && !last) return "?";
+  return `${first ?? ""}${last ?? ""}`.toUpperCase() || "?";
+}
+
 // The lane a row sits on, in pixels from the graph's left edge. The first lane is a full
 // pitch in, matching Git Graph's `offsetX: 16`, which is why its graph clears the edge.
-const laneX = (lane) => lane * LANE_W + LANE_W;
-// The graph column's width: the leading offset, one pitch per lane, and a little air.
+const laneX = (lane) => lane * LANE_W + LANE_W;// The graph column's width: the leading offset, one pitch per lane, and a little air.
 const gwOf = (g) => (Math.max(1, g?.width ?? 1) + 1) * LANE_W + 4;
 // The colour for a branch, from the index `buildGraph()` assigned it. Lanes beyond the
 // palette wrap, which is fine: they are far apart by then. The tones are literals (Git
@@ -3272,6 +3319,22 @@ export default class FileTree extends View {
   // One ref as a pill. The checked-out branch is filled with the lane colour so "where am
   // I" reads at a glance; a tag takes `ansi3`; a remote folded onto its branch is a second
   // segment inside the same pill, which is how Git Graph shows `main origin/main`.
+  // A commit's author as initials in a circle (spec 0032). The tone comes from a hash of the
+  // name, so one person is the same colour in every repository and every session — a colour
+  // that changed per render would be decoration rather than a label.
+  //
+  // The fill is the tone at 19% and the letters are the tone itself, not a solid circle with
+  // contrasting text: a solid fill needs a second decision per theme (which foreground on
+  // which background), and at 16px that decision is the difference between readable and
+  // muddy on half the palettes.
+  authorChip(name, t) {
+    const tone = t[AUTHOR_TONES[hash(String(name ?? "")) % AUTHOR_TONES.length]] ?? t.accent;
+    return div().flex_none().w(CHIP).h(CHIP).rounded(CHIP / 2).bg(alpha(tone, 0.19))
+      .flex().items_center().justify_center().text_size(8.5).font_semibold().text_color(tone)
+      .tooltip(String(name ?? ""))
+      .child(initials(name));
+  }
+
   refPill(pill, lane, t) {
     const mono = settings().font_family ?? "JetBrains Mono";
     const current = pill.kind === "branch" && pill.head;
@@ -3306,20 +3369,25 @@ export default class FileTree extends View {
     // bare `HEAD`, and that is still the commit you are on.
     const here = pills.some((p) => p.head) || c.refs?.some((x) => x.kind === "detached");
     return h_flex().id(`ft-${r.key}`).h(ROW).flex_none().pr(10).gap(6).items_center().rounded(R).cursor_pointer()
+      .tooltip(c.sha ? `${c.sha} · ${c.author ?? ""}` : "")
       .when(marked && !selected, (el) => el.bg(alpha(t.accent, 0.18)))
       // The selection wins over the tint: the cursor is what the keys act on.
       .when(here && !selected && !marked, (el) => el.bg(alpha(lane, 0.10)))
       .when(selected, (el) => el.bg(t.selected)).when(!selected && !marked, (el) => el.hover((s) => s.bg(t.hover)))
       .child(div().w(gw).flex_none().h(ROW).relative().when(Boolean(row), (el) => el.child(this.laneGraph(row, g, t, here))))
-      .child(div().flex_none().text_size(11).font_family(settings().font_family ?? "JetBrains Mono").text_color(c.uncommitted ? t.dim : t.ansi6 ?? t.dim).child(c.sha))
-      // Labels before the subject, both inside one clipping row: many labels never push
-      // the age off the end.
-      .child(h_flex().flex_1().min_w(0).gap(4).items_center().overflow_hidden()
-        .children(pills.slice(0, 3).map((p) => this.refPill(p, lane, t)))
-        .when(pills.length > 3, (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(`+${pills.length - 3}`)))
-        // Medium on the selected row and on the HEAD row: selection and "you are here" are
-        // different questions, so they get different weights rather than sharing one.
-        .child(div().flex_1().min_w(0).truncate().text_color(c.uncommitted ? t.muted : merge ? t.dim : t.foreground).when(selected || here, (el) => el.font_medium()).child(c.subject || "(no subject)")))
+      // Who wrote it, not its sha (spec 0032). The sha is in the tooltip and in the commit's
+      // own header, which is where someone who wants it looks.
+      .when(!c.uncommitted, (el) => el.child(this.authorChip(c.author, t)))
+      .when(c.uncommitted, (el) => el.child(div().flex_none().w(CHIP).h(CHIP)))
+      // Labels and subject negotiate over one width (spec 0032): the label group may shrink
+      // but is capped at 52% of the row, so a commit with many branches cannot eat the
+      // subject, which is the reason the row exists.
+      .when(pills.length > 0, (el) => el.child(h_flex().flex_shrink(1).min_w(0).max_w("52%").gap(4).items_center().overflow_hidden()
+        .children(pills.slice(0, 2).map((p) => this.refPill(p, lane, t)))
+        .when(pills.length > 2, (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(`+${pills.length - 2}`)))))
+      // Medium on the selected row and on the HEAD row: selection and "you are here" are
+      // different questions, so they get different weights rather than sharing one.
+      .child(div().flex_1().min_w(0).truncate().text_color(c.uncommitted ? t.muted : merge ? t.dim : t.foreground).when(selected || here, (el) => el.font_medium()).child(c.subject || "(no subject)"))
       .when(this.width > 300, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(c.when ?? "")));
   }
 

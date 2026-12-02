@@ -566,6 +566,14 @@ its own `config.json`. No network.
 - **`children()` takes an array, not one element.** Passing a single element throws
   `value is not iterable` at render, which the panel reports as "This view could not be
   re-rendered". `child()` is the one-element form.
+- **`paint_path` is not reachable from a mod.** `gpui-kit.d.ts` declares it on GPUI's
+  `Window`, but a mod's `render(cx)` receives a `Context`, and `herdr`'s `window()` answers
+  the OS window's state (`platform`, `maximized`, …), not a GPUI window. Measured from inside
+  a virtual list: `typeof window.paint_path === "undefined"`, 12 attempts, 0 painted, while
+  `typeof PathBuilder === "object"` — the builder exists, the painter does not. So a curve
+  has to be drawn from boxes, which is why `laneGraph` stacks 24 of them. `git-panel` calls
+  `window.paint_path(...)` on the bare global, which in a mod is the `herdr` function; that
+  line is not drawing on this host either.
 - **The editor takes the keyboard only on focus.** A key handler that always treats
   letters as tree commands will steal `j`/`k` from the editor; check `this.editing`.
 - **`on_click` hands the handler `(event, cx)`, not `(cx)`.** Writing

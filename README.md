@@ -262,7 +262,12 @@ down the left, the way VS Code's Git Graph draws one. `All` in the filter box re
 branch, tag and remote-tracking branch, so an unmerged branch is visible; 300 commits at a
 time, more as you scroll. Each row carries its **ref pills** —
 the checked-out branch filled, tags in yellow, and a remote folded onto its branch as
-`main origin/main`. On top sits `* Uncommitted changes (n)` when the tree is dirty;
+`main origin/main`; the pills share the row with the subject, capped at about half the
+width so a commit with many branches cannot push the subject off. Beside the graph is the
+**author's initials in a circle**, coloured from a hash of the name, so one person is the
+same colour in every repository and their commits are findable without reading the names.
+The sha is not a column — it is in the row's tooltip and in the commit's own header. On top
+sits `* Uncommitted changes (n)` when the tree is dirty;
 pressing it opens the Working tree fold rather than a second copy of the same files. Each commit
 sits on a lane and lanes keep their colour down the page so a branch is one line to
 follow. The checked-out commit is a **ring**; a merge is read from its curve, which
