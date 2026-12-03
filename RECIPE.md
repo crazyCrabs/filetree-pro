@@ -898,6 +898,13 @@ its own `config.json`. No network.
   `robocopy /MOVE` was measured to leave a folder's source behind while reporting success.
   Copying first and removing only after the copy reported OK cannot lose a file: a failed copy
   leaves the source exactly where it was.
+- **`git push` fails with `Connection was reset` / `unexpected eof` while `curl` reaches
+  github.com.** Not the network and not a proxy: git negotiates HTTP/2 with GitHub and this
+  network drops those streams mid-handshake. Forcing HTTP/1.1 fixes it in one flag:
+  `git -c http.version=HTTP/1.1 push`. Earlier notes called this "GitHub is intermittently
+  unreachable" and retried five times; it was never intermittent, and retrying never helped.
+  Check `curl -s -o /dev/null -w "%{http_code}" https://github.com` first — a `200` there
+  with a failing `git push` means the problem is git's protocol, not the link.
 - **`herdr-app shot` writes a 2560×1528 PNG; `SetCursorPos` speaks 1706×1066.** The app is a
   DPI-scaled window, so a screenshot coordinate has to be divided by about 1.5 before it is a
   click coordinate — and `SetCursorPos` **silently clamps** to the smaller space rather than
