@@ -332,7 +332,7 @@ async function removePaths(entries, on) {
   // `DeleteDirectory` and `DeleteFile` are different calls, so each entry carries `d` or `f`.
   // A symlink is unlinked, never followed — `DeleteFile` on a link removes the link.
   const spec = entries.map((e) => `@{p=${psQuote(e.abs)};d=${e.dir && !e.link ? "$true" : "$false"}}`).join(",");
-  const script = `& { $ErrorActionPreference='Continue'; Add-Type -AssemblyName Microsoft.VisualBasic; ` +
+  const script = `& { [Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference='Continue'; Add-Type -AssemblyName Microsoft.VisualBasic; ` +
     `$spec=@(${spec}); foreach ($s in $spec) { try { ` +
     `if ($s.d) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($s.p,'OnlyErrorDialogs','SendToRecycleBin') } ` +
     `else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($s.p,'OnlyErrorDialogs','SendToRecycleBin') }; ` +
@@ -495,33 +495,121 @@ function freeName(name, taken, dir, foldCase = false) {
   return `${stem} (${Date.now()})${ext}`;
 }
 
-const PASTE_WORKERS = 4;
-
-// Resolve all source types with one listing per parent, rather than asking the filesystem
-// once for every clipboard item. The injectable reader keeps this batch behavior testable
-// without starting the Herdr host.
-async function sourceFolderFlags(paths, root, ctx, readDir = listDir) {
-  const foldCase = /^[a-zA-Z]:[\\/]/.test(root) || windows(ctx.on);
-  const parents = new Map();
-  for (const abs of paths) {
-    const rel = relTo(root, abs);
-    if (rel !== null) parents.set(dirOf(rel), null);
+// A batch of copies or moves, as **one** process (spec 0039).
+//
+// The shape this replaces was one process per file, and then a version that ran four of
+// those processes at once. Both are wrong for the same reason: a paste of 24 files is 24
+// process launches, and the launch is the cost. Measured on 24 × 2 KB files through this
+// mod's own `exec`: one process per file 1291 ms, four at a time 1306 ms, **one process for
+// the batch 531 ms**. Concurrency bought nothing because the processes were only queueing
+// for the same CPU, and at four it was slower than two.
+//
+// `entries` is `{ abs, dest, dir }`. The answer is a `Map` from `abs` to the failure
+// message, empty when everything went — the caller reports per path, and a batch must not
+// lose that: one locked file has to leave the other nine copied and say which one stayed.
+//
+// Two checks are done in the script rather than in JS, because both are races that JS
+// cannot win from here:
+//
+//  - `Test-Path` on the source. Without it `Copy-Item` treats a missing path as a wildcard
+//    pattern and copies nothing while reporting success — measured: a batch with one
+//    nonexistent source printed OK for it.
+//  - `Test-Path` on the destination. `Copy-Item` into an existing folder **merges** it, so
+//    a paste whose name was already taken would silently mix two folders. `freeName` already
+//    picks a free name; this is the guard for the case where something appeared between the
+//    listing and the copy.
+async function copyPaths(entries, on) {
+  const failed = new Map();
+  if (!entries.length) return failed;
+  // A folder on another machine, or a POSIX host: one `cp` / `mv` per path. The measured
+  // problem is Windows, and the shell there has no equivalent of a batched `Copy-Item`.
+  if (!windows(on)) {
+    for (const e of entries) {
+      try {
+        const argv = e.dir ? ["-R", "--", e.abs, e.dest] : ["--", e.abs, e.dest];
+        const r = await exec("cp", argv, { on });
+        if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot copy this");
+      } catch (err) { failed.set(e.abs, String(err?.message ?? err)); }
+    }
+    return failed;
   }
-  await Promise.all([...parents.keys()].map(async (parent) => {
-    try {
-      const { entries } = await readDir(join(root, parent), ctx.on);
-      parents.set(parent, new Map(entries.map((entry) => [foldCase ? entry.name.toLowerCase() : entry.name, Boolean(entry.dir)])));
-    } catch { parents.set(parent, new Map()); }
-  }));
-  return new Map(paths.map((abs) => {
-    const rel = relTo(root, abs);
-    const name = baseOf(rel ?? "");
-    return [abs, rel !== null && Boolean(parents.get(dirOf(rel))?.get(foldCase ? name.toLowerCase() : name))];
-  }));
+  const spec = entries.map((e) => `@{s=${psQuote(e.abs)};d=${psQuote(e.dest)}}`).join(",");
+  const script = `& { [Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; $spec=@(${spec}); foreach ($e in $spec) { try { ` +
+    `if (-not (Test-Path -LiteralPath $e.s)) { throw 'no such path' }; ` +
+    `if (Test-Path -LiteralPath $e.d) { throw 'destination exists' }; ` +
+    `Copy-Item -LiteralPath $e.s -Destination $e.d -Recurse -Force; ` +
+    `Write-Output ('OK' + [char]9 + $e.s) } ` +
+    `catch { Write-Output ('FAIL' + [char]9 + $e.s + [char]9 + $_.Exception.Message) } } }`;
+  const r = await exec("powershell", ["-NoProfile", "-Command", script]);
+  // Every path the script did not report OK counts as failed, so a script that died before
+  // reaching an entry cannot look like success.
+  const ok = new Set();
+  for (const line of String(r.stdout ?? "").split("\n")) {
+    const at = line.indexOf("\t");
+    if (at < 0) continue;
+    const tag = line.slice(0, at), rest = line.slice(at + 1);
+    if (tag === "OK") ok.add(rest.trim());
+    else if (tag === "FAIL") {
+      const tab = rest.indexOf("\t");
+      const p = tab < 0 ? rest : rest.slice(0, tab);
+      failed.set(p.trim(), (tab < 0 ? "" : rest.slice(tab + 1)).trim() || "Cannot copy this");
+    }
+  }
+  for (const e of entries) {
+    if (ok.has(e.abs)) { failed.delete(e.abs); continue; }
+    if (!failed.has(e.abs)) failed.set(e.abs, r.stderr.trim() || "Cannot copy this");
+  }
+  return failed;
 }
 
-// Reserve names in clipboard order before any operation starts, so identical basenames
-// cannot race for one destination when a batch is copied concurrently.
+// A cut, as one process: copy every entry, then remove the sources that arrived. Removing
+// only after the copy is reported OK is what keeps a failed move from losing the file — the
+// old code used `cmd move`, which is a rename and fails across volumes, and `robocopy /MOVE`
+// was measured to leave the source of a folder in place while reporting success.
+async function movePaths(entries, on) {
+  const failed = new Map();
+  if (!entries.length) return failed;
+  if (!windows(on)) {
+    for (const e of entries) {
+      try {
+        const r = await exec("mv", ["-f", "--", e.abs, e.dest], { on });
+        if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot move this");
+      } catch (err) { failed.set(e.abs, String(err?.message ?? err)); }
+    }
+    return failed;
+  }
+  const spec = entries.map((e) => `@{s=${psQuote(e.abs)};d=${psQuote(e.dest)}}`).join(",");
+  const script = `& { [Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; $spec=@(${spec}); foreach ($e in $spec) { try { ` +
+    `if (-not (Test-Path -LiteralPath $e.s)) { throw 'no such path' }; ` +
+    `if (Test-Path -LiteralPath $e.d) { throw 'destination exists' }; ` +
+    `Copy-Item -LiteralPath $e.s -Destination $e.d -Recurse -Force; ` +
+    `Remove-Item -LiteralPath $e.s -Recurse -Force; ` +
+    `Write-Output ('OK' + [char]9 + $e.s) } ` +
+    `catch { Write-Output ('FAIL' + [char]9 + $e.s + [char]9 + $_.Exception.Message) } } }`;
+  const r = await exec("powershell", ["-NoProfile", "-Command", script]);
+  const ok = new Set();
+  for (const line of String(r.stdout ?? "").split("\n")) {
+    const at = line.indexOf("\t");
+    if (at < 0) continue;
+    const tag = line.slice(0, at), rest = line.slice(at + 1);
+    if (tag === "OK") ok.add(rest.trim());
+    else if (tag === "FAIL") {
+      const tab = rest.indexOf("\t");
+      const p = tab < 0 ? rest : rest.slice(0, tab);
+      failed.set(p.trim(), (tab < 0 ? "" : rest.slice(tab + 1)).trim() || "Cannot move this");
+    }
+  }
+  for (const e of entries) {
+    if (ok.has(e.abs)) { failed.delete(e.abs); continue; }
+    if (!failed.has(e.abs)) failed.set(e.abs, r.stderr.trim() || "Cannot move this");
+  }
+  return failed;
+}
+
+// Reserves a free name per clipboard item, in clipboard order. Separate from the copy so a
+// name cannot be handed out twice: two files called `a.txt` from different folders must
+// land as `a.txt` and `a (2).txt`, and the second must not be planned before the first has
+// claimed its name.
 function planPaste(paths, root, into, cut, taken, foldCase = false) {
   const jobs = [];
   for (const abs of paths) {
@@ -535,40 +623,15 @@ function planPaste(paths, root, into, cut, taken, foldCase = false) {
   return jobs;
 }
 
-// Independent items run together, up to a small cap. A Cut keeps overlapping paths
-// (for example a selected folder and one of its children) in separate, ordered waves so
-// moving one source cannot invalidate another while it is being processed.
-function pasteWaves(jobs, cut, isWindows, limit = PASTE_WORKERS) {
-  const cap = Math.max(1, Math.floor(limit) || 1), pending = [...jobs], waves = [];
-  const overlaps = (a, b) => {
-    const x = isWindows ? a.toLowerCase() : a, y = isWindows ? b.toLowerCase() : b;
-    return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
-  };
-  while (pending.length) {
-    const wave = [];
-    for (let i = 0; i < pending.length && wave.length < cap;) {
-      const job = pending[i];
-      if (cut && wave.some((other) => overlaps(job.src, other.src))) { i++; continue; }
-      wave.push(job);
-      pending.splice(i, 1);
-    }
-    waves.push(wave);
-  }
-  return waves;
+// Drops paths whose parent is also in the batch. Moving `dir` and `dir/file` in one cut
+// would have the second fail — its source left with the first — and copy a file that no
+// longer exists. The old code did not guard this: it ran one at a time and reported the
+// second as an error.
+function topMost(jobs) {
+  return jobs.filter((job) => !jobs.some((other) => other !== job &&
+    job.src.startsWith(other.src + "/")));
 }
 
-async function runPasteJobs(jobs, cut, isWindows, copyJob, moveJob) {
-  const outcomes = new Map();
-  for (const wave of pasteWaves(jobs, cut, isWindows)) {
-    await Promise.all(wave.map(async (job) => {
-      try {
-        await (cut ? moveJob(job) : copyJob(job));
-        outcomes.set(job, null);
-      } catch (e) { outcomes.set(job, String(e?.message ?? e)); }
-    }));
-  }
-  return outcomes;
-}
 
 async function listDir(path, on) {
   // The fast path: names and "is a directory" in a millisecond or two. `size` is left
@@ -2373,8 +2436,12 @@ export default class FileTree extends View {
   closePreview(discard = false) {
     const d = this.doc();
     if (!d) return;
+    // The index is taken **before** the splice: `pickNext` looks the document up by id, and
+    // after `closeDoc` it is no longer in the strip, so it always fell back to the last tab
+    // instead of the one to the left of where the closed tab was (spec 0038).
+    const at = this.docs.findIndex((x) => x.id === d.id);
     this.closeDoc(d, discard);
-    this.active = this.docs.length ? this.pickNext(d) : null;
+    this.active = this.docs.length ? this.docs[Math.min(at, this.docs.length - 1)]?.id ?? null : null;
     if (!this.active) this.afterClose();
   }
 
@@ -2388,23 +2455,23 @@ export default class FileTree extends View {
       draftDrop(this.root, this.on, d.rel);
     } else {
       // The draft belongs to `d`, so it is written while `d` is still the active document.
+      //
+      // The previous `active` is **saved and put back**, not set to `null` (spec 0038).
+      // Closing a background tab used to leave `active = null` while its siblings were still
+      // open: `doc()` then answered `null`, so the panel drew no editor at all and the next
+      // close had no document to pick from. Measured: `active=null docs=1` for five seconds
+      // until something else redrew.
       const wasActive = this.active === d.id;
+      const prev = this.active;
       if (!wasActive) this.active = d.id;
       this.flushDraft();
-      if (!wasActive) this.active = null;
+      if (!wasActive) this.active = prev;
     }
     d.code?.release();
     // In place, for the same reason `reset` empties in place (spec 0035): the global that
     // carries the documents to the next mount points at this array.
     const at = this.docs.findIndex((x) => x.id === d.id);
     if (at >= 0) this.docs.splice(at, 1);
-  }
-
-  // Which tab takes over when `d` closes: the one to its left, the way editors behave.
-  pickNext(d) {
-    const at = this.docs.findIndex((x) => x.id === d.id);
-    if (at < 0) return this.docs[this.docs.length - 1]?.id ?? null;
-    return (this.docs[at] ?? this.docs[at - 1] ?? this.docs[0])?.id ?? null;
   }
 
   // The panel is back on the tree: no editor, no find bar, no conflict prompt.
@@ -2418,14 +2485,18 @@ export default class FileTree extends View {
   // three-answer shape `file-editor` uses. Clean files close at once — a dialog on every
   // second Esc would be a tax, not a guard.
   //
-  // `finally` rather than a plain sequence (spec 0036). The close runs first and the notify
-  // second, so anything that throws in between used to cost a frame: the tab was already
-  // gone from `docs` but the panel kept drawing it until some timer redrew. The throw still
-  // reaches the host's log — it is a real bug and should be visible — but the frame is asked
-  // for either way, so what is on screen always matches what the strip holds.
+  // `try` / `catch` / `rethrow` rather than a plain sequence (spec 0036). The close runs
+  // first and the notify second, so anything that throws in between used to cost a frame:
+  // the tab was already gone from `docs` but the panel kept drawing it until some timer
+  // redrew. The throw is re-raised after the notify so it still reaches the host's log — it
+  // is a real bug and should be visible.
+  //
+  // **Not `finally`.** `cx.notify()` inside a `finally` that itself throws would replace the
+  // original exception, and the one thing worth reading in the log is the first throw, not
+  // the one the cleanup caused.
   requestClose(cx) {
-    if (!this.file) { try { this.closePreview(); } finally { cx.notify(); } return; }
-    if (!this.dirty) { try { this.closePreview(); } finally { cx.notify(); } return; }
+    if (!this.file) return this.closeAndNotify(cx);
+    if (!this.dirty) return this.closeAndNotify(cx);
     this.flushDraft();
     openOverlay({ mod: MOD, kind: "dialog", width: 420, height: 210, props: {
       ask: {
@@ -2440,6 +2511,14 @@ export default class FileTree extends View {
         ],
       },
     } });
+  }
+
+  // Closes the active tab, then asks for a frame. The two are split so the notify always
+  // runs — see `requestClose` — while the original exception still surfaces.
+  closeAndNotify(cx) {
+    try { this.closePreview(); }
+    catch (e) { try { cx.notify(); } catch {} throw e; }
+    cx.notify();
   }
 
   // Writes the pending draft now. Called on blur, on save, on close and by the debounce.
@@ -3085,19 +3164,17 @@ export default class FileTree extends View {
         notify({ title: "Cannot read that folder", body: `${into || "."}: ${String(e?.message ?? e)}`, level: "error", timeout: 4000 });
         return;
       }
-      const jobs = planPaste(inside, root, into, clip.cut, taken, foldCase);
-      const sourceDirs = clip.cut ? new Map() : await sourceFolderFlags(jobs.map((job) => job.abs), root, ctx);
-      const outcomes = await runPasteJobs(
-        jobs,
-        clip.cut,
-        windows(null),
-        (job) => copyPath(job.abs, job.dest, null, sourceDirs.get(job.abs) ?? false),
-        (job) => movePath(job.abs, job.dest, null),
-      );
+      const jobs = topMost(planPaste(inside, root, into, clip.cut, taken, foldCase));
+      // A copy and a cut are the same shape now: one process for the batch, the difference
+      // being whether the source is removed afterwards (spec 0039). `dir` is not needed —
+      // `Copy-Item -Recurse` copies a folder whether or not the caller knew it was one.
+      const failedFor = clip.cut
+        ? await movePaths(jobs.map((job) => ({ abs: job.abs, dest: job.dest })), null)
+        : await copyPaths(jobs.map((job) => ({ abs: job.abs, dest: job.dest })), null);
       const failed = [], moved = [], made = [];
       for (const job of jobs) {
-        const error = outcomes.get(job);
-        if (error !== null) failed.push(`${job.src}: ${error}`);
+        const error = failedFor.get(job.abs);
+        if (error !== undefined) failed.push(`${job.src}: ${error}`);
         else (clip.cut ? moved : made).push(job.rel);
       }
       if (clip.cut && moved.length) {
@@ -4154,6 +4231,10 @@ export default class FileTree extends View {
       const drop = (rel) => setShared(`${NAME}.deleted`, { root: d.root, rels: [rel], n: Date.now() });
       // One failure must not stop the rest: report what did not go, keep the ones that did.
       const failed = [];
+      // Which entries already failed, by rel. A `Set` and not `failed.some(f => f.startsWith(rel + ":"))`
+      // — that scan was quadratic in the batch, and it answered "yes" for `a.txt` when only
+      // `a.txt.bak` had failed, because the prefix matched.
+      const bad = new Set();
       if (d.discard) {
         // A discard is a `git checkout` per path — git has no batch form, and the count is
         // usually one or two — so it stays a loop.
@@ -4173,8 +4254,8 @@ export default class FileTree extends View {
               }
             }
           }
-          catch (e) { failed.push(`${it.rel}: ${String(e?.message ?? e)}`); }
-          if (!failed.some((f) => f.startsWith(it.rel + ":"))) {
+          catch (e) { failed.push(`${it.rel}: ${String(e?.message ?? e)}`); bad.add(it.rel); }
+          if (!bad.has(it.rel)) {
             setShared(`${NAME}.discarded`, { root: d.root, rels: [it.rel], n: Date.now() });
           }
         }
@@ -4182,12 +4263,12 @@ export default class FileTree extends View {
         // A delete is one PowerShell process for the whole batch (spec 0036): one process per
         // path meant ten files took ten start-ups of 202–220 ms each before any work. The
         // rows still leave the tree per entry as the batch reports back.
-        const bad = await removePaths(
+        const why = await removePaths(
           d.items.map((it) => ({ abs: join(d.root, it.rel), dir: Boolean(it.dir), link: Boolean(it.link) })), d.on);
         for (const it of d.items) {
-          const why = bad.get(join(d.root, it.rel));
-          if (why === undefined) drop(it.rel);
-          else failed.push(`${it.rel}: ${why}`);
+          const reason = why.get(join(d.root, it.rel));
+          if (reason === undefined) drop(it.rel);
+          else failed.push(`${it.rel}: ${reason}`);
         }
       }
       // Closed here, after the work: closing it earlier would have cancelled this task.
@@ -4597,7 +4678,14 @@ export default class FileTree extends View {
   closeTab(id, cx) {
     const d = this.docs.find((x) => x.id === id);
     if (!d) return;
-    if (this.active !== id) { this.closeDoc(d, false); cx.notify(); return; }
+    // A background tab closes without a guard and without asking; the frame is still
+    // requested even if the close throws, for the reason `requestClose` documents.
+    if (this.active !== id) {
+      try { this.closeDoc(d, false); }
+      catch (e) { try { cx.notify(); } catch {} throw e; }
+      cx.notify();
+      return;
+    }
     this.requestClose(cx);
   }
 

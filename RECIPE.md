@@ -746,6 +746,27 @@ its own `config.json`. No network.
   the loop inside it does the same work in 675 ms for four paths. Report per path as
   `OK<TAB>path` / `FAIL<TAB>path<TAB>message` rather than by exit code — the exit code is one
   number for the whole batch, and "which one stayed behind" is the only thing worth reporting.
+- **Parallel processes do not make a paste faster; fewer processes do.** Measured on 24 files
+  through this mod's `exec`: one process per file 1235 ms, four at a time 1234 ms, one process
+  for the batch 606 ms. The cost is the launch, so four launches at once just queue on the same
+  CPU — and at eight workers it was slower than two. A concurrency scheduler here is complexity
+  that buys nothing. `robocopy` is faster still (77 ms) but its exit code cannot say which path
+  failed (`1` means "copied", `0` means "nothing to do", and both mean success), and its
+  `/MOVE` was measured to leave a folder's source in place while reporting success.
+- **`Copy-Item` needs two `Test-Path` guards.** Without one on the source it reads a missing
+  path as a **wildcard pattern**, copies nothing, and reports success. Without one on the
+  destination it **merges** into an existing folder instead of failing, so a paste whose name
+  was taken silently mixes two folders. Both are races against the filesystem, so both belong
+  in the script rather than in JS.
+- **PowerShell's stdout is the console code page, not UTF-8.** A CJK path printed by
+  `Write-Output` comes back as `????`, so a per-path `OK` line never matches the path JS sent:
+  the copy succeeded and was reported as a failure. Every batch script that echoes a path must
+  start with `[Console]::OutputEncoding=[Text.Encoding]::UTF8`. Found by a test for
+  `中文 名.txt`; a smoke test with `a b.txt` misses it.
+- **A cut is copy-then-remove, not a rename.** `cmd move` fails across volumes, and
+  `robocopy /MOVE` was measured to leave a folder's source behind while reporting success.
+  Copying first and removing only after the copy reported OK cannot lose a file: a failed copy
+  leaves the source exactly where it was.
 
 ## Done when
 

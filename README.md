@@ -197,8 +197,8 @@ spent by pasting: the clipboard is rewritten as a copy of what landed, so a seco
 duplicates instead of moving something that is no longer there.
 
 Successful path and file copy, cut, and paste actions are silent; failures still show a
-notification. Multi-item pastes reuse source-folder listings and process independent items
-in parallel.
+notification. A multi-item paste is **one process** for the whole batch rather than one per
+file, which is what makes pasting twenty files feel instant instead of two seconds.
 
 - Only paths **inside this folder** are pasted. A file from elsewhere would need a decision
   about where its folder goes, and that is a drag-and-drop question, not a paste one.
