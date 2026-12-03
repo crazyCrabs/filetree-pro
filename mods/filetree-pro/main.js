@@ -481,8 +481,9 @@ async function readFileClipboard() {
 
 // A name that is free in `dir`, given a listing of it. `a.txt` becomes `a (2).txt` and
 // then `a (3).txt`; a folder has no extension to keep apart, so it is `a (2)`.
-function freeName(name, taken, dir) {
-  const has = (n) => taken.has(dir ? `${dir}/${n}` : n);
+function freeName(name, taken, dir, foldCase = false) {
+  const key = (value) => foldCase ? value.toLowerCase() : value;
+  const has = (n) => taken.has(key(dir ? `${dir}/${n}` : n));
   if (!has(name)) return name;
   const dot = name.lastIndexOf(".");
   const stem = dot > 0 ? name.slice(0, dot) : name;
@@ -492,6 +493,81 @@ function freeName(name, taken, dir) {
     if (!has(candidate)) return candidate;
   }
   return `${stem} (${Date.now()})${ext}`;
+}
+
+const PASTE_WORKERS = 4;
+
+// Resolve all source types with one listing per parent, rather than asking the filesystem
+// once for every clipboard item. The injectable reader keeps this batch behavior testable
+// without starting the Herdr host.
+async function sourceFolderFlags(paths, root, ctx, readDir = listDir) {
+  const foldCase = /^[a-zA-Z]:[\\/]/.test(root) || windows(ctx.on);
+  const parents = new Map();
+  for (const abs of paths) {
+    const rel = relTo(root, abs);
+    if (rel !== null) parents.set(dirOf(rel), null);
+  }
+  await Promise.all([...parents.keys()].map(async (parent) => {
+    try {
+      const { entries } = await readDir(join(root, parent), ctx.on);
+      parents.set(parent, new Map(entries.map((entry) => [foldCase ? entry.name.toLowerCase() : entry.name, Boolean(entry.dir)])));
+    } catch { parents.set(parent, new Map()); }
+  }));
+  return new Map(paths.map((abs) => {
+    const rel = relTo(root, abs);
+    const name = baseOf(rel ?? "");
+    return [abs, rel !== null && Boolean(parents.get(dirOf(rel))?.get(foldCase ? name.toLowerCase() : name))];
+  }));
+}
+
+// Reserve names in clipboard order before any operation starts, so identical basenames
+// cannot race for one destination when a batch is copied concurrently.
+function planPaste(paths, root, into, cut, taken, foldCase = false) {
+  const jobs = [];
+  for (const abs of paths) {
+    const src = relTo(root, abs);
+    if (src === null || (cut && dirOf(src) === into)) continue;
+    const name = freeName(baseOf(src), taken, "", foldCase);
+    taken.add(foldCase ? name.toLowerCase() : name);
+    const rel = into ? `${into}/${name}` : name;
+    jobs.push({ abs, src, rel, dest: join(root, rel) });
+  }
+  return jobs;
+}
+
+// Independent items run together, up to a small cap. A Cut keeps overlapping paths
+// (for example a selected folder and one of its children) in separate, ordered waves so
+// moving one source cannot invalidate another while it is being processed.
+function pasteWaves(jobs, cut, isWindows, limit = PASTE_WORKERS) {
+  const cap = Math.max(1, Math.floor(limit) || 1), pending = [...jobs], waves = [];
+  const overlaps = (a, b) => {
+    const x = isWindows ? a.toLowerCase() : a, y = isWindows ? b.toLowerCase() : b;
+    return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
+  };
+  while (pending.length) {
+    const wave = [];
+    for (let i = 0; i < pending.length && wave.length < cap;) {
+      const job = pending[i];
+      if (cut && wave.some((other) => overlaps(job.src, other.src))) { i++; continue; }
+      wave.push(job);
+      pending.splice(i, 1);
+    }
+    waves.push(wave);
+  }
+  return waves;
+}
+
+async function runPasteJobs(jobs, cut, isWindows, copyJob, moveJob) {
+  const outcomes = new Map();
+  for (const wave of pasteWaves(jobs, cut, isWindows)) {
+    await Promise.all(wave.map(async (job) => {
+      try {
+        await (cut ? moveJob(job) : copyJob(job));
+        outcomes.set(job, null);
+      } catch (e) { outcomes.set(job, String(e?.message ?? e)); }
+    }));
+  }
+  return outcomes;
 }
 
 async function listDir(path, on) {
@@ -1127,7 +1203,6 @@ async function revealExternal(abs) {
 }
 function copy(cx, text) {
   cx.write_to_clipboard(text);
-  notify({ title: "Copied", body: text, level: "info", timeout: 2000 });
 }
 // Where the agent in this tab lives, and the folder its pane is in. Both the "@path"
 // mention and the git menu's "add to chat" need this, and neither should re-derive it.
@@ -2952,12 +3027,6 @@ export default class FileTree extends View {
         // leaves the paths somewhere the person can use them.
         cx.write_to_clipboard?.(paths.join("\n"));
         await writeFileClipboard(paths, Boolean(msg.cut));
-        if (!this.current(ctx)) return;
-        notify({
-          title: msg.cut ? (paths.length > 1 ? `Cut ${paths.length} items` : "Cut") : (paths.length > 1 ? `Copied ${paths.length} items` : "Copied"),
-          body: paths.length === 1 ? msg.rels[0] : msg.rels.slice(0, 3).join(", ") + (paths.length > 3 ? ` and ${paths.length - 3} more` : ""),
-          level: "info", timeout: 1600,
-        });
       } catch (e) {
         notify({ title: "Could not use the clipboard", body: String(e?.message ?? e), level: "error", timeout: 4000 });
       }
@@ -3009,29 +3078,27 @@ export default class FileTree extends View {
       // with what was already in the folder, and the failure read as "a file of that name
       // already exists" rather than "the folder could not be read".
       const taken = new Set();
+      const foldCase = windows(null);
       try {
-        for (const e of (await listDir(join(root, into), null)).entries) taken.add(e.name);
+        for (const e of (await listDir(join(root, into), null)).entries) taken.add(foldCase ? e.name.toLowerCase() : e.name);
       } catch (e) {
         notify({ title: "Cannot read that folder", body: `${into || "."}: ${String(e?.message ?? e)}`, level: "error", timeout: 4000 });
         return;
       }
+      const jobs = planPaste(inside, root, into, clip.cut, taken, foldCase);
+      const sourceDirs = clip.cut ? new Map() : await sourceFolderFlags(jobs.map((job) => job.abs), root, ctx);
+      const outcomes = await runPasteJobs(
+        jobs,
+        clip.cut,
+        windows(null),
+        (job) => copyPath(job.abs, job.dest, null, sourceDirs.get(job.abs) ?? false),
+        (job) => movePath(job.abs, job.dest, null),
+      );
       const failed = [], moved = [], made = [];
-      for (const abs of inside) {
-        const src = relTo(root, abs);
-        const base = baseOf(src);
-        // A cut into the folder the file already lives in is a no-op, not a rename. Checked
-        // before `freeName`, because `freeName` would hand back `name (2)` — the target
-        // listing already holds the name — and the file would be renamed by a cut that was
-        // asked to do nothing. A *copy* into that folder is the case that wants `(2)`.
-        if (clip.cut && dirOf(src) === into) continue;
-        const name = freeName(base, taken, "");
-        const dir = into ? `${into}/${name}` : name;
-        const dest = join(root, dir);
-        try {
-          await (clip.cut ? movePath(abs, dest, null) : copyPath(abs, dest, null, await this.dirOfRel(src, ctx)));
-          taken.add(name);
-          (clip.cut ? moved : made).push(dir);
-        } catch (e) { failed.push(`${src}: ${String(e?.message ?? e)}`); }
+      for (const job of jobs) {
+        const error = outcomes.get(job);
+        if (error !== null) failed.push(`${job.src}: ${error}`);
+        else (clip.cut ? moved : made).push(job.rel);
       }
       if (clip.cut && moved.length) {
         // The cut is spent. Rewrite it as a copy of what now sits in the new place, so a
@@ -3042,26 +3109,7 @@ export default class FileTree extends View {
       for (const rel of [...moved, ...made]) this.entries.delete(dirOf(rel));
       this.refresh(cx);
       if (failed.length) notify({ title: "Some could not be pasted", body: failed.slice(0, 3).join(" · "), level: "error", timeout: 5000 });
-      else notify({ title: clip.cut ? (made.length + moved.length > 1 ? `Moved ${moved.length} items` : "Moved") : (made.length > 1 ? `Pasted ${made.length} items` : "Pasted"), body: [...moved, ...made].slice(0, 3).join(", "), level: "info", timeout: 1600 });
     });
-  }
-
-  // Whether a path is a folder, for `copyPath`'s choice of `copy` vs `xcopy`. This used to
-  // ask `rows()`, which only holds folders that are **open** in the tree — so a collapsed
-  // folder answered "no", and `copyPath` ran `copy` instead of `xcopy`. Measured: `copy` on
-  // a directory exits 0 and writes a *file* containing the first file inside it plus a
-  // Ctrl-Z, silently replacing the folder with corrupt data.
-  //
-  // The answer is a fact about the filesystem, not about what is on screen, so it is read
-  // from the listing of the path's parent — the same `listDir` the tree uses, which reports
-  // `dir` per entry. `stat` would be more direct, but `fs/promises` here is a whitelist and
-  // `stat` is not on it; a missing export makes the whole module fail to load.
-  async dirOfRel(rel, ctx) {
-    const parent = dirOf(rel), name = baseOf(rel);
-    try {
-      const { entries } = await listDir(join(ctx.root, parent), ctx.on);
-      return Boolean(entries.find((e) => e.name === name)?.dir);
-    } catch { return false; }
   }
 
   // Every place a path is a key has to move with the file: the cached listing entry, the

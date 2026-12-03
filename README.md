@@ -196,6 +196,10 @@ open file's folder). A name already taken becomes `name (2).ext`, then `(3)`. A 
 spent by pasting: the clipboard is rewritten as a copy of what landed, so a second paste
 duplicates instead of moving something that is no longer there.
 
+Successful path and file copy, cut, and paste actions are silent; failures still show a
+notification. Multi-item pastes reuse source-folder listings and process independent items
+in parallel.
+
 - Only paths **inside this folder** are pasted. A file from elsewhere would need a decision
   about where its folder goes, and that is a drag-and-drop question, not a paste one.
 - **Local folders only.** The system file clipboard holds local paths; on a folder on
