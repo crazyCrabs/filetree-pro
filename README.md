@@ -162,6 +162,12 @@ While a file is open:
 | `Ctrl+S` | save |
 | `Ctrl+F` | find in this file; `Ctrl+Alt+F` also replaces |
 | `Ctrl+W` | close this tab; a dirty one asks Save / Discard / Cancel |
+| `Ctrl+/` | comment or uncomment the selected lines |
+| `Ctrl+Shift+D` | duplicate the selected lines below |
+| `Ctrl+B` / `Ctrl+I` | **bold** / *italic* around the selection, in Markdown |
+| `` Ctrl+` `` | `code` around the selection, in Markdown |
+| `(` `[` `{` `"` `'` | with text selected, wrap it in the pair instead of replacing it |
+| `Enter` | in a Markdown list, continue it (`-`, `*`, `+`, `1.`, `- [ ]`); on an empty item, end it |
 | tab `×` | close that tab; the same guard |
 | tab strip `‹` `›` | previous / next tab (shown from the second tab on) |
 | `w` | wrap long lines, or scroll them sideways; remembered |
@@ -401,6 +407,15 @@ creates both directories and the file in one step.
 
 ## Limits
 
+- **No move-line command.** Every chord with an arrow key — `Alt+↑`, `Alt+Shift+↓`,
+  `Ctrl+Alt+↓` — is consumed by the editor before the mod sees it (measured, not assumed), and
+  `Ctrl`+a letter is the only shape that gets through. Cut and paste moves a line. **Duplicate**
+  does exist, on `Ctrl+Shift+D`.
+- **No heading shortcuts.** `Ctrl+1`…`Ctrl+6` are the app's tab selector, and a mod never
+  receives a chord the app already binds.
+- **Comments need an extension that names a language.** `.txt` and Markdown get nothing
+  rather than a guessed `#`. Markdown is refused on purpose: `<!-- -->` inside it renders as
+  nothing, so "commenting" would change what the document says.
 - **No tab reordering by drag.** Order is open order with pinned tabs first, which is
   predictable; drag reordering is a second interaction to maintain for little gain in a
   320px panel.

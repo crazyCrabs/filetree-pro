@@ -309,6 +309,239 @@ function indentOf(name, text) {
   return best ? { size: best, hard: false } : { size: 2, hard: false };
 }
 
+// ── editing commands (spec 0044) ──────────────────────────────────────────────────────
+// `EditorState` gives `value`, `set_value`, `selected_range`, `set_selected_range` and
+// `replace` — no `undo`, no `move_cursor`, no `select_line`. So every command here is a pure
+// function of (text, selection) answering one of:
+//
+//   { range, insert, select }   replace `range` with `insert`, then select `select`
+//   null                        nothing to do
+//
+// `applyEdit` turns that into one `set_value`, so the whole command is one undo step.
+//
+// The algorithms are `file-editor`'s (MIT), kept as pure functions so `node` can test them
+// without an editor: this file has no way to fake a keystroke.
+
+const WORD_CHAR = /[\p{L}\p{N}_]/u;
+
+// The line comment of a language, by extension. A pair is wrapped around each line.
+//
+// Markdown is deliberately absent (spec 0044): `<!-- -->` is valid inside a Markdown file and
+// renders as nothing, so commenting there *changes what the document says*. A refusal is the
+// honest answer; a guess is not.
+const COMMENT_SLASH = "c h cc cpp hpp cs dart go java js jsx mjs cjs ts tsx mts cts json jsonc json5 kt kts php rs scala scss less swift zig m mm proto groovy gradle";
+const COMMENT_HASH = "py rb sh bash zsh fish yaml yml toml conf cfg ini env r pl pm tcl nix tf hcl ex exs jl ps1 graphql gql properties gitignore dockerignore editorconfig";
+const COMMENT_DASH = "sql lua hs elm ada";
+const COMMENT_EXT = {};
+for (const ext of COMMENT_SLASH.split(" ")) COMMENT_EXT[ext] = "//";
+for (const ext of COMMENT_HASH.split(" ")) COMMENT_EXT[ext] = "#";
+for (const ext of COMMENT_DASH.split(" ")) COMMENT_EXT[ext] = "--";
+Object.assign(COMMENT_EXT, { css: ["/*", "*/"], html: ["<!--", "-->"], htm: ["<!--", "-->"],
+  xml: ["<!--", "-->"], svg: ["<!--", "-->"], vue: ["<!--", "-->"], svelte: ["<!--", "-->"],
+  tex: "%", erl: "%", vim: '"', clj: ";", lisp: ";", el: ";", scm: ";", bat: "REM" });
+const COMMENT_NAMED = { dockerfile: "#", makefile: "#", gemfile: "#", rakefile: "#",
+  justfile: "#", brewfile: "#" };
+
+// The token for a file, or null when the extension does not name one. `.txt` gets nothing
+// rather than a guessed `#` (spec 0044).
+function commentOf(name) {
+  const lower = String(name ?? "").toLowerCase(), dot = lower.lastIndexOf(".");
+  if (COMMENT_NAMED[lower]) return COMMENT_NAMED[lower];
+  if (dot < 0) return null;
+  return COMMENT_EXT[lower.slice(dot + 1)] ?? null;
+}
+
+// The lines a selection touches: from the first one's start to the last one's end, without
+// its line break. A selection that ends at the start of a line does not take that line.
+function linesOf(text, sel) {
+  const start = text.lastIndexOf("\n", sel.start - 1) + 1;
+  const last = sel.end > sel.start && text[sel.end - 1] === "\n" ? sel.end - 1 : sel.end;
+  let end = text.indexOf("\n", last);
+  if (end < 0) end = text.length;
+  return { start, end };
+}
+
+// The word the cursor is in or beside, or null.
+function wordAt(text, at) {
+  let start = at, end = at;
+  while (start > 0 && WORD_CHAR.test(text[start - 1])) start--;
+  while (end < text.length && WORD_CHAR.test(text[end])) end++;
+  return end > start ? { start, end } : null;
+}
+
+// Puts `mark` on both sides of the selection, or takes it off when it is there already —
+// around the selection or just inside it. With nothing selected it is the word under the
+// cursor, and with no word there an empty pair with the cursor in it.
+//
+// The toggle is what makes `Ctrl+B` a door both ways rather than a one-way one.
+function wrapMark(text, sel, mark) {
+  const n = mark.length;
+  let { start, end } = sel;
+  const around = (s, e) => s >= n && text.slice(s - n, s) === mark && text.slice(e, e + n) === mark;
+  if (start === end) {
+    if (around(start, end)) {
+      return { range: { start: start - n, end: end + n }, insert: "",
+        select: { start: start - n, end: start - n } };
+    }
+    const word = wordAt(text, start);
+    if (!word) return { range: sel, insert: mark + mark, select: { start: start + n, end: start + n } };
+    ({ start, end } = word);
+  }
+  const inner = text.slice(start, end);
+  if (around(start, end)) {
+    return { range: { start: start - n, end: end + n }, insert: inner,
+      select: { start: start - n, end: end - n } };
+  }
+  if (inner.length >= 2 * n && inner.startsWith(mark) && inner.endsWith(mark)) {
+    return { range: { start, end }, insert: inner.slice(n, -n), select: { start, end: end - 2 * n } };
+  }
+  return { range: { start, end }, insert: mark + inner + mark,
+    select: { start: start + n, end: end + n } };
+}
+
+// The characters that open a pair, and what closes it. `<` and `~` are here because
+// `file-editor` has them and a person typing `<` over a selection in JSX means the same thing.
+const PAIRS = { '"': '"', "'": "'", "`": "`", "(": ")", "[": "]", "{": "}", "<": ">", "~": "~" };
+// In Markdown also the two that make emphasis: typed twice, bold.
+const MD_PAIRS = { "*": "*", _: "_" };
+
+// The edit for `typed` over a selection: the selection goes between the pair and stays
+// selected, so typing the character again wraps it once more. null when the character opens
+// no pair, or nothing is selected.
+function surroundPair(text, sel, typed, markdown) {
+  const close = PAIRS[typed] ?? (markdown ? MD_PAIRS[typed] : undefined);
+  if (close === undefined || sel.start === sel.end) return null;
+  return { range: sel, insert: typed + text.slice(sel.start, sel.end) + close,
+    select: { start: sel.start + 1, end: sel.end + 1 } };
+}
+
+// The same thing after the fact. The editor consumes the keystroke, so by the time the mod
+// hears about it the selection is already replaced by the typed character; the only way back
+// is arithmetic on the two texts.
+//
+// `before` and `after` are the text on either side of one change, `cursor` is where the
+// editor left the caret. Exactly one character was inserted at `cursor - 1`, so the number of
+// characters that vanished is `before.length - after.length + 1` — that is the selection the
+// typing replaced, and `before.slice(at, at + len)` is what it said.
+//
+// Returns the edit against `after`, or null when the change was not that shape (a paste, a
+// deletion, an auto-indent) — the guard is what keeps this from corrupting a file it
+// misread.
+function pairTyped(before, after, cursor, markdown) {
+  if (!before || !after) return null;
+  const at = cursor - 1;
+  if (at < 0 || at >= after.length) return null;
+  const typed = after[at];
+  const close = PAIRS[typed] ?? (markdown ? MD_PAIRS[typed] : undefined);
+  if (close === undefined) return null;
+  const len = before.length - after.length + 1;
+  if (len < 1) return null;
+  // The two texts have to agree everywhere except the replaced span. If they do not, this was
+  // not a single keystroke over a selection and there is nothing safe to do.
+  if (before.slice(0, at) !== after.slice(0, at)) return null;
+  if (before.slice(at + len) !== after.slice(at + 1)) return null;
+  const inner = before.slice(at, at + len);
+  return { range: { start: at, end: at + 1 }, insert: typed + inner + close,
+    select: { start: at + 1, end: at + 1 + len } };
+}
+
+// Comments the selected lines out, or back in when every non-blank one is a comment. `token`
+// is the language's line comment, or a pair put around each line. Blank lines are left alone.
+function commentLines(text, sel, token) {
+  if (!token) return null;
+  const [open, close] = Array.isArray(token) ? token : [token, null];
+  const span = linesOf(text, sel), rows = text.slice(span.start, span.end).split("\n");
+  const body = rows.map((row) => (row.endsWith("\r") ? row.slice(0, -1) : row));
+  const used = body.filter((row) => row.trim());
+  if (!used.length) return null;
+  const commented = (row) => row.trimStart().startsWith(open) && (!close || row.trimEnd().endsWith(close));
+  const all = used.every(commented);
+  // The shallowest indentation in the span, so a block that is half-indented does not get a
+  // ragged comment column.
+  const depth = Math.min(...used.map((row) => row.length - row.trimStart().length));
+  const out = rows.map((row, i) => {
+    const b = body[i], cr = row.length > b.length ? "\r" : "";
+    if (!b.trim()) return row;
+    if (!all) return b.slice(0, depth) + open + " " + b.slice(depth) + (close ? " " + close : "") + cr;
+    const lead = b.length - b.trimStart().length;
+    let rest = b.slice(lead + open.length);
+    if (rest.startsWith(" ")) rest = rest.slice(1);
+    if (close) { rest = rest.trimEnd().slice(0, -close.length); if (rest.endsWith(" ")) rest = rest.slice(0, -1); }
+    return b.slice(0, lead) + rest + cr;
+  }).join("\n");
+  const grew = out.length - (span.end - span.start);
+  const select = rows.length > 1 || sel.start !== sel.end
+    ? { start: span.start, end: span.start + out.length }
+    : { start: Math.max(span.start, sel.start + (all ? grew : open.length + 1)),
+        end: Math.max(span.start, sel.start + (all ? grew : open.length + 1)) };
+  return { range: span, insert: out, select };
+}
+
+// A copy of the selected lines under them, with the selection in the copy.
+//
+// **Not a move.** Moving a line needs a chord, and every arrow chord is consumed by the
+// editor before a mod sees it (measured, spec 0044); cut and paste is the answer there.
+function duplicateLines(text, sel) {
+  const span = linesOf(text, sel), block = text.slice(span.start, span.end);
+  const shift = block.length + 1;
+  return { range: { start: span.end, end: span.end }, insert: "\n" + block,
+    select: { start: sel.start + shift, end: sel.end + shift } };
+}
+
+// The edit that continues a Markdown list when Enter is pressed: `before` is the text up to
+// the cursor, `text` the whole text and `cursor` the offset. The `typed` slice is what the
+// editor just inserted, which must be the newline and nothing else — that is what tells an
+// Enter from a paste (a paste would carry more, or land elsewhere).
+//
+// Numbered lists count on, and the items under the new one are renumbered so a list typed
+// "1. 1. 1." becomes "1. 2. 3.". A list already numbered that way is left alone.
+function continuedItem(before, text, cursor) {
+  const typed = text.length - before.length;
+  if (typed < 1 || cursor < typed) return null;
+  const at = cursor - typed;
+  const broke = /^(\r?\n)([ \t]*)$/.exec(text.slice(at, cursor));
+  if (!broke || text.slice(cursor) !== before.slice(at)) return null;
+  const start = text.lastIndexOf("\n", at - 1) + 1;
+  const m = /^([ \t]*)([-*+]|\d+[.)])( \[[ xX]\])?(?: (.*)|)$/.exec(text.slice(start, at));
+  if (!m) return null;
+  const [, indent, marker, box, rest = ""] = m;
+  const after = text[cursor];
+  // Enter on an item with no text removes the marker instead of adding another one: that is
+  // how a list is ended.
+  if (!rest.trim() && (after === undefined || after === "\n" || after === "\r")) {
+    return { range: { start, end: cursor }, insert: "", select: { start, end: start } };
+  }
+  const number = /^(\d+)([.)])$/.exec(marker);
+  const from = at + broke[1].length;
+  const item = (label, rest) => `${indent}${label}${box ? " [ ]" : ""} ${rest}`;
+  const done = (label, end, tail) => {
+    const lead = item(label, "");
+    return { range: { start: from, end }, insert: lead + tail,
+      select: { start: from + lead.length, end: from + lead.length } };
+  };
+  if (!number) return done(marker, cursor, "");
+  // A numbered list counts on: the items under the new one each get the next number. They are
+  // the lines that follow with the same indent and a number, with what belongs to them (deeper
+  // lines, and a blank line when an item comes after it). A list numbered "1." all the way
+  // down is left like that.
+  const n = Number(number[1]), sibling = /^(\d+)([.)])( .*|)$/;
+  const lineEnd = (i) => { const e = text.indexOf("\n", i); return e < 0 ? text.length : e; };
+  const body = (i) => { const row = text.slice(i, lineEnd(i)); return row.endsWith("\r") ? row.slice(0, -1) : row; };
+  const own = (row) => (row.startsWith(indent) ? row.slice(indent.length) : null);
+  const first = lineEnd(cursor);
+  let out = "", kept = "", upTo = first, count = n + 1, same = false;
+  for (let i = first + 1, seen = 0; i <= text.length; i = lineEnd(i) + 1) {
+    const row = body(i), rest = own(row), sm = rest === null ? null : sibling.exec(rest);
+    if (sm) {
+      if (!seen++ && Number(sm[1]) === n) { same = true; break; }
+      kept += `\n${indent}${++count}${sm[2]}${sm[3]}${text[lineEnd(i) - 1] === "\r" ? "\r" : ""}`;
+      out += kept; kept = ""; upTo = lineEnd(i);
+    } else if (!row.trim() || (rest !== null && /^[ \t]/.test(rest))) kept += "\n" + text.slice(i, lineEnd(i));
+    else break;
+  }
+  return done(`${same ? n : n + 1}${number[2]}`, upTo, text.slice(cursor, first) + out);
+}
+
 // ── tabs ──────────────────────────────────────────────────────────────────────────────
 // The four bulk closes, in the order the menu shows them. The first is also what `Ctrl+W`
 // does, which is why it is a name rather than a special case at the call site.
@@ -3068,6 +3301,7 @@ export default class FileTree extends View {
     doc.code.on("blur", (_e, cx) => { if (this.active !== doc.id) return; this.editing = false; this.flushDraft(); cx.notify(); });
     doc.code.on("change", (_e, cx) => {
       const text = doc.code.value();
+      const before = doc.text;
       // The mount that owns this state may be replaced at any time, and the state goes with
       // it. Keeping the text here is what lets the next mount rebuild the editor with what
       // was typed (spec 0040).
@@ -3076,8 +3310,31 @@ export default class FileTree extends View {
       // An edit makes a tab permanent: a temporary tab is one being looked at, not one
       // being worked in (spec 0028).
       doc.temporary = false;
+      // `(` over a selection wraps it instead of replacing it (spec 0044). This runs from the
+      // change event because the editor consumes the keystroke first, so the text already
+      // lost the selection by the time the mod hears about it.
+      if (this.active === doc.id && !this.findOpen && typeof before === "string" && before !== text) {
+        const pair = pairTyped(before, text, doc.code.selected_range().end,
+          /\.(md|markdown|mdx)$/i.test(doc.rel));
+        if (pair && this.applyEdit(pair, cx)) return;
+      }
       if (this.active === doc.id) this.queueDraft(cx);
       if (dirty !== doc.dirty) { doc.dirty = dirty; if (this.active === doc.id) cx.notify(); }
+    });
+    doc.code.on("submit", (_e, cx) => {
+      // `Enter` in a Markdown list continues it (spec 0044). Measured: `submit` does fire for
+      // a plain Enter, and `InputEvent` carries no field saying so — but nothing else submits
+      // in a code editor, so the event itself is the signal.
+      if (this.active !== doc.id || this.findOpen || doc.base === null) return;
+      if (!/\.(md|markdown|mdx)$/i.test(doc.rel)) return;
+      const text = doc.code.value(), cursor = doc.code.selected_range().end;
+      // `continuedItem` wants the text as it was before the Enter; the editor has already
+      // inserted it, so the "before" is the current text with the newline taken out again.
+      // The rule re-derives that itself from the difference, so passing the whole text twice
+      // would see no insert at all — hence the reconstruction.
+      const back = text.slice(0, cursor).replace(/\r?\n[ \t]*$/, "") + text.slice(cursor);
+      const edit = continuedItem(back, text, cursor);
+      if (edit) this.applyEdit(edit, cx);
     });
     return doc.code;
   }
@@ -3851,6 +4108,22 @@ export default class FileTree extends View {
     }
     // Ctrl+S saves from the list or from the editor; the editor must not see it.
     if (ctrl && k === "s") { this.save(cx); cx.stop_propagation(); return; }
+    // Editing commands (spec 0044). **Above the `editing` bail** — the editor has the keyboard
+    // when these are pressed, and that branch returns before anything below it is reached.
+    //
+    // `Ctrl+/` comments, `Ctrl+B`/`Ctrl+I`/`` Ctrl+` `` wrap in Markdown, `Ctrl+Shift+D`
+    // duplicates the lines. Move-line is not here: every arrow chord is consumed by the
+    // editor before a mod sees it (measured — see the spec).
+    if (ctrl && this.file && this.editing) {
+      const shiftKey = Boolean(e.modifiers?.shift);
+      const name = k === "/" ? "comment"
+        : k === "d" && shiftKey ? "duplicate"
+        : k === "b" && !shiftKey ? "bold"
+        : k === "i" && !shiftKey ? "italic"
+        : k === "`" && !shiftKey ? "code"
+        : null;
+      if (name && this.editCommand(name, cx)) { cx.stop_propagation(); return; }
+    }
     // Cut / Copy / Paste. These are the desktop's shortcuts, so they must not reach the
     // editor or the search box while either has the keyboard — the check comes before the
     // `typing` bail only to keep the order readable, and it returns untouched when typing.
@@ -5124,6 +5397,55 @@ export default class FileTree extends View {
     const dirty = text !== d.base;
     if (dirty !== d.dirty) d.dirty = dirty;
     this.queueDraft(cx);
+  }
+
+  // Applies one command's answer (spec 0044). `set_value` is a single replacement, so the
+  // whole command is one undo step; the caret is put back explicitly because `set_value`
+  // does not keep it.
+  //
+  // `afterProgrammaticEdit` is not optional: `set_value` raises no `change` event, so without
+  // it `doc.text` and `doc.dirty` would still describe the old text and the next save would
+  // write a stale copy (spec 0040).
+  applyEdit(edit, cx) {
+    const d = this.doc();
+    if (!edit || !d || !d.code) return false;
+    // A commit's version, a truncated read and a remote folder all have `base === null`, and
+    // `set_value` works even on a read-only state — so the guard has to be here.
+    if (d.base === null) return false;
+    const text = d.code.value();
+    const { range, insert, select } = edit;
+    const next = text.slice(0, range.start) + insert + text.slice(range.end);
+    if (next === text) return false;
+    d.code.set_value(next);
+    if (select) {
+      const at = (n) => Math.max(0, Math.min(next.length, n));
+      d.code.set_selected_range({ start: at(select.start), end: at(select.end) });
+    }
+    this.afterProgrammaticEdit(cx);
+    // A command is working in the tab, not looking at it (spec 0042).
+    d.temporary = false;
+    cx.notify();
+    return true;
+  }
+
+  // Runs one named command against the active document. The selection and the text come from
+  // the live editor, so a command always acts on what is on screen.
+  editCommand(name, cx) {
+    const d = this.doc();
+    if (!d?.code || d.base === null) return false;
+    // The find bar owns the selection when it is open: a command there would replace the
+    // current match rather than the line (spec 0044).
+    if (this.findOpen) return false;
+    const text = d.code.value();
+    const sel = d.code.selected_range();
+    const markdown = /\.(md|markdown|mdx)$/i.test(d.rel);
+    let edit = null;
+    if (name === "comment") edit = commentLines(text, sel, commentOf(d.rel));
+    else if (name === "duplicate") edit = duplicateLines(text, sel);
+    else if (name === "bold" && markdown) edit = wrapMark(text, sel, "**");
+    else if (name === "italic" && markdown) edit = wrapMark(text, sel, "*");
+    else if (name === "code" && markdown) edit = wrapMark(text, sel, "`");
+    return this.applyEdit(edit, cx);
   }
 
   // Every match in one edit, so one `Ctrl+Z` undoes the lot. Rebuilt as a string and applied

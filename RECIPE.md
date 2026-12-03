@@ -600,8 +600,27 @@ its own `config.json`. No network.
 - **`Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+PageUp`, `Ctrl+PageDown` never reach a mod.** The
   shipped `keys.json` binds all four globally to `tab.next` / `tab.prev`, and the more
   specific section is the one that wins. A branch for them in `key()` is dead code that
-  looks alive — written once, then found by checking `keys.json` rather than by testing,
-  because no key can be injected here. Step a list with on-screen buttons instead.
+  looks alive — written once, then found by checking `keys.json` rather than by testing.
+  Step a list with on-screen buttons instead.
+- **No chord with an arrow key reaches a mod while the editor has the keyboard.** Measured
+  with a probe that logged every `KeyEvent` in `key()` and injected the chords through
+  `SendInput`: `ctrl-/`, `ctrl-b` and `ctrl-i` all arrived with `editing: true`, while
+  `alt-shift-down`, `ctrl-alt-down` and `ctrl-shift-down` produced **no `KeyEvent` at all**.
+  The editor takes every modified arrow for its own cursor and selection movement. So "move
+  this line up" cannot be keyed; `ctrl` + a letter is the only shape that gets through, and
+  `ctrl-shift-d` (duplicate) is the one worth spending. This is the measurement the old
+  RECIPE note said could not be made — it can, with `SendInput` plus a `TEMP-TEST` logger,
+  and it is worth doing before choosing a key rather than after.
+- **`EditorState.on("submit")` fires for a plain `Enter`.** Measured: a `submit` arrived with
+  `{secondary: false, shift: false}`. That is the only sound trigger for continuing a
+  Markdown list — a `change` handler cannot tell `Enter` from a pasted newline, and a command
+  that fires on a paste corrupts the file.
+- **A `TEMP-TEST` logger should write with `writeTextFile`, not `exec`.** An `exec` from
+  `tick` produced no file and no error, twice. `writeTextFile(path, body, previousBody)`
+  works — pass the last body as `expected`, and reset `expected` to `null` after a failure or
+  the next write is refused as stale. A logger driven from `tick` also has to log
+  **something every tick**: a flush that compares the buffer length to the last length it
+  wrote will otherwise stop after the first line.
 - **`on_size_change` on a plain `div()` does not fire.** Measuring a layout box that way
   looks right and silently does nothing: a probe logged the value for thirty ticks and it
   stayed 0 while the box was plainly on screen. The panel root's own `on_size_change`
