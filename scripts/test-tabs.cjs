@@ -117,67 +117,81 @@ const check = (name, cond, extra) => {
 }
 
 // ── 8. A re-mount rebuilds the editors (spec 0040) ───────────────────────────────────────
-// The host releases every state the previous mount made, so a carried document arrives with
-// a dead `code`. Rendering it is exactly the reported crash. These use the real
-// `rehydrate` / `buildEditor` / `alive`.
+// The host releases every state the previous script instance made, so a carried document
+// arrives holding a state this mount did not build. Rendering it is exactly the reported
+// crash. These use the real `rehydrate` / `buildEditor`.
+//
+// **A liveness check is not the test.** The host mounts the new view *before* it tears the
+// old one down, so at `init` the old states still answer; measured, they all went dead
+// between `init` and the first `render` (3 ms). What decides is `doc.editor !== mountId`.
 {
   // A view whose editor factory records what it was asked to build.
-  const remount = (docs) => {
+  const remount = (docs, mountId = 2) => {
     const v = Object.create(FileTree.prototype);
     Object.assign(v, {
-      docs, active: docs[0]?.id ?? null, on: null, root: "/r",
+      docs, active: docs[0]?.id ?? null, on: null, root: "/r", mountId,
       ctx: { key: "k", root: "/r", on: null },
-      active2: null, editing: false, draftAt: null, draftSeq: 0,
+      editing: false, draftAt: null, draftSeq: 0,
       find: { matches: [], at: -1, error: null, count: 0 },
       flushDraft() {}, queueDraft() {}, draftFor() { return null; },
       notified: 0,
-      built: [],
-      buildEditor(doc, text) { this.built.push({ rel: doc.rel, text }); doc.text = text; doc.code = liveState(text); return doc.code; },
+      built: [], reopened: [],
+      buildEditor(doc, text) { this.built.push({ rel: doc.rel, text }); doc.text = text; doc.editor = this.mountId; doc.code = liveState(text); return doc.code; },
       openDoc(doc) { this.reopened.push(doc.rel); },
-      reopened: [],
     });
     return v;
   };
   // A state that answers like a live one.
   const liveState = (text) => ({ _v: text, released: false, value() { if (this.released) throw new Error("this editor state has been released and can no longer be rendered"); return this._v; }, release() { this.released = true; return true; } });
 
-  const dead = liveState("old");
-  dead.release();
-  check("alive() says no to a released state", FileTree.alive(dead) === false);
-  check("alive() says yes to a live state", FileTree.alive(liveState("x")) === true);
+  check("alive() says no to a released state", FileTree.alive(liveState("x")) === true);
+  const dead = liveState("x"); dead.release();
+  check("alive() says no to a released one", FileTree.alive(dead) === false);
   check("alive() says no to no state", FileTree.alive(null) === false);
 
-  // The reported case: three tabs carried over, all dead, and one is active.
+  // The reported case: three tabs carried over from mount 1, all stamped `editor: 1`.
   {
-    const docs = ["a.txt", "b.txt", "c.txt"].map((rel) => {
-      const s = liveState("text of " + rel); s.release();
-      return { id: FileTree.idOf(null, rel), rel, code: s, text: "text of " + rel, md: null, img: null, error: null, base: "x", dirty: false, temporary: false, pinned: false };
-    });
+    const docs = ["a.txt", "b.txt", "c.txt"].map((rel) => ({
+      id: FileTree.idOf(null, rel), rel, code: liveState("text of " + rel), text: "text of " + rel,
+      editor: 1, md: null, img: null, error: null, base: "x", dirty: false, temporary: false, pinned: false,
+    }));
     const v = remount(docs);
     v.rehydrate(cx);
     check("every carried tab is rebuilt", v.built.length === 3, JSON.stringify(v.built.map((b) => b.rel)));
     check("the rebuilt editor keeps the text that was typed", v.built.every((b, i) => b.text === docs[i].text), JSON.stringify(v.built.map((b) => b.text)));
-    check("no tab is left holding a released state", docs.every((d) => FileTree.alive(d.code)));
-    check("the active tab is renderable", FileTree.alive(v.code));
+    check("each rebuilt tab is stamped with this mount", docs.every((d) => d.editor === 2));
     check("nothing was re-read from disk", v.reopened.length === 0, v.reopened.join(","));
   }
 
-  // A state that belongs to this mount is left alone: rebuilding it would throw away the
-  // undo history for nothing.
+  // The trap this replaced: a state that still *answers* at `init` is rebuilt anyway,
+  // because it belongs to an earlier mount and the host frees it before the first frame.
+  {
+    const docs = [{ id: FileTree.idOf(null, "a.txt"), rel: "a.txt", code: liveState("still answers"), text: "still answers",
+      editor: 1, md: null, img: null, error: null, base: "x", dirty: false, temporary: false, pinned: false }];
+    const v = remount(docs);
+    check("the carried state answers before the rebuild", FileTree.alive(docs[0].code) === true);
+    v.rehydrate(cx);
+    check("a live state from an earlier mount is still rebuilt", v.built.length === 1, String(v.built.length));
+    check("its text is kept", v.built[0].text === "still answers");
+  }
+
+  // A state this mount already built is left alone: rebuilding it would throw away the undo
+  // history for nothing.
   {
     const s = liveState("kept");
-    const docs = [{ id: FileTree.idOf(null, "a.txt"), rel: "a.txt", code: s, text: "kept", md: null, img: null, error: null, base: "kept", dirty: false, temporary: false, pinned: false }];
+    const docs = [{ id: FileTree.idOf(null, "a.txt"), rel: "a.txt", code: s, text: "kept",
+      editor: 2, md: null, img: null, error: null, base: "kept", dirty: false, temporary: false, pinned: false }];
     const v = remount(docs);
     v.rehydrate(cx);
-    check("a live editor is not rebuilt", v.built.length === 0);
-    check("a live editor is the same object", docs[0].code === s);
+    check("an editor this mount built is not rebuilt", v.built.length === 0);
+    check("an editor this mount built is the same object", docs[0].code === s);
   }
 
   // A document whose read was still in flight has no text, and the task that would have
   // filled it belonged to the mount that went away, so it has to be read again.
   {
-    const s = liveState(""); s.release();
-    const docs = [{ id: FileTree.idOf(null, "a.txt"), rel: "a.txt", code: s, text: null, md: null, img: null, error: null, base: null, dirty: false, temporary: false, pinned: false }];
+    const docs = [{ id: FileTree.idOf(null, "a.txt"), rel: "a.txt", code: liveState(""), text: null,
+      editor: 1, md: null, img: null, error: null, base: null, dirty: false, temporary: false, pinned: false }];
     const v = remount(docs);
     v.rehydrate(cx);
     check("a tab with no text is read again", v.reopened.join(",") === "a.txt", v.reopened.join(","));
@@ -188,8 +202,8 @@ const check = (name, cond, extra) => {
   // rebuild and asking for one would draw a text pane over the picture.
   {
     const docs = [
-      { id: FileTree.idOf(null, "a.png"), rel: "a.png", code: null, text: null, md: null, img: { src: "x" }, error: null, base: null, dirty: false, temporary: false, pinned: false },
-      { id: FileTree.idOf(null, "b.md"), rel: "b.md", code: null, text: null, md: "# hi", img: null, error: null, base: null, dirty: false, temporary: false, pinned: false },
+      { id: FileTree.idOf(null, "a.png"), rel: "a.png", code: null, text: null, editor: 0, md: null, img: { src: "x" }, error: null, base: null, dirty: false, temporary: false, pinned: false },
+      { id: FileTree.idOf(null, "b.md"), rel: "b.md", code: null, text: null, editor: 0, md: "# hi", img: null, error: null, base: null, dirty: false, temporary: false, pinned: false },
     ];
     const v = remount(docs);
     v.rehydrate(cx);

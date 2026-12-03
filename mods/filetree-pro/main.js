@@ -1383,6 +1383,10 @@ export default class FileTree extends View {
     // `undefined`. They live on `globalThis`, keyed by this mod, and each mount picks them up.
     const carried = globalThis.__filetreeDocs;
     const again = Array.isArray(carried);
+    // A fresh id per mount, so `rehydrate` can tell an editor this mount built from one an
+    // earlier script instance built. Counted on `globalThis` because a re-mount is a new
+    // `this` and this counter has to keep rising across them (spec 0040).
+    this.mountId = globalThis.__filetreeMount = (globalThis.__filetreeMount ?? 0) + 1;
     this.docs = again ? carried : [];
     this.active = again ? (globalThis.__filetreeActive ?? null) : null;
     // The next mount reads these back. Assigned here rather than at each mutation so there is
@@ -2585,7 +2589,7 @@ export default class FileTree extends View {
     if (have) this.closeDoc(have, false);
     const doc = {
       id, rel, fileRev: rev ? String(rev) : null, code: null, md: null, img: null, error: null,
-      base: null, text: null, dirty: false, warned: false, pinned: false, temporary: false,
+      base: null, text: null, editor: 0, dirty: false, warned: false, pinned: false, temporary: false,
     };
     // A temporary tab is what a single click opens: at most one, so browsing the tree does
     // not leave forty tabs behind (spec 0028).
@@ -2638,6 +2642,9 @@ export default class FileTree extends View {
     doc.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: doc.base === null, value: text,
       font_family: settings().font_family, font_size: 12,
       syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
+    // Which mount made this editor. A re-mount rebuilds every document whose stamp is not
+    // its own — see `rehydrate`, and do not replace this with a liveness check.
+    doc.editor = this.mountId;
     // Typing only edits once the editor has the keyboard (a click or Enter); until then the
     // list's keys still work. `editing` keeps those keys out of the text.
     doc.code.on("focus", (_e, cx) => { if (this.active !== doc.id) return; this.editing = true; this.flushDraft(); cx.notify(); });
@@ -2658,11 +2665,21 @@ export default class FileTree extends View {
     return doc.code;
   }
 
-  // A re-mount is a new `this` and a **new set of native states**: the host released the ones
-  // the last mount made (measured, spec 0040 — `carried=…:DEAD(this editor state has been
-  // released)`), so every carried document has to have its editor built again from the text
-  // it was holding. Skipping this is what made a tab click throw "this editor state has been
-  // released and can no longer be rendered": the frame was drawn from a dead state.
+  // A re-mount is a new `this` and a **new set of native states**, and the states a carried
+  // document holds were made by the previous script instance, so they are gone.
+  //
+  // **Do not ask whether they are still alive.** That was the first attempt and it was
+  // wrong, because the host mounts the new view *before* it tears down the old one:
+  //
+  //     MOUNT-START #2   docs=[a.txt:alive, b.txt:alive, c.txt:alive]   ← init, still alive
+  //     REHYDRATE-IN #2  docs=[a.txt:alive, …]                          ← so it skipped them
+  //     RENDER #2        code=DEAD docs=[a.txt:DEAD, …]                 ← 3 ms later, all dead
+  //
+  // The release happens between `init` and the first `render`, so a liveness check at `init`
+  // answers yes for states that are about to die. The only sound question is **who built
+  // this state**, and a state that survives a mount is by definition not one this mount
+  // built. `doc.editor` is stamped with the mount id that created the editor, so every
+  // document from an earlier mount is rebuilt unconditionally.
   //
   // The undo history, the caret and the selection are gone with the old state — nothing can
   // read them back, since `selected_range()` throws on a released one too. The text is not,
@@ -2670,7 +2687,7 @@ export default class FileTree extends View {
   rehydrate(cx) {
     for (const doc of this.docs) {
       if (doc.img || doc.md !== null || doc.error) continue;
-      if (FileTree.alive(doc.code)) continue;
+      if (doc.editor === this.mountId) continue;
       doc.code = null;
       if (typeof doc.text === "string") { this.buildEditor(doc, doc.text); continue; }
       // The read that would have filled `text` belonged to the mount that went away: its
@@ -3312,7 +3329,7 @@ export default class FileTree extends View {
       const old = this.docs.find((d) => d.id === id);
       if (old) this.closeDoc(old, false);
       const doc = { id, rel, fileRev: null, code: null, md: null, img: null, error: null,
-        base: "", text: null, dirty: false, warned: false, pinned: false, temporary: false };
+        base: "", text: null, editor: 0, dirty: false, warned: false, pinned: false, temporary: false };
       this.docs.push(doc);
       this.active = id;
       // A file that was just created is empty, so any draft under its path is from a file

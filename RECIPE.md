@@ -582,20 +582,33 @@ its own `config.json`. No network.
   handles, input states) is rebuilt each time.
 - **A re-mount also releases every `EditorState` the last mount made.** This is the part that
   is easy to miss, because the document objects themselves survive: carrying them across
-  `globalThis` carries the *state* too, and the host has already freed it. A released state
-  throws on every read, including the one `Editor.new()` does before drawing, so the panel
-  fails with `this editor state has been released and can no longer be rendered` — which
-  looks like a tab bug and is not. Measured with a probe that only reads each carried state
-  at `init`: `MOUNT #2 carried=a.txt:DEAD(this editor state has been released), …`. There is
-  no `is_released()`; the only test is `try { state.value() }`. So the text has to live on
-  the document (`doc.text`, updated in the `change` handler and in
-  `afterProgrammaticEdit`) and the editor has to be rebuilt on every mount (spec 0040). The
-  undo history, the caret and the selection cannot come back — `selected_range()` throws on
-  a released state too.
+  `globalThis` carries the *state* too, and the host frees it.
+- **Do not test a carried state with `value()` to decide whether to rebuild it.** The host
+  mounts the new view **before** it tears the old one down, so at `init` the old states still
+  answer — measured, all three went dead between `init` and the first `render`, 3 ms later:
+
+  ```
+  REHYDRATE-IN #2  docs=[a.txt:alive, …]      ← liveness says yes, so it skipped
+  RENDER #2        code=DEAD docs=[a.txt:DEAD, …]   ← 3 ms later, all dead
+  ```
+
+  The sound question is *who built this state*, not *is it alive*. Stamp each editor with the
+  mount id that made it (`doc.editor = this.mountId`, the id counted on `globalThis`) and
+  rebuild every document whose stamp is not this mount's, unconditionally. This cost a whole
+  wrong fix: the liveness version passed a layout-switch probe and still failed on a hot
+  reload (spec 0040).
+- **The text has to live on the document.** `doc.text`, updated in the `change` handler, in
+  `afterProgrammaticEdit` and after a save. `doc.base` cannot stand in: it is the *disk*
+  snapshot, and a dirty document is precisely one where the two differ.
 - **A save reloads the mod, and a reload is a re-mount.** `scripts/install.ps1` copies the
   file and the host reloads it, so anything open at that moment crosses a mount boundary.
   A session that has installed the mod ten times (`?v=10`) has crossed it ten times, which
   is why a re-mount bug can look like "it worked for an hour and then broke".
+- **`install.ps1` must not delete or move the mod folder while the app is open.** Deleting it
+  leaves a gap where Herdr reports `no main.js in <dest>` and parks the panel on that error;
+  moving the old folder aside fails outright with `being used by another process`. Copy the
+  staged files **over** the existing ones with `main.js` last: nothing is ever absent, and a
+  failure before `main.js` leaves the old working copy in place.
 - **An array kept on `globalThis` must never be replaced, only mutated.** `this.docs = []` and
   `this.docs = this.docs.filter(...)` both hand back a different array, leaving the global
   pointing at the old one — so the next mount restored an empty list, or documents that had

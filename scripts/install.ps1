@@ -50,8 +50,17 @@ if (Test-Path $dest) {
 
 New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
 
-# Copy to a staging folder first, then swap: Herdr watches the mod folder, and a
-# half-copied mod would be loaded as a broken version.
+# Copy to a staging folder first, then write the files in place.
+#
+# Two failures shaped this. Copying straight into the live folder risks Herdr loading a
+# half-copied mod. But *moving the folder aside* is worse: the running app holds a handle on
+# it, so `Move-Item $dest` throws `being used by another process` and the install fails
+# outright — measured. And deleting `$dest` first leaves a gap where Herdr reports
+# `no main.js in <dest>` and parks the panel on that error until the next reload.
+#
+# So: build and validate the stage, then copy its files over the existing ones, `main.js`
+# **last**. Nothing is ever absent, and a failure before `main.js` leaves the old, working
+# copy in place.
 $stage = Join-Path $appHome "mods/.$name-install"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -62,14 +71,20 @@ Get-ChildItem $src -Force | Where-Object {
   Copy-Item $_.FullName -Destination $stage -Recurse -Force
 }
 
-# Keep the app's generated files if they were already there.
-foreach ($generated in @('gpui-kit.d.ts', 'jsconfig.json')) {
-  $old = Join-Path $dest $generated
-  if (Test-Path $old) { Copy-Item $old -Destination $stage -Force }
+# A half-written stage is worse than no install: prove it is loadable before it is used.
+if (-not (Test-Path (Join-Path $stage 'main.js'))) {
+  Remove-Item -Recurse -Force $stage
+  throw "The staged copy has no main.js; the installed copy was left alone."
 }
 
-if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
-Move-Item $stage $dest
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+
+# Everything but main.js first, then main.js, so the entry point is the last thing to change.
+Get-ChildItem $stage -Force | Where-Object { $_.Name -ne 'main.js' } | ForEach-Object {
+  Copy-Item $_.FullName -Destination $dest -Recurse -Force
+}
+Copy-Item (Join-Path $stage 'main.js') -Destination (Join-Path $dest 'main.js') -Force
+Remove-Item -Recurse -Force $stage
 
 Write-Host "installed -> $dest"
 
