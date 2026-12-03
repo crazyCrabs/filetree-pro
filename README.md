@@ -60,6 +60,7 @@ open at once — they read the same folder and the same repository.
 | Delete | — | `d`, **to the Recycle Bin** |
 | Select several | — | `Ctrl`/`Shift`+click, `Ctrl+A` |
 | Git view | a status line | **Changes tab**: groups, per-file diff, stage / unstage / discard / commit, history |
+| What this file changed | — | **a line under the editor**: `+2 −1 · 2 changes`, with `‹` `›` to step to them |
 
 Everything else is upstream's, unchanged: git status colours, `+N −N` line counts,
 cross-folder search, Material Icon Theme icons, and the optional Claude Code activity
@@ -161,6 +162,7 @@ While a file is open:
 | `e` / `✎` | take the keyboard (Markdown opens as source first) |
 | `Ctrl+S` | save |
 | `Ctrl+F` | find in this file; `Ctrl+Alt+F` also replaces |
+| `‹` `›` (under the editor) | step to the previous / next change against `HEAD` |
 | `Ctrl+W` | close this tab; a dirty one asks Save / Discard / Cancel |
 | `Ctrl+/` | comment or uncomment the selected lines |
 | `Ctrl+Shift+D` | duplicate the selected lines below |
@@ -208,6 +210,29 @@ relative path and Add to chat. Nothing there repeats what a click already does �
 no "Open changes" or "View diff" — and nothing rewrites history: no checkout, branch, tag,
 cherry-pick or reset.
 
+## What this file changed
+
+With a file open in a git folder, a line under the editor says how the file differs from
+the last commit:
+
+```
++2 −1  2 changes                    ‹ ›
+```
+
+`+N` is lines added, `−N` lines removed, and the count is how many separate places changed.
+`‹` and `›` step to the previous and next one, wrapping round; the caret lands on the change
+and the editor scrolls to it. The numbers are `HEAD` against **what is on screen**, so a
+buffer you have not saved yet already shows its changes — that is the useful answer while
+typing, and it is what the marks are for.
+
+There is no shortcut for the arrows, and that is not an oversight: a chord the editor does
+not swallow is hard to find (see Limits), and the two buttons are the control the tab strip
+already uses for the same reason.
+
+The line is hidden when there is nothing to compare with — a folder outside git, a file on
+another machine, a commit's own version, an image, or a file over 400 KB. `+0 −0` would say
+"no differences" when the truth is "no way to know".
+
 ## Rename, cut, copy and paste
 
 `F2` renames the row under the cursor; the menu's **Rename…** does the same. The dialog
@@ -249,9 +274,7 @@ file, which is what makes pasting twenty files feel instant instead of two secon
 ## Changes
 
 The **Changes** tab (`2`) is a git view for the folder you are in: what changed, the
-diff of the file you pick, and the four actions you need without leaving the panel.
-
-Every key below is also a button in the panel, so the strip under the list that used to
+diff of the file you pick, and the four actions you need without leaving the panel.Every key below is also a button in the panel, so the strip under the list that used to
 list them is gone — it only says `N selected` when more than one row is marked.
 
 | Key | What |
@@ -416,6 +439,13 @@ creates both directories and the file in one step.
 - **Comments need an extension that names a language.** `.txt` and Markdown get nothing
   rather than a guessed `#`. Markdown is refused on purpose: `<!-- -->` inside it renders as
   nothing, so "commenting" would change what the document says.
+- **No right-side change ruler.** `EditorState` has no `scroll_offset()` and no `reveal`, so a
+  strip beside the text cannot show where the viewport is — it would be a map with no "you are
+  here". On a 3000-line file in a 300px panel the marks also collapse into a few pixels. The
+  line under the editor says the same thing in words, and can be read.
+- **No keyboard shortcut for stepping changes.** Measured: no chord with an arrow key reaches
+  a mod while the editor has the keyboard, and the `Ctrl`+letter combinations worth using are
+  taken. The two arrows are clicked, like the tab strip's own.
 - **No tab reordering by drag.** Order is open order with pinned tabs first, which is
   predictable; drag reordering is a second interaction to maintain for little gain in a
   320px panel.

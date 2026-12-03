@@ -508,6 +508,15 @@ its own `config.json`. No network.
 - **`EditorState` has no way to scroll a selection into view.** There is no `reveal`, and
   `ScrollHandle.scroll_to_item` only works on `overflow_*_scroll` elements and virtual
   lists, never on an `Editor`. A find bar can select a match; it cannot bring it on screen.
+  What *does* work: `set_selected_range` moves the caret and the editor scrolls to show it.
+  That is the whole "go to a place" mechanism a mod has, and spec 0047's change arrows use it.
+- **A change line is not a ruler, and the ruler was dropped for a measured reason.** Spec 0041
+  promised a right-side change strip (0045). Measuring `EditorState` showed it cannot be done
+  honestly: no `scroll_offset()`, no `reveal`, and 8px of a 300px panel holds a few pixels of
+  information on a long file. Spec 0047 replaced it with one line of text under the editor
+  (`+2 −1 · 2 changes` plus two arrows), which needs no scroll position at all. If a later
+  version of the host gains `reveal`, the ruler becomes worth revisiting; until then it is a
+  map with no "you are here".
 - **A `cx` from `render()` is dead after an `await`.** A `Context` "is valid only for the
   call that produced it". Passing one into a closure that a task later runs throws
   `cx is no longer valid: it was captured during an earlier call and used later` — and if

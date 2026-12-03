@@ -1,0 +1,156 @@
+// Unit tests for the change marks (spec 0047), against the real functions in main.js. The
+// host imports are removed before evaluation; nothing of the view is needed, because the
+// comparison is a pure function of two texts.
+//
+// What it decides: the `+N −N · N changes` line under the editor, and where `‹` `›` put the
+// caret. Get the line numbers wrong and a click lands on the wrong line — which is worse than
+// no line at all, because it looks like it worked.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const source = fs.readFileSync("mods/filetree-pro/main.js", "utf8")
+  .replace(/^import .*$/gm, "")
+  .replace("export default class FileTree", "class FileTree")
+  + "\nglobalThis.__markTests = { diffMarks, markRange, nextMark, markSay };\n";
+
+const sandbox = { View: class View {} };
+vm.runInNewContext(source, sandbox, { filename: "main.js" });
+const { diffMarks, markRange, nextMark, markSay } = sandbox.__markTests;
+
+let pass = 0, fail = 0;
+const check = (name, cond, extra) => {
+  if (cond) { pass++; console.log("ok   " + name); }
+  else { fail++; console.log("FAIL " + name + (extra ? "  -> " + extra : "")); }
+};
+// The marks as "kind@line+count-gone", so a failure prints something readable.
+const shape = (r) => r.marks.map((m) => `${m.kind}@${m.line}+${m.count}-${m.gone}`).join(" ");
+const marks = (before, after) => shape(diffMarks(before, after));
+
+// ── nothing changed ─────────────────────────────────────────────────────────────────────
+check("identical texts have no marks", marks("a\nb\nc", "a\nb\nc") === "");
+check("identical texts still report the line count", diffMarks("a\nb\nc", "a\nb\nc").lines === 3);
+check("an empty file has one empty line", diffMarks("", "").lines === 1);
+check("a trailing newline adds no line", diffMarks("a\n", "a\n").lines === 2);
+
+// ── added ───────────────────────────────────────────────────────────────────────────────
+// A block inserted in the middle: one mark, at the first new line, covering only it.
+check("an inserted block is one added mark", marks("a\nb", "a\nx\nb") === "added@1+1-0",
+  marks("a\nb", "a\nx\nb"));
+check("a two-line insert covers both", marks("a\nb", "a\nx\ny\nb") === "added@1+2-0",
+  marks("a\nb", "a\nx\ny\nb"));
+check("an insert at the top lands on line 0", marks("a", "x\na") === "added@0+1-0",
+  marks("a", "x\na"));
+check("an insert at the end lands on the last line", marks("a", "a\nx") === "added@1+1-0",
+  marks("a", "a\nx"));
+// A new file against an empty baseline. `""` splits to one empty line, so this is a one-line
+// replacement rather than an insert — the same thing `git diff` says about a file that went
+// from empty to having content. The line under the editor reads `+1 −1`, not `+2 −0`.
+check("an empty old text is one changed line", marks("", "a\nb") === "changed@0+2-1",
+  marks("", "a\nb"));
+check("an empty old text against one line", marks("", "a") === "changed@0+1-1",
+  marks("", "a"));
+
+// ── deleted ─────────────────────────────────────────────────────────────────────────────
+check("a removed block is one deleted mark", marks("a\nx\nb", "a\nb") === "deleted@1+0-1",
+  marks("a\nx\nb", "a\nb"));
+check("a two-line removal counts both", marks("a\nx\ny\nb", "a\nb") === "deleted@1+0-2",
+  marks("a\nx\ny\nb", "a\nb"));
+// Everything removed: `""` is one empty line, so the last real line survives as context and
+// what is left is a change to that one line.
+check("everything removed is one changed mark", marks("a\nb", "") === "changed@0+1-2",
+  marks("a\nb", ""));
+check("one line removed to empty", marks("a", "") === "changed@0+1-1", marks("a", ""));
+
+// ── changed ─────────────────────────────────────────────────────────────────────────────
+check("one line replaced is one changed mark", marks("a\nb\nc", "a\nB\nc") === "changed@1+1-1",
+  marks("a\nb\nc", "a\nB\nc"));
+check("a line replaced at the top lands on line 0", marks("a\nb", "A\nb") === "changed@0+1-1",
+  marks("a\nb", "A\nb"));
+check("two of three lines changed is one mark", marks("a\nb\nc", "a\nX\nY") === "changed@1+2-2",
+  marks("a\nb\nc", "a\nX\nY"));
+
+// ── two separate changes stay two ───────────────────────────────────────────────────────
+{
+  const before = "a\nb\nc\nd\ne\nf\ng";
+  const after = "a\nB\nc\nd\ne\nF\ng";
+  check("two changes apart are two marks", marks(before, after) === "changed@1+1-1 changed@5+1-1",
+    marks(before, after));
+}
+
+// ── CRLF ────────────────────────────────────────────────────────────────────────────────
+// A checkout that converts line endings must not read as "every line changed".
+check("CRLF against LF is not a change", marks("a\nb\nc", "a\r\nb\r\nc") === "",
+  marks("a\nb\nc", "a\r\nb\r\nc"));
+check("CRLF against CRLF is not a change", marks("a\r\nb", "a\r\nb") === "",
+  marks("a\r\nb", "a\r\nb"));
+check("a real change in CRLF is still found", marks("a\r\nb", "a\r\nB") === "changed@1+1-1",
+  marks("a\r\nb", "a\r\nB"));
+
+// ── markRange: a mark to a selection ────────────────────────────────────────────────────
+{
+  const text = "one\ntwo\nthree\nfour";
+  const r = markRange(text, { kind: "changed", line: 1, count: 1, gone: 1 });
+  check("a one-line mark selects that line", r.start === 4 && r.end === 7, JSON.stringify(r));
+  check("the selection is the line's text, not its newline", text.slice(r.start, r.end) === "two");
+  const two = markRange(text, { kind: "changed", line: 1, count: 2, gone: 2 });
+  check("a two-line mark spans both", text.slice(two.start, two.end) === "two\nthree",
+    JSON.stringify(two));
+  // A deletion has no line of its own: it answers a collapsed caret where it was removed.
+  const gone = markRange(text, { kind: "deleted", line: 1, count: 0, gone: 2 });
+  check("a deleted mark is a collapsed caret", gone.start === 4 && gone.end === 4, JSON.stringify(gone));
+  // A mark on the last line has no trailing newline to run into.
+  const last = markRange(text, { kind: "changed", line: 3, count: 1, gone: 1 });
+  check("the last line stops at the end", text.slice(last.start, last.end) === "four", JSON.stringify(last));
+  // A line past the end clamps instead of throwing.
+  const past = markRange("a", { kind: "changed", line: 9, count: 1, gone: 0 });
+  check("a line past the end clamps to the text length", past.start === 1 && past.end === 1);
+}
+
+// ── nextMark: the arrows ────────────────────────────────────────────────────────────────
+{
+  const ms = [{ line: 2 }, { line: 10 }, { line: 20 }];
+  check("down finds the next mark", nextMark(ms, 5, 1).line === 10);
+  check("down from the last wraps to the first", nextMark(ms, 20, 1).line === 2);
+  check("down from before the first finds it", nextMark(ms, 0, 1).line === 2);
+  check("up finds the previous mark", nextMark(ms, 15, -1).line === 10);
+  check("up from the first wraps to the last", nextMark(ms, 2, -1).line === 20);
+  check("up from after the last finds it", nextMark(ms, 99, -1).line === 20);
+  check("no marks answers null", nextMark([], 5, 1) === null);
+  check("no marks answers null going up", nextMark([], 5, -1) === null);
+  // A cursor sitting on a mark steps past it rather than to it, so the arrow always moves.
+  check("down from a mark steps to the next one", nextMark(ms, 10, 1).line === 20);
+  check("up from a mark steps to the previous one", nextMark(ms, 10, -1).line === 2);
+}
+
+// ── markSay: the tooltip ────────────────────────────────────────────────────────────────
+check("a one-line change is named by its line", markSay({ kind: "changed", line: 11, count: 1, gone: 1 }) === "Line 12 changed");
+check("a range is named by both ends", markSay({ kind: "added", line: 11, count: 3, gone: 0 }) === "Lines 12–14 added");
+check("a deletion says how many went", markSay({ kind: "deleted", line: 0, count: 0, gone: 2 }) === "2 lines deleted here");
+check("one deleted line is singular", markSay({ kind: "deleted", line: 0, count: 0, gone: 1 }) === "1 line deleted here");
+
+// ── a large edit falls back to one mark rather than lying ───────────────────────────────
+{
+  // More single-line edits than MOST_EDITS: the search gives up and the whole span is one
+  // mark. It is less precise and still true, which is the point of the fallback.
+  const before = Array.from({ length: 1000 }, (_, i) => `line ${i}`).join("\n");
+  const after = Array.from({ length: 1000 }, (_, i) => `LINE ${i}`).join("\n");
+  const r = diffMarks(before, after);
+  check("a whole-file rewrite is one mark", r.marks.length === 1, String(r.marks.length));
+  check("that mark is 'changed' and covers every line",
+    r.marks[0].kind === "changed" && r.marks[0].count === 1000, JSON.stringify(r.marks[0]));
+}
+
+// ── the counts the line shows ───────────────────────────────────────────────────────────
+{
+  // +N is what was added, −N what was removed, across every mark.
+  const r = diffMarks("a\nb\nc\nd", "a\nB\nc\nX\nY\nd");
+  const plus = r.marks.reduce((n, m) => n + m.count, 0);
+  const minus = r.marks.reduce((n, m) => n + m.gone, 0);
+  check("the added count sums the marks", plus === 3, String(plus));
+  check("the removed count sums the marks", minus === 1, String(minus));
+  check("the change count is the number of marks", r.marks.length === 2, String(r.marks.length));
+}
+
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

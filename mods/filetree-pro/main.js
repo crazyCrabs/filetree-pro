@@ -29,6 +29,12 @@ const DIFF_DEFAULT = 320, CHROME_H = 200;
 // strip: a `Scrollbar` fills whatever element it is put in, so two bars sharing one box
 // measure their thumbs against each other's space and one drifts when the other moves.
 const BAR = 8;
+// The change line under the editor (spec 0047): how long after the last keystroke the marks
+// are worked out again, and how often the baseline is re-read at most. A commit landing under
+// an open tab is rare; a `git show` per keystroke would be a process per keystroke.
+const MARK_AFTER = 200, HEAD_EVERY = 2000;
+// Its height, and the two arrow buttons' width.
+const CHANGE_H = 20, CHANGE_ARROW = 16;
 const PER_FOLDER = 2000;
 const FIND_LIMIT = 200;
 const FLASH_MS = 2700, TINT_MS = 45000, RUNNING_MS = 600000, CHIP_MS = 45000;
@@ -540,6 +546,133 @@ function continuedItem(before, text, cursor) {
     else break;
   }
   return done(`${same ? n : n + 1}${number[2]}`, upTo, text.slice(cursor, first) + out);
+}
+
+// ── what changed against HEAD (spec 0047) ─────────────────────────────────────────────
+// The lines of the open file that differ from the last commit, as marks:
+//
+//   { kind: "added" | "changed" | "deleted", line, count, gone }
+//
+// `line` is 0-based in the **current** text, `count` is how many lines it covers there, and
+// `gone` is how many of the old lines it replaced or removed. Marks come in text order and no
+// two touch.
+//
+// This is `file-editor`'s `diff.compare` (MIT). It is not `git diff` output and does not parse
+// it: the baseline comes from `git show HEAD:<rel>` and the comparison happens here, so a
+// dirty buffer reports the marks it will have once saved — which is the useful answer while
+// typing, and needs no process per keystroke.
+
+// A line ending of Windows is not part of its line, so a checkout that converts them is not
+// "every line changed".
+const diffSplit = (text) => text.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+
+// More single-line edits than this between the two texts and the search gives up: everything
+// from the first difference to the last is then one mark. The search costs the square of it,
+// and 800 is where a 400 KB file stops being worth the precision.
+const MOST_EDITS = 800;
+
+// Myers' shortest edit script from `a` to `b` (arrays of numbers). Answers, for `b`, which of
+// its items are new (`added[y]`) and how many items of `a` are gone before each (`gone[y]`),
+// or null when it would take more than `MOST_EDITS` edits.
+function diffScript(a, b) {
+  const n = a.length, m = b.length, cap = Math.min(n + m, MOST_EDITS), off = cap + 1;
+  const v = new Int32Array(2 * cap + 3), trace = [];
+  let found = -1;
+  search: for (let d = 0; d <= cap; d++) {
+    // What the round reads: the furthest x on each diagonal after d - 1 edits.
+    trace.push(v.slice(off - d - 1, off + d + 2));
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && v[off + k - 1] < v[off + k + 1]) ? v[off + k + 1] : v[off + k - 1] + 1;
+      let y = x - k;
+      while (x < n && y < m && a[x] === b[y]) { x++; y++; }
+      v[off + k] = x;
+      if (x >= n && y >= m) { found = d; break search; }
+    }
+  }
+  if (found < 0) return null;
+  const added = new Uint8Array(m), gone = new Int32Array(m + 1);
+  let x = n, y = m;
+  for (let d = found; d > 0; d--) {
+    const was = trace[d], k = x - y, at = k + d + 1; // was[at]: diagonal k
+    const from = k === -d || (k !== d && was[at - 1] < was[at + 1]) ? k + 1 : k - 1;
+    const px = was[from + d + 1], py = px - from;
+    while (x > px && y > py) { x--; y--; }
+    if (x === px) added[--y] = 1; else { x--; gone[y]++; }
+  }
+  return { added, gone };
+}
+
+// The marks of `after` against `before`, and how many lines `after` has.
+//
+// The common prefix and suffix are trimmed first: the usual case is a few edited lines in a
+// big file, and that is what makes it cheap enough to run 200ms after a keystroke.
+function diffMarks(before, after) {
+  const a = diffSplit(before), b = diffSplit(after), lines = b.length;
+  let lo = 0, ea = a.length, eb = b.length;
+  while (lo < ea && lo < eb && a[lo] === b[lo]) lo++;
+  while (ea > lo && eb > lo && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
+  const n = ea - lo, m = eb - lo;
+  if (!n && !m) return { marks: [], lines };
+  const whole = [{ kind: !n ? "added" : !m ? "deleted" : "changed", line: lo, count: m, gone: n }];
+  if (!n || !m) return { marks: whole, lines };
+  // Every different line is a number, so two lines are compared as two numbers.
+  const ids = new Map();
+  const id = (line) => { let i = ids.get(line); if (i === undefined) ids.set(line, i = ids.size); return i; };
+  const an = new Int32Array(n), bn = new Int32Array(m);
+  for (let i = 0; i < n; i++) an[i] = id(a[lo + i]);
+  for (let i = 0; i < m; i++) bn[i] = id(b[lo + i]);
+  const s = diffScript(an, bn);
+  if (!s) return { marks: whole, lines };
+  const marks = [];
+  for (let y = 0; y <= m; y++) {
+    if (!s.gone[y] && !(y < m && s.added[y])) continue;
+    // One mark: what is gone and what is new, as far as no line between them was kept.
+    const start = y;
+    let gone = s.gone[y];
+    while (y < m && s.added[y]) { y++; gone += s.gone[y]; }
+    const count = y - start;
+    marks.push({ kind: !gone ? "added" : !count ? "deleted" : "changed", line: lo + start, count, gone });
+  }
+  return { marks, lines };
+}
+
+// Where a mark's lines are in the text, as `{start, end}` UTF-16 offsets: from the first one's
+// start to the last one's end, without its line break. A `deleted` mark has no line of its
+// own in the new text, so it answers a collapsed caret at the line it was removed before —
+// which is where a person looking for it would put the cursor.
+function markRange(text, mark) {
+  let start = 0;
+  for (let i = 0; i < mark.line; i++) {
+    const br = text.indexOf("\n", start);
+    if (br < 0) return { start: text.length, end: text.length };
+    start = br + 1;
+  }
+  let end = start;
+  for (let i = 0; i < mark.count; i++) {
+    const br = text.indexOf("\n", end + (i ? 1 : 0));
+    if (br < 0) { end = text.length; break; }
+    end = br;
+  }
+  return { start, end };
+}
+
+// The mark to go to from `line` (0-based): the next one down (`by` 1) or up (`-1`), going
+// round. null when there are none.
+function nextMark(marks, line, by) {
+  if (!marks.length) return null;
+  if (by > 0) return marks.find((m) => m.line > line) ?? marks[0];
+  for (let i = marks.length - 1; i >= 0; i--) if (marks[i].line < line) return marks[i];
+  return marks[marks.length - 1];
+}
+
+// What a mark is, in words, for the tooltip: "Lines 12–15 changed".
+function markSay(mark) {
+  const lines = (n) => `${n} ${n === 1 ? "line" : "lines"}`;
+  if (mark.kind === "deleted") return `${lines(mark.gone)} deleted here`;
+  const where = mark.count === 1
+    ? `Line ${mark.line + 1}`
+    : `Lines ${mark.line + 1}–${mark.line + mark.count}`;
+  return `${where} ${mark.kind}`;
 }
 
 // ── tabs ──────────────────────────────────────────────────────────────────────────────
@@ -2902,6 +3035,13 @@ export default class FileTree extends View {
     }
     if (this.chip && now - this.chip.at > (this.chip.state === "running" ? RUNNING_MS : CHIP_MS)) { this.chip = null; dirty = true; }
     if (this.branchFlash && now - this.branchFlash.at > FLASH_MS) { this.branchFlash = null; dirty = true; }
+    // A commit landing under an open tab is rare, so the baseline is re-read at most every
+    // `HEAD_EVERY` ms rather than on a timer per file (spec 0047).
+    const open = this.doc();
+    if (open?.code && open.head !== null && now - (open.headAt ?? 0) > HEAD_EVERY) {
+      open.headAt = now;
+      this.readHead(open, cx);
+    }
     if (this.showSize && this.view === "tree") this.pumpSizes(cx);
     if (dirty) cx.notify();
   }
@@ -3208,6 +3348,10 @@ export default class FileTree extends View {
       notice: null, disk: null,
       // A write is in flight: the watch must not mistake the panel's own save for a change.
       saving: false,
+      // What differs from `HEAD` (spec 0047). `head` is the last commit's text, or `undefined`
+      // while it is being read and `null` when there is none (no git, a remote folder, a
+      // truncated read). `marks` is the comparison of `head` with `text`.
+      head: undefined, marks: null, markAt: -1,
       // A temporary tab is only ever a single click's doing, and never on something that
       // cannot be re-read: a commit's version is asked for by sha and is not what the next
       // click in the tree would replace (spec 0042).
@@ -3253,6 +3397,9 @@ export default class FileTree extends View {
     this.flushDraft();
     this.active = id;
     this.editing = false; this.warned = false;
+    // The change line belongs to the file on screen, so stepping starts over for a new one
+    // (spec 0047). A stale line number would make the first `›` jump somewhere arbitrary.
+    if (d.markLine !== undefined) d.markLine = undefined;
     // Bring it into view: with more tabs than fit, activating one off the right edge used
     // to leave the strip showing the tabs before it (spec 0042).
     this.tabScrollTo = id;
@@ -3320,6 +3467,15 @@ export default class FileTree extends View {
       }
       if (this.active === doc.id) this.queueDraft(cx);
       if (dirty !== doc.dirty) { doc.dirty = dirty; if (this.active === doc.id) cx.notify(); }
+      // The marks are recomputed 200ms after the last keystroke, not on every one: a burst of
+      // typing is one comparison, and the line under the editor is not worth a pause per key
+      // (spec 0047). A one-shot that re-checks, because `cx.timer.after` cannot be cancelled.
+      const seq = doc.markSeq = (doc.markSeq ?? 0) + 1;
+      cx.timer.after(MARK_AFTER, (cx) => {
+        if (doc.markSeq !== seq || !this.docs.includes(doc)) return;
+        this.markDoc(doc);
+        if (this.active === doc.id) cx.notify();
+      });
     });
     doc.code.on("submit", (_e, cx) => {
       // `Enter` in a Markdown list continues it (spec 0044). Measured: `submit` does fire for
@@ -3425,6 +3581,9 @@ export default class FileTree extends View {
         const draft = doc.base === null ? null : this.draftFor(rel, text);
         const shown = draft ? draft.text : value;
         this.buildEditor(doc, shown);
+        // The marks against HEAD are read once the editor exists, so they are there by the
+        // time the status line first draws (spec 0047).
+        this.readHead(doc, cx);
         if (draft) {
           // The draft is dirty by definition — its text differs from the base it began
           // from. Restored silently unless the disk moved underneath it, which is the one
@@ -5292,6 +5451,49 @@ export default class FileTree extends View {
         .when(kb !== null, (el) => el.child(div().flex_none().child(kb))));
   }
 
+  // ── the change line under the editor (spec 0047) ─────────────────────────────────────
+  // `+12 −3 · 2 changes` and two arrows. It answers one question — does this file differ from
+  // the last commit, and where — without leaving the text, which the Changes view cannot do.
+  //
+  // **Not a ruler.** `EditorState` has no scroll position and no `reveal`, so a strip cannot
+  // say where the viewport is; this says how many changes there are and steps to them.
+  changeLine(t, R) {
+    const d = this.doc();
+    // Nothing to compare against: no git, a remote folder, a commit's own version, a truncated
+    // read, an image, or a rendered Markdown page. Hiding the row is the honest answer —
+    // `+0 −0` would say "no differences" when the truth is "no way to know".
+    if (!d?.code || d.head === null) return null;
+    const marks = d.marks?.marks ?? null;
+    const ready = marks !== null;
+    const plus = ready ? marks.reduce((n, m) => n + m.count, 0) : 0;
+    const minus = ready ? marks.reduce((n, m) => n + m.gone, 0) : 0;
+    const count = ready ? marks.length : 0;
+    const can = count > 0;
+    const arrow = (id, label, by) => div().id(id).w(CHANGE_ARROW).h_full().flex_none().flex().items_center().justify_center()
+      .rounded(R).text_size(12).text_color(can ? t.foreground : t.dim)
+      .when(can, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { this.stepMark(by, cx); cx.notify(); }))
+      .when(!can, (el) => el.opacity(0.4))
+      .tooltip(by > 0 ? "Next change" : "Previous change")
+      .child(label);
+    return h_flex().id("ft-change").h(CHANGE_H).flex_none().w_full().px(8).gap(6).items_center()
+      .border_t(1).border_color(t.border).text_size(11).text_color(t.dim)
+      // While the baseline is being read the line says `…`: a wrong "No changes" is a lie that
+      // lasts a second, and it is the second a person is most likely to believe.
+      //
+      // The counts are one `h_flex`, not three siblings: as siblings in a 300px row they
+      // wrapped, and `+2` sat above `−1`.
+      .child(h_flex().flex_none().gap(5).items_center()
+        .when(!ready, (el) => el.child("…"))
+        .when(ready && plus > 0, (el) => el.text_color(t.ansi2).child(`+${plus}`))
+        .when(ready && minus > 0, (el) => el.text_color(t.ansi1).child(`−${minus}`)))
+      .child(div().flex_1().min_w(0).truncate().child(
+        !ready ? "" : count === 0 ? "No changes" : `${count} ${count === 1 ? "change" : "changes"}`))
+      .child(arrow("ft-change-prev", "‹", -1))
+      .child(arrow("ft-change-next", "›", 1));
+  }
+
   // ── find and replace in the open file (spec 0029) ────────────────────────────────────
   // `Ctrl+F` opens the bar; `Ctrl+Alt+F` also shows the replacement row. The bar lives under
   // the file header, the same place `file-editor` puts it.
@@ -5458,6 +5660,81 @@ export default class FileTree extends View {
     else if (name === "italic" && markdown) edit = wrapMark(text, sel, "*");
     else if (name === "code" && markdown) edit = wrapMark(text, sel, "`");
     return this.applyEdit(edit, cx);
+  }
+
+  // ── what changed against HEAD (spec 0047) ────────────────────────────────────────────
+  // Reads the last commit's text for a document and compares it with what is on screen. The
+  // baseline is `git show HEAD:<rel>`: `exec` is local, so a remote folder has none, and a
+  // file `HEAD` does not have (a new one) answers an empty string — which is what `git diff`
+  // says about it too.
+  //
+  // Called once when a file opens, then at most every `HEAD_EVERY` ms, and the comparison is
+  // redone `MARK_AFTER` ms after the last keystroke. Both are what keeps this from being a
+  // process per key.
+  readHead(doc, cx) {
+    const ctx = this.ctx;
+    if (!ctx || !doc?.code || doc.base === null) return;
+    // Only the working tree has a HEAD to compare with. A commit's version is already the
+    // thing being compared *to*.
+    if (ctx.on !== null || doc.fileRev) { doc.head = null; doc.marks = null; return; }
+    if (doc.marking) return;
+    doc.marking = true;
+    const rel = doc.rel;
+    cx.spawn(async (cx) => {
+      let head = null;
+      try {
+        const r = await exec("git", [...READ, "show", `HEAD:${rel}`], { cwd: ctx.root, on: null });
+        // A non-zero exit means HEAD does not have the file (a new one) or this is not a
+        // repository. Both are "no baseline" rather than an error to show.
+        if (r.code === 0) head = r.stdout;
+      } catch {}
+      if (!this.current(ctx) || !this.docs.includes(doc)) { doc.marking = false; return; }
+      doc.head = head;
+      doc.marking = false;
+      // The baseline changed, so the cached comparison is about the wrong text.
+      doc.markText = undefined;
+      this.markDoc(doc);
+      if (this.active === doc.id) cx.notify();
+    });
+  }
+
+  // The marks for a document, recomputed from `head` and the text on screen. Cheap enough to
+  // run on a debounce: the prefix/suffix trim means a few edited lines in a big file touch
+  // almost nothing.
+  markDoc(doc) {
+    if (!doc?.code || doc.head === null || doc.head === undefined) { if (doc) doc.marks = null; return; }
+    const text = doc.code.value();
+    // Comparing the same two texts twice is the common case — `stepMark` asks before every
+    // jump — and the answer cannot have changed.
+    if (doc.markText === text) return;
+    doc.markText = text;
+    doc.marks = diffMarks(doc.head, text);
+    // A step position that no longer exists would make `›` jump to the top on the next press.
+    if (doc.markAt >= doc.marks.marks.length) doc.markAt = -1;
+  }
+
+  // Steps to the next (`by` 1) or previous (`-1`) change in the open file. The caret is moved
+  // with `set_selected_range` — there is no way to scroll an `Editor` to a line, but moving
+  // the caret makes it scroll to show it, which is the mechanism `find` already relies on.
+  stepMark(by, cx) {
+    const d = this.doc();
+    if (!d?.code) return;
+    this.markDoc(d);
+    const marks = d.marks?.marks;
+    if (!marks?.length) return;
+    const text = d.code.value();
+    const line = d.markLine ?? 0;
+    const m = nextMark(marks, line, by);
+    if (!m) return;
+    const range = markRange(text, m);
+    d.code.set_selected_range(range);
+    // The line the caret is on, so a second press steps past this mark rather than to it.
+    d.markLine = m.line;
+    d.markAt = marks.indexOf(m);
+    // No `focus()`. The arrows are clicked, and taking the keyboard into the editor would
+    // stop the next `Ctrl+W` from closing the tab — a mouse control must not steal the
+    // keyboard. Moving the selection is enough to make the editor scroll to it.
+    cx.notify();
   }
 
   // Every match in one edit, so one `Ctrl+Z` undoes the lot. Rebuilt as a string and applied
@@ -6029,6 +6306,8 @@ export default class FileTree extends View {
     // Built once: `noticeBar` builds elements, and calling it twice would hand the layout two
     // copies of the same bar.
     const notice = this.noticeBar(t, R);
+    // The change line is built once for the same reason `notice` is (spec 0047).
+    const changes = this.changeLine(t, R);
     const fileHalf = v_flex().flex_1().min_h(0).min_w(0)
       .when(Boolean(strip), (el) => el.child(strip))
       .when(this.findOpen, (el) => el.child(this.findBar(t, R)))
@@ -6043,7 +6322,10 @@ export default class FileTree extends View {
       // rendered. `file-editor` does the same, and a half-rendered tag is harder to reason
       // about than a visible one (spec 0041).
       : this.md !== null ? div().id("ft-md").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).child(TextView.markdown("ft-md-text", this.md).raw_html(false).selectable(true))
-      : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…"));
+      : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…"))
+      // Under the text, where a status bar goes (spec 0047). Last, so it is the row that
+      // gives way when the panel is short.
+      .when(Boolean(changes), (el) => el.child(changes));
 
     // Wide enough for two columns, so the tree goes left. Narrow — the shipped 320px panel —
     // and two columns would be 160px each, showing neither a file name nor a line of code,
