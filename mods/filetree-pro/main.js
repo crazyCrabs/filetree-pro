@@ -5673,10 +5673,12 @@ export default class FileTree extends View {
   // process per key.
   readHead(doc, cx) {
     const ctx = this.ctx;
-    if (!ctx || !doc?.code || doc.base === null) return;
-    // Only the working tree has a HEAD to compare with. A commit's version is already the
-    // thing being compared *to*.
-    if (ctx.on !== null || doc.fileRev) { doc.head = null; doc.marks = null; return; }
+    if (!ctx || !doc?.code) return;
+    // Nothing to compare against, and `head = null` is how the change line is told so. Leaving
+    // it `undefined` would read as "still loading" and the row would show `…` for ever: a
+    // commit's version, a folder on another machine, and a truncated read all have
+    // `base === null`, and a commit's version is the thing being compared *to* anyway.
+    if (doc.base === null || ctx.on !== null || doc.fileRev) { doc.head = null; doc.marks = null; return; }
     if (doc.marking) return;
     doc.marking = true;
     const rel = doc.rel;

@@ -167,6 +167,18 @@ document:
 - `scripts/test-marks.cjs` — **46 assertions, all passing**. `test-edit` (79),
   `test-indent` (21), `test-watch` (26), `test-tabs` (94) and `test-paste` (27) still pass.
 
+## Two things found by building it
+
+- **A `head` left `undefined` means "still loading", not "no baseline".** `readHead` used to
+  return early for a document with `base === null` — a commit's version, a remote folder, a
+  truncated read — without setting `head` at all. The change line reads `head === null` as "no
+  baseline, hide the row" and `undefined` as "being read, show `…`", so those files would have
+  shown an ellipsis for ever. The guard now sets `head = null` in every one of those cases.
+- **The counts have to be one flex row.** `+2`, `−1` and the change count were three siblings in
+  the 20px row, and in the shipped 300px panel the first two wrapped — `+2` sat above `−1`.
+  Wrapping them in one `h_flex` with `flex_none` fixes it, and the change count keeps the
+  flexible middle so the arrows stay right.
+
 ## What this deliberately does not do
 
 - **No keyboard shortcut for stepping.** Every chord worth using is taken or unreachable
