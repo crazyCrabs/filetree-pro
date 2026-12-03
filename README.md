@@ -120,14 +120,31 @@ That is what makes a second tab reachable: the tree stays clickable while a file
 a second double-click adds a second tab instead of replacing the first. `Esc` and `←` put
 the keyboard back on the tree rather than closing the file.
 
+**One click previews, a second keeps.** A plain click on a file opens it in a *temporary*
+tab — drawn in italics — and the next plain click on another file reuses that tab instead of
+adding one. Double-click, `Enter` and `p` open it for good, and so does typing in it, pinning
+it, or double-clicking its tab. A `Ctrl`-click or `Shift`-click is a selection gesture and
+opens nothing. If `config.json`'s `open` hands files to an external program, one click still
+only moves the cursor.
+
+**Right-click a tab** for Close, Pin/Unpin, Close Others, Close to the Right and Close All.
+The bulk closes act on the tab you right-clicked, not the one showing, and they skip pinned
+tabs — which is what pinning is for. Dirty tabs are asked about one at a time, and `Cancel`
+stops the rest of the run.
+
 **The tab strip belongs to the file half**, not to the panel: it is the first row above the
 editor, so it is always next to what it names. In the wide layout it sits inside the right
 column only, and the tree column has no tab row above it.
 
 **It is drawn for one file too**, with its `×`: that is the visible way to close,
-and it is the only one, since `Esc` no longer closes. The `‹` `›` arrows appear once there is
-a second tab, because stepping a list of one does nothing. A dirty tab's `×` — like `Ctrl+W`
-— asks Save / Discard / Cancel first.
+and it is the only one, since `Esc` no longer closes. Every tab has its own `×`, not just the
+active one. The `‹` `›` arrows appear once there is a second tab, because stepping a list of
+one does nothing; they sit outside the scrolling row so they cannot scroll away. A dirty
+tab's `×` — like `Ctrl+W` — asks Save / Discard / Cancel first.
+
+Two open files with the same name get the shortest parent that tells them apart
+(`src/index.ts` next to `lib/index.ts`), and the same path on two machines gets the machine's
+name as well.
 
 While a file is open:
 
@@ -376,6 +393,12 @@ creates both directories and the file in one step.
 
 ## Limits
 
+- **No tab reordering by drag.** Order is open order with pinned tabs first, which is
+  predictable; drag reordering is a second interaction to maintain for little gain in a
+  320px panel.
+- **A pin survives `Close All`, not a restart.** The open documents live on `globalThis` and
+  go with the process, so the strip starts empty every time. Persisting it means persisting
+  paths and their order.
 - **Local only.** `writeTextFile` is local, so a folder on another machine opens
   read-only and the header says `read-only`. Remote browsing, git status and
   preview all still work.

@@ -309,6 +309,101 @@ function indentOf(name, text) {
   return best ? { size: best, hard: false } : { size: 2, hard: false };
 }
 
+// ── tabs ──────────────────────────────────────────────────────────────────────────────
+// The four bulk closes, in the order the menu shows them. The first is also what `Ctrl+W`
+// does, which is why it is a name rather than a special case at the call site.
+const TAB_ACTIONS = [
+  ["close", "Close"],
+  ["toggle-pin", "Pin"],
+  ["close-others", "Close Others"],
+  ["close-right", "Close to the Right"],
+  ["close-all", "Close All"],
+];
+
+// What a close acts on (spec 0042). `target` is the tab that was right-clicked, **not** the
+// active one: right-clicking a background tab and choosing "Close Others" has to keep that
+// tab, which is the one the person was pointing at.
+//
+// A pinned tab is skipped by every bulk close and kept by `close`. That is the whole point
+// of pinning: an explicit close still works, a sweep does not take it by surprise.
+function closeTargets(docs, target, action) {
+  if (!target) return [];
+  if (action === "close") return [target];
+  if (action === "close-all") return docs.filter((d) => !d.pinned);
+  if (action === "close-others") return docs.filter((d) => !d.pinned && d !== target);
+  if (action === "close-right") {
+    const at = docs.indexOf(target);
+    return at < 0 ? [] : docs.slice(at + 1).filter((d) => !d.pinned);
+  }
+  return [];
+}
+
+// Pinned tabs first, each group in the order the tabs were opened. Sorting by `seq` rather
+// than by position in the array is what makes a second toggle put a tab back where it was
+// instead of at the front of the unpinned run. `true` sorts first, so pinned is `b - a`.
+function pinOrder(docs) {
+  return docs.slice().sort((a, b) =>
+    (Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))) || ((a.seq ?? 0) - (b.seq ?? 0)));
+}
+
+// The shortest label that tells two open files apart (spec 0042), taken from
+// `file-editor`'s `edit.tabLabels()`. `rel` is relative to the folder, so the parents are
+// the part of the path that is visible in the tree anyway.
+//
+// Grouped by base name, because that is what a tab would show: two `index.ts` in different
+// folders both read "index.ts" and neither says which is which. A group of one keeps its
+// bare name, so nothing changes for the common case.
+function tabLabels(docs) {
+  const out = new Map(), groups = new Map();
+  const nameOf = (rel) => rel.slice(rel.lastIndexOf("/") + 1);
+  for (const d of docs) {
+    const name = nameOf(d.rel);
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name).push(d);
+  }
+  for (const [name, group] of groups) {
+    if (group.length < 2) { for (const d of group) out.set(d.id, name); continue; }
+    // Count each *distinct* path once. The same file open twice is not two candidates for a
+    // name — it is one name and a machine prefix, further down.
+    const paths = [...new Set(group.map((d) => d.rel))];
+    const seen = new Map();
+    for (const path of paths) {
+      const parts = path.split("/").filter(Boolean);
+      parts.pop();
+      let suffix = name;
+      seen.set(suffix, (seen.get(suffix) ?? 0) + 1);
+      while (parts.length) {
+        suffix = parts.pop() + "/" + suffix;
+        seen.set(suffix, (seen.get(suffix) ?? 0) + 1);
+      }
+    }
+    for (const d of group) {
+      const short = paths.length === 1 ? name : shortestUnique(d.rel, name, seen);
+      // The same path on two machines is two documents and two different files, so the
+      // machine is the only thing that tells them apart.
+      const twice = group.filter((x) => x.rel === d.rel).length > 1;
+      out.set(d.id, twice ? `${d.on ?? "this computer"}: ${short}` : short);
+    }
+  }
+  return out;
+}
+
+// The first suffix of `rel`, walking outward, that no other path in the group shares.
+// `seen` counts how many distinct paths end with each suffix.
+function shortestUnique(rel, name, seen) {
+  if (seen.get(name) === 1) return name;
+  const parts = rel.split("/").filter(Boolean);
+  parts.pop();
+  let suffix = name;
+  while (parts.length) {
+    suffix = parts.pop() + "/" + suffix;
+    if (seen.get(suffix) === 1) return suffix;
+  }
+  // Every suffix collides, which means the paths are the same file. The whole path is the
+  // only honest answer left.
+  return rel;
+}
+
 const draftKey = (root, on, rel) => DRAFT + JSON.stringify([root, on ?? null, rel]);
 
 function draftRead(root, on, rel) {
@@ -1383,6 +1478,8 @@ export default class FileTree extends View {
   init(_props, cx) {
     this.menu = props()?.menu ?? null;
     if (this.menu) return;
+    this.tabmenu = props()?.tabmenu ?? null;
+    if (this.tabmenu) return this.initTabMenu(cx);
     this.dialog = props()?.dialog ?? null;
     if (this.dialog) return this.initDialog(cx);
     this.confirm = props()?.confirm ?? null;
@@ -1391,6 +1488,13 @@ export default class FileTree extends View {
     if (this.ask) return this.initAsk(cx);
     this.handle = cx.focus_handle();
     this.scroll = VirtualListScrollHandle.new();
+    // The tab strip's horizontal position (spec 0042). A plain `ScrollHandle`, because the
+    // strip is a scrolling row of children, not a virtual list: `scroll_to_item(index)`
+    // reveals the nth direct child, which is exactly one tab.
+    this.tabX = ScrollHandle.new();
+    // The tab that must be brought into view on the next render, or null. Set by anything
+    // that changes `active` from off-screen — the arrows, a new tab, `Ctrl+W`.
+    this.tabScrollTo = null;
     // The diff's own position, so a new file starts at its first line rather than wherever
     // the last one was left.
     this.diffScroll = VirtualListScrollHandle.new();
@@ -1417,6 +1521,10 @@ export default class FileTree extends View {
     // run out; `draftTimer` is that timer, so typing again resets it instead of queueing a
     // second write. `conflict` holds the three-answer prompt's state: { rel, mine, theirs }.
     this.draftAt = null; this.draftTimer = null; this.conflict = null;
+    // A run of closes in progress (spec 0042): { files, asked }. Null when nothing is being
+    // closed. Rebuilt per mount rather than carried: it holds document objects and a dialog
+    // that belonged to the previous mount.
+    this.closing = null;
     // Open files (spec 0028). `docs` is strip order, `active` the id of the one shown. The
     // fields the rest of the view reads — `code`, `base`, `dirty`, `file`, `fileRev`, `md`,
     // `img`, `fileError` — are accessors onto the active document.
@@ -1483,7 +1591,7 @@ export default class FileTree extends View {
     // branches is not a per-session mood.
     this.logLimit = LOG_PAGE; this.moreAsked = 0;
     this.logScope = { all: Boolean(prefs.logAll) };
-    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0; this.seenClip = shared(`${NAME}.clip`)?.n ?? 0; this.seenRename = shared(`${NAME}.rename`)?.n ?? 0; this.seenPaste = shared(`${NAME}.paste`)?.n ?? 0; this.seenRenamed = shared(`${NAME}.renamed`)?.n ?? 0; this.seenAnswer = shared(`${NAME}.answer`)?.n ?? 0;
+    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0; this.seenClip = shared(`${NAME}.clip`)?.n ?? 0; this.seenRename = shared(`${NAME}.rename`)?.n ?? 0; this.seenPaste = shared(`${NAME}.paste`)?.n ?? 0; this.seenRenamed = shared(`${NAME}.renamed`)?.n ?? 0; this.seenTabMenu = shared(`${NAME}.tabmenu`)?.n ?? 0; this.seenAnswer = shared(`${NAME}.answer`)?.n ?? 0;
     this.input = InputState.new({ placeholder: "Filter files" });
     this.input.on("change", (_e, cx) => this.search(this.input.value(), cx));
     this.input.on("submit", (_e, cx) => this.jump(cx));
@@ -2497,13 +2605,11 @@ export default class FileTree extends View {
   closePreview(discard = false) {
     const d = this.doc();
     if (!d) return;
-    // The index is taken **before** the splice: `pickNext` looks the document up by id, and
-    // after `closeDoc` it is no longer in the strip, so it always fell back to the last tab
-    // instead of the one to the left of where the closed tab was (spec 0038).
-    const at = this.docs.findIndex((x) => x.id === d.id);
-    this.closeDoc(d, discard);
-    this.active = this.docs.length ? this.docs[Math.min(at, this.docs.length - 1)]?.id ?? null : null;
-    if (!this.active) this.afterClose();
+    // `dropOne` owns the fallback to a neighbouring tab. The index it uses is taken
+    // **before** the splice: looking the document up after `closeDoc` finds nothing, so it
+    // always fell back to the last tab instead of the one to the left of where the closed
+    // tab was (spec 0038).
+    this.dropOne(d, discard);
   }
 
   // Everything one document owns, released. `flushDraft` needs the document to still be the
@@ -2556,15 +2662,65 @@ export default class FileTree extends View {
   // original exception, and the one thing worth reading in the log is the first throw, not
   // the one the cleanup caused.
   requestClose(cx) {
-    if (!this.file) return this.closeAndNotify(cx);
-    if (!this.dirty) return this.closeAndNotify(cx);
+    const d = this.doc();
+    if (!d) return this.closeAndNotify(cx);
+    // One tab is the same run as twenty (spec 0042): `beginClose` asks about the first dirty
+    // one and closes the rest, which is exactly what a single close does with one entry.
+    this.beginClose([d], cx);
+  }
+
+  // Closes the active tab, then asks for a frame. The two are split so the notify always
+  // runs — see `requestClose` — while the original exception still surfaces.
+  closeAndNotify(cx) {
+    try { this.closePreview(); }
+    catch (e) { try { cx.notify(); } catch {} throw e; }
+    cx.notify();
+  }
+
+  // ── a run of closes (spec 0042) ───────────────────────────────────────────────────────
+  // A dialog is answered through `shared(NAME.answer)` on a **later frame**, so "close the
+  // next one" cannot be a `for` loop: it would ask about every dirty tab at once, stacking
+  // dialogs. This is a state machine that closes every clean tab in one pass and then asks
+  // about one dirty tab per frame, re-entering from `takeAnswer`.
+  //
+  // `Cancel` drops the rest of the run. That is 0028's ordering and `file-editor`'s, and it
+  // is the one that does not lose work to a mis-click: a sweep that kept going after a
+  // Cancel would close the files the person just said not to.
+  beginClose(docs, cx) {
+    const files = docs.filter(Boolean);
+    if (!files.length) return;
+    this.closing = { files, asked: null };
+    this.advanceClose(cx);
+  }
+
+  // `discard` is the tab whose "Discard" was just answered, if any: it goes without a second
+  // question and without writing a draft.
+  advanceClose(cx, discard = null) {
+    const run = this.closing;
+    if (!run) return;
+    if (discard) run.files = run.files.filter((d) => d !== discard);
+    // Clean tabs go now, in strip order. A tab that was closed by hand between the answer
+    // and this frame is simply no longer in `docs`; `closeDoc` is guarded for that.
+    for (const d of run.files.slice()) {
+      if (d.dirty) continue;
+      this.dropOne(d, false);
+      run.files = run.files.filter((x) => x !== d);
+    }
+    const next = run.files[0];
+    if (!next) { this.closing = null; cx.notify(); return; }
+    // The next one is dirty (every clean one is gone), so ask and wait.
+    run.asked = next.id;
     this.flushDraft();
     openOverlay({ mod: MOD, kind: "dialog", width: 420, height: 210, props: {
       ask: {
-        kind: "guard", rel: this.file, root: this.root, on: this.on,
+        kind: "guard", rel: next.rel, root: this.root, on: this.on, tab: next.id,
         title: "Unsaved changes",
-        body: this.file,
-        detail: "Closing keeps a draft, so nothing is lost either way.",
+        body: next.rel,
+        // With several tabs queued, say so: one dialog that closes only one of five is a
+        // surprise, and the count is what tells the person how far the run has got.
+        detail: run.files.length > 1
+          ? `${run.files.length} unsaved tabs · Cancel stops the rest`
+          : "Closing keeps a draft, so nothing is lost either way.",
         acts: [
           { id: "save", label: "Save", primary: true },
           { id: "discard", label: "Discard" },
@@ -2574,12 +2730,20 @@ export default class FileTree extends View {
     } });
   }
 
-  // Closes the active tab, then asks for a frame. The two are split so the notify always
-  // runs — see `requestClose` — while the original exception still surfaces.
-  closeAndNotify(cx) {
-    try { this.closePreview(); }
-    catch (e) { try { cx.notify(); } catch {} throw e; }
-    cx.notify();
+  // Closes one document and keeps `active` pointing at a document that still exists. The
+  // splice is `closeDoc`'s; this only owns the fallback, because a closed *active* tab
+  // leaves `active` naming an id that is no longer in `docs` and every accessor then
+  // answers null.
+  dropOne(d, discard) {
+    if (!this.docs.includes(d)) return;
+    const at = this.docs.findIndex((x) => x.id === d.id);
+    const wasActive = this.active === d.id;
+    this.closeDoc(d, discard);
+    if (wasActive) {
+      const next = this.docs[Math.min(at, this.docs.length - 1)];
+      this.active = next?.id ?? null;
+      if (!this.active) this.afterClose();
+    }
   }
 
   // Writes the pending draft now. Called on blur, on save, on close and by the debounce.
@@ -2627,31 +2791,51 @@ export default class FileTree extends View {
   // rev: read the file as it was at that commit instead of from disk. `git show <sha>:<rel>`
   //   is the only way to see a version that may have been renamed or deleted since, and
   //   there is nothing on disk to write it back to, so the preview stays read-only.
+  // temporary: a single click's tab, reused by the next single click (spec 0042).
   //
   // Opening a file that is already in the strip **switches to it** rather than reading it
   // again (spec 0028): the second read would throw away a live `EditorState` and the undo
   // history with it.
-  show(rel, cx, inRender = false, asText = false, rev = null) {
+  show(rel, cx, inRender = false, asText = false, rev = null, temporary = false) {
     const id = FileTree.idOf(this.on, rel);
     const have = this.docs.find((d) => d.id === id);
     // Reopening the file already in the strip switches to it instead of reading it again:
     // a second read would throw away a live `EditorState` and the undo history with it.
     // The exception is a Markdown file shown as rendered text, where `asText` asks for the
     // editor that the rendered view never built.
-    if (have && !rev && (!asText || have.code)) { this.activate(id, cx); return; }
+    //
+    // A double-click on a tab that is already open still makes it permanent, which is the
+    // other half of the single-click rule: looking at a file and keeping it are the same
+    // gesture on the tab.
+    if (have && !rev && (!asText || have.code)) {
+      if (!temporary) have.temporary = false;
+      this.activate(id, cx);
+      return;
+    }
     if (have) this.closeDoc(have, false);
     const doc = {
       id, rel, fileRev: rev ? String(rev) : null, code: null, md: null, img: null, error: null,
-      base: null, text: null, editor: 0, dirty: false, warned: false, pinned: false, temporary: false,
+      base: null, text: null, editor: 0, dirty: false, warned: false, pinned: false,
+      // A temporary tab is only ever a single click's doing, and never on something that
+      // cannot be re-read: a commit's version is asked for by sha and is not what the next
+      // click in the tree would replace (spec 0042).
+      temporary: temporary && !rev,
+      // Open order, so pinning can put a tab back where it was rather than at the front.
+      seq: (globalThis.__filetreeSeq = (globalThis.__filetreeSeq ?? 0) + 1),
     };
     // A temporary tab is what a single click opens: at most one, so browsing the tree does
-    // not leave forty tabs behind (spec 0028).
-    if (!rev && !asText && !this.docs.some((d) => d.dirty)) {
-      const temp = this.docs.find((d) => d.temporary);
-      if (temp && temp.id !== id) this.closeDoc(temp, false);
+    // not leave forty tabs behind (spec 0028). It is replaced by the next single click, and
+    // only if it is not dirty — a tab being worked in is not a preview any more.
+    if (doc.temporary) {
+      const temp = this.docs.find((d) => d.temporary && !d.dirty && d.id !== id);
+      if (temp) this.closeDoc(temp, false);
     }
     this.docs.push(doc);
     this.active = id;
+    // A new tab may open past the right edge of the strip, so the next render brings it into
+    // view (spec 0042). `activate` does the same for a switch; a newly opened tab does not go
+    // through it, which is why this is here too.
+    this.tabScrollTo = id;
     // Past the cap the least recently used unpinned tab goes, through the guard if dirty —
     // the limit is stated in the README, because a silent eviction would be a surprise
     // (spec 0028). `docs` is in strip order, so the front is the least recently opened.
@@ -2666,13 +2850,20 @@ export default class FileTree extends View {
 
   // Makes an already-open document the shown one. The editor state is kept, so the caret,
   // the selection and the undo history survive a switch.
+  //
+  // It does **not** clear `temporary` (spec 0042). Switching to a tab is not working in it:
+  // a single click on a file row opens a preview tab, and clicking that tab — or stepping
+  // onto it with `‹` — is still only looking. Only an edit, a pin, or a double-click on the
+  // title makes it permanent.
   activate(id, cx) {
     const d = this.docs.find((x) => x.id === id);
     if (!d || this.active === id) return;
     this.flushDraft();
     this.active = id;
     this.editing = false; this.warned = false;
-    if (d.temporary) d.temporary = false;
+    // Bring it into view: with more tabs than fit, activating one off the right edge used
+    // to leave the strip showing the tabs before it (spec 0042).
+    this.tabScrollTo = id;
     if (this.findOpen) this.search(cx, false);
     cx.notify();
   }
@@ -2898,25 +3089,41 @@ export default class FileTree extends View {
   // Writes the editor's text back with the snapshot it was read from, so a file
   // changed on disk by someone else is refused instead of overwritten.
   save(cx) {
-    if (!this.file) return;
-    if (this.base === null) { notify({ title: "Read-only", body: this.on ? "This folder is on another machine" : "This file is too large to edit here", level: "warning", timeout: 3000 }); return; }
-    const text = this.code?.value();
+    const d = this.doc();
+    if (!d) return;
+    this.saveTab(d, cx, () => this.refresh(cx));
+    cx.notify();
+  }
+
+  // Saves one document, active or not, and calls `after` once the write has landed. Split
+  // from `save` because a close run (spec 0042) has to save a tab that is not the one on
+  // screen, and a save that only knew about `this.doc()` would write the wrong file.
+  saveTab(d, cx, after) {
+    if (!d) return;
+    if (d.base === null) {
+      notify({ title: "Read-only", body: this.on ? "This folder is on another machine" : "This file is too large to edit here", level: "warning", timeout: 3000 });
+      return;
+    }
+    const text = d.code?.value();
     if (text === undefined) return;
-    if (text === this.base) { notify({ title: "Nothing to save", body: this.file, level: "info", timeout: 1500 }); return; }
-    const rel = this.file, ctx = this.ctx, abs = join(ctx.root, rel), expected = this.base;
+    if (text === d.base) { notify({ title: "Nothing to save", body: d.rel, level: "info", timeout: 1500 }); after?.(); return; }
+    const rel = d.rel, ctx = this.ctx, abs = join(ctx.root, rel), expected = d.base;
     cx.spawn(async (cx) => {
       try {
         await writeTextFile(abs, text, expected);
-        if (this.file !== rel) return;
-        const d = this.doc();
-        if (d) d.text = text;
-        this.base = text; this.dirty = false;
+        // The document may have been closed while the write was in flight, which is not an
+        // error: the bytes are on disk either way. Only the bookkeeping is skipped.
+        if (!this.docs.includes(d)) { after?.(); cx.notify(); return; }
+        d.text = text;
+        d.base = text; d.dirty = false;
         // The disk has it now, so there is nothing left to restore (spec 0027).
-        this.draftAt = null;
-        this.draftSeq = (this.draftSeq ?? 0) + 1;
+        if (this.active === d.id) {
+          this.draftAt = null;
+          this.draftSeq = (this.draftSeq ?? 0) + 1;
+        }
         draftDrop(ctx.root, ctx.on, rel);
         notify({ title: "Saved", body: rel, level: "info", timeout: 1500 });
-        this.refresh(cx);
+        after?.();
       } catch (e) {
         notify({ title: "Could not save", body: `${String(e?.message ?? e)} · ↺ reloads the file`, level: "error", timeout: 6000 });
       }
@@ -2926,9 +3133,15 @@ export default class FileTree extends View {
 
   // Double-click and Enter: config.json's "open". "preview" shows it here; "" the default
   // app; anything else is a command with {path} and {dir}, run without a shell.
-  openFile(rel, cx) {
+  //
+  // `temporary` comes from a single click (spec 0042). It only ever applies to the case that
+  // opens here: handing the file to another program is not a preview, and a single click
+  // that silently launched an editor would be a trap in a list you browse with the pointer.
+  // So with `open` set to an external command, one click still only moves the cursor.
+  openFile(rel, cx, temporary = false) {
     const how = String(this.config.open ?? "preview").trim(), abs = join(this.root, rel);
-    if (how === "preview" || this.on) { this.show(rel, cx); return; }
+    if (how === "preview" || this.on) { this.show(rel, cx, false, false, null, temporary); return; }
+    if (temporary) return;
     cx.spawn(async (cx) => {
       try {
         if (!how) await openExternal(abs);
@@ -3184,7 +3397,14 @@ export default class FileTree extends View {
       return;
     }
     if (r.e.dir) { if (this.hits) this.jump(cx); else if (!double && !toggle && !range) this.toggle(rel, cx); }
-    else if (double && !toggle && !range) this.openFile(rel, cx);
+    // A plain single click opens the file as a **temporary** tab, and a double click keeps
+    // it (spec 0042). A click that is part of a multi-select is a selection gesture and
+    // opens nothing, which is why `!toggle && !range` is checked first.
+    //
+    // A single click never hands the file to an external program: `openFile` decides
+    // whether this file opens here at all, and a click that silently launched an editor
+    // would be a trap in a list you browse with the pointer.
+    else if (!toggle && !range) this.openFile(rel, cx, !double);
     cx.notify();
   }
 
@@ -4442,6 +4662,9 @@ export default class FileTree extends View {
     const p = props().ask;
     this.askState = {
       kind: p.kind ?? "guard", rel: p.rel ?? null, root: p.root ?? "", on: p.on ?? null,
+      // Which tab a close guard is about (spec 0042). A run asks about one tab at a time, so
+      // the answer has to name the tab it is answering for — the active one may have moved.
+      tab: p.tab ?? null,
       title: p.title ?? "", body: p.body ?? "", detail: p.detail ?? "",
       acts: Array.isArray(p.acts) ? p.acts.map((a) => ({ id: a.id, label: a.label, primary: Boolean(a.primary) })) : [],
     };
@@ -4451,7 +4674,7 @@ export default class FileTree extends View {
 
   answer(id) {
     const a = this.askState;
-    setShared(`${NAME}.answer`, { root: a.root, on: a.on, rel: a.rel, kind: a.kind, answer: id, n: Date.now() });
+    setShared(`${NAME}.answer`, { root: a.root, on: a.on, rel: a.rel, kind: a.kind, tab: a.tab, answer: id, n: Date.now() });
     closeOverlay(props().overlay);
   }
 
@@ -4483,10 +4706,25 @@ export default class FileTree extends View {
   // "guard" is the close of a dirty file, "conflict" is a draft whose base moved on disk.
   takeAnswer(ans, cx) {
     if (ans.kind === "guard") {
-      if (ans.answer === "save") { this.save(cx); return; }
-      if (ans.answer === "discard") { this.closePreview(true); cx.notify(); return; }
-      // Cancel: stay exactly where the person was, and remember the answer so Esc does not
-      // ask again for the same file until it is clean (the guard is a guard, not a loop).
+      const run = this.closing;
+      const d = run ? this.docs.find((x) => x.id === ans.tab) ?? run.files[0] : null;
+      if (ans.answer === "save") {
+        // Save, then carry on with the run (spec 0042). `save` is async and answers through
+        // `cx.spawn`, so the next tab is asked about on the frame after it finishes; asking
+        // now would stack a second dialog over a save that has not written yet.
+        if (d) this.saveTab(d, cx, () => this.advanceClose(cx));
+        else this.closing = null;
+        cx.notify();
+        return;
+      }
+      if (ans.answer === "discard") {
+        if (d) { this.dropOne(d, true); if (run) this.advanceClose(cx, d); }
+        else this.closing = null;
+        cx.notify();
+        return;
+      }
+      // Cancel: stop the whole run, and stay exactly where the person was.
+      this.closing = null;
       this.warned = true;
       cx.notify();
       return;
@@ -4774,7 +5012,17 @@ export default class FileTree extends View {
     // button. Drawing it for one tab also keeps the file half from shrinking by 26px the
     // moment a second tab opens.
     if (!this.docs.length) return null;
+    // A tab that just became active has to be in sight. With more tabs than fit, stepping
+    // with `›` would otherwise walk off the right edge with nothing visibly changing.
+    if (this.tabScrollTo) {
+      const at = this.docs.findIndex((d) => d.id === this.tabScrollTo);
+      this.tabScrollTo = null;
+      if (at >= 0) this.tabX.scroll_to_item(at);
+    }
     const mid = (s, n = 18) => (s.length <= n ? s : s.slice(0, Math.ceil(n / 2) - 1) + "…" + s.slice(s.length - Math.floor(n / 2)));
+    // Two `index.ts` in different folders would otherwise both read "index.ts" (spec 0042).
+    // Computed for the whole strip at once, because the answer depends on the other tabs.
+    const labels = tabLabels(this.docs);
     const arrow = (id, label, tip, dir) => h_flex().id(id).h(22).w(16).flex_none().items_center().justify_center().rounded(4).cursor_pointer().text_size(11)
       .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
       .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); })
@@ -4783,24 +5031,49 @@ export default class FileTree extends View {
     // so a keyboard shortcut here would need a key nobody asked for — and the tabs
     // themselves are already clickable. With one tab there is nowhere to step, so they are
     // not drawn at all: a button that cannot act is worse than no button.
-    return h_flex().id("ft-tabs").flex_none().h(26).px(4).gap(2).items_center().bg(t.chrome).border_b(1).border_color(t.border).overflow_hidden()
-      .children(this.docs.map((d) => {
-        const on = d.id === this.active;
-        return h_flex().id(`ft-tab-${d.id}`).h(22).px(6).gap(4).flex_none().max_w(150).items_center().rounded(R).cursor_pointer().text_size(11.5)
-          .when(on, (el) => el.bg(t.selected).text_color(t.foreground))
-          .when(!on, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-          .tooltip(d.rel)
-          .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.activate(d.id, cx); })
-          .on_click((_e, cx) => { cx.stop_propagation(); })
-          .child(image(fileIcon(d.rel, false, false, settings().dark !== false)).size(12).flex_none())
-          .child(div().flex_none().truncate().child(mid(d.rel)))
-          .when(d.dirty, (el) => el.child(div().flex_none().text_size(14).text_color(t.ansi1).child("•")))
-          .when(d.pinned, (el) => el.child(div().flex_none().text_size(9).text_color(t.dim).child("⚲")))
-          .when(on, (el) => el.child(div().id(`ft-tab-x-${d.id}`).flex_none().px(3).text_size(12).text_color(t.dim).cursor_pointer()
-            .hover((s) => s.text_color(t.ansi1))
+    //
+    // `overflow_x_scroll` rather than `overflow_hidden`: tabs are `flex_none` and up to
+    // 150px, so a 320px panel shows about four and the fifth used to be unreachable — cut
+    // off with no scrollbar, no arrow that could get there, and no way to know it existed.
+    // The tabs scroll inside their own row and the arrows sit **outside** it (spec 0042).
+    // In one row the arrows scrolled away with the tabs, so the one control that could reach
+    // a clipped tab was itself clipped. The outer row is fixed width; the inner one takes
+    // what is left and scrolls.
+    return h_flex().id("ft-tabs").flex_none().h(26).px(4).gap(2).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+      .child(h_flex().id("ft-tabs-row").flex_1().min_w(0).h_full().gap(2).items_center()
+        .overflow_x_scroll().track_scroll(this.tabX)
+        .children(this.docs.map((d) => {
+          const on = d.id === this.active;
+          return h_flex().id(`ft-tab-${d.id}`).h(22).px(6).gap(4).flex_none().max_w(150).items_center().rounded(R).cursor_pointer().text_size(11.5)
+            .when(on, (el) => el.bg(t.selected).text_color(t.foreground))
+            .when(!on, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+            .tooltip(`${d.pinned ? "Pinned · " : ""}${d.temporary ? "Preview · " : ""}${d.rel}`)
             .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); })
-            .on_click((_e, cx) => { cx.stop_propagation(); this.closeTab(d.id, cx); }).child("×")));
-      }))
+            // The click, not the press: the press only keeps the event away from the panel,
+            // and `click_count` is what tells a second click on an open tab from the first.
+            .on_click((e, cx) => {
+              cx.stop_propagation();
+              // A double-click keeps the tab, which is the other half of the single-click
+              // rule: looking at a file and keeping it are the same gesture on the tab
+              // (spec 0042).
+              if (e.click_count >= 2) d.temporary = false;
+              this.activate(d.id, cx);
+              cx.notify();
+            })
+            .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openTabMenu(d); })
+            .child(image(fileIcon(d.rel, false, false, settings().dark !== false)).size(12).flex_none())
+            // A temporary tab is a preview, and italics are the signal VS Code and
+            // `file-editor` both use for one.
+            .child(div().flex_none().truncate().when(d.temporary, (el) => el.italic()).child(mid(labels.get(d.id) ?? d.rel)))
+            .when(d.dirty, (el) => el.child(div().flex_none().text_size(14).text_color(t.ansi1).child("•")))
+            .when(d.pinned, (el) => el.child(div().flex_none().text_size(9).text_color(t.dim).child("⚲")))
+            // On **every** tab, not only the active one (spec 0042). A background tab used to
+            // have no mouse route to close it at all: the only way was to activate it first.
+            .child(div().id(`ft-tab-x-${d.id}`).flex_none().px(3).text_size(12).text_color(t.dim).cursor_pointer()
+              .hover((s) => s.text_color(t.ansi1))
+              .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); })
+              .on_click((_e, cx) => { cx.stop_propagation(); this.closeTab(d.id, cx); }).child("×"));
+        })))
       .when(this.docs.length > 1, (el) => el
         .child(div().flex_none().w(1).h(14).bg(t.border))
         .child(arrow("ft-tab-prev", "‹", "Previous tab", -1))
@@ -4824,13 +5097,49 @@ export default class FileTree extends View {
     if (!d) return;
     // A background tab closes without a guard and without asking; the frame is still
     // requested even if the close throws, for the reason `requestClose` documents.
-    if (this.active !== id) {
+    if (this.active !== id && !d.dirty) {
       try { this.closeDoc(d, false); }
       catch (e) { try { cx.notify(); } catch {} throw e; }
       cx.notify();
       return;
     }
-    this.requestClose(cx);
+    this.beginClose([d], cx);
+  }
+
+  // The tab's right-click menu (spec 0042). A popup of this mod, opened at the pointer the
+  // way the Files menu is; it cannot touch the panel's state, so the choice comes back
+  // through `shared(NAME.tabmenu)`.
+  openTabMenu(d) {
+    const enabled = TAB_ACTIONS
+      .map(([id]) => id)
+      .filter((id) => id === "toggle-pin" || closeTargets(this.docs, d, id).length > 0);
+    openOverlay({
+      mod: MOD, kind: "popup", width: 200, height: TAB_ACTIONS.length * 28 + 10,
+      props: { tabmenu: { root: this.root, on: this.on, tab: d.id, rel: d.rel, pinned: Boolean(d.pinned), enabled } },
+    });
+  }
+
+  // What the tab menu chose. `target` is the tab that was right-clicked, not the active one:
+  // "Close Others" on a background tab has to keep that tab.
+  tabAction(req, cx) {
+    const d = this.docs.find((x) => x.id === req.tab);
+    if (!d) return;
+    if (req.action === "toggle-pin") {
+      d.pinned = !d.pinned;
+      // Pinning is working on a tab, so a preview stops being a preview (spec 0028).
+      d.temporary = false;
+      this.docs = pinOrder(this.docs);
+      // The global carries the array to the next mount, and `pinOrder` returns a new one, so
+      // it has to be re-pointed (spec 0035). Emptying in place is the rule for `docs`; a
+      // reorder is the one case that builds a new array.
+      globalThis.__filetreeDocs = this.docs;
+      this.tabScrollTo = d.id;
+      cx.notify();
+      return;
+    }
+    const targets = closeTargets(this.docs, d, req.action);
+    if (targets.length) this.beginClose(targets, cx);
+    cx.notify();
   }
 
   renderConfirm(cx) {
@@ -4925,8 +5234,57 @@ export default class FileTree extends View {
     return v_flex().id("ft-menu").size_full().p(5).gap(0).bg(t.popover ?? t.surface).text_color(t.foreground).children(items);
   }
 
+  // A popup copy of this mod, one row per tab action (spec 0042). It knows nothing about the
+  // panel's documents — only which tab was right-clicked and which actions would do
+  // something — so its answer goes out through `shared(NAME.tabmenu)`.
+  initTabMenu(cx) {
+    this.tabMenuHandle = cx.focus_handle();
+    this.tabMenuHandle.focus();
+    this.tabMenuAt = 0;
+  }
+
+  renderTabMenu(cx) {
+    const t = theme(), R = frameLook().radius, m = this.tabmenu;
+    const enabled = new Set(m.enabled ?? []);
+    const close = () => closeOverlay(props().overlay);
+    const choose = (id) => {
+      // A row that would close nothing is dim and does nothing, the same rule the Files
+      // menu's multi-target items follow.
+      if (id !== "toggle-pin" && !enabled.has(id)) return;
+      close();
+      setShared(`${NAME}.tabmenu`, { root: m.root, on: m.on, tab: m.tab, action: id, n: Date.now() });
+    };
+    const rows = TAB_ACTIONS.map(([id, label], i) => ({ id, label: id === "toggle-pin" ? (m.pinned ? "Unpin" : "Pin") : label, i }));
+    return v_flex().id("ft-tab-menu").size_full().p(5).gap(0).bg(t.popover ?? t.surface).text_color(t.foreground)
+      .track_focus(this.tabMenuHandle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") { close(); cx.stop_propagation(); return; }
+        if (e.key === "enter") { choose(rows[this.tabMenuAt]?.id); cx.stop_propagation(); return; }
+        if (e.key === "up" || e.key === "down") {
+          const by = e.key === "up" ? -1 : 1;
+          let at = this.tabMenuAt;
+          // Skip a dim row rather than landing on one that does nothing.
+          for (let n = 0; n < rows.length; n++) {
+            at = (at + by + rows.length) % rows.length;
+            if (rows[at].id === "toggle-pin" || enabled.has(rows[at].id)) break;
+          }
+          this.tabMenuAt = at;
+          cx.notify();
+          cx.stop_propagation();
+        }
+      })
+      .children(rows.map((r) => {
+        const on = r.id === "toggle-pin" || enabled.has(r.id);
+        return div().id(`ft-tabmenu-${r.id}`).h(28).px(10).flex().items_center().rounded(R).text_size(12.5)
+          .text_color(on ? t.foreground : t.dim)
+          .when(on, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
+          .on_click((_e, _cx) => choose(r.id)).child(r.label);
+      }));
+  }
+
   render(cx) {
     if (this.menu) return this.renderMenu(cx);
+    if (this.tabmenu) return this.renderTabMenu(cx);
     if (this.dialog) return this.renderDialog(cx);
     if (this.confirm) return this.renderConfirm(cx);
     if (this.ask) return this.renderAsk(cx);
@@ -5003,6 +5361,13 @@ export default class FileTree extends View {
     if (pick && pick.n !== this.seenGitMenu) {
       this.seenGitMenu = pick.n;
       if (this.view === "changes") this.gitMenuAct(pick, cx);
+    }
+    // A tab menu chose something (spec 0042). It is a second copy of this mod, so the
+    // action arrives as data, exactly like the Files menu's.
+    const tabPick = shared(`${NAME}.tabmenu`);
+    if (tabPick && tabPick.n !== this.seenTabMenu) {
+      this.seenTabMenu = tabPick.n;
+      if (tabPick.root === this.root && tabPick.on === this.on) this.tabAction(tabPick, cx);
     }
     const t = theme(), look = frameLook(), R = look.radius, now = Date.now();
     // The tree is built even with a file open, so its rows have to exist then too (spec

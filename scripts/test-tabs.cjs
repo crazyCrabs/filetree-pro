@@ -11,7 +11,7 @@ const vm = require("node:vm");
 const source = fs.readFileSync("mods/filetree-pro/main.js", "utf8")
   .replace(/^import .*$/gm, "")
   .replace("export default class FileTree", "class FileTree")
-  + "\nglobalThis.__tabTests = { FileTree };\n";
+  + "\nglobalThis.__tabTests = { FileTree, closeTargets, tabLabels, pinOrder };\n";
 
 const sandbox = { View: class View {} };
 // `buildEditor` (spec 0041) needs the three host pieces it reads. They are recorded rather
@@ -21,8 +21,14 @@ sandbox.__calls = [];
 sandbox.theme = () => ({ ansi1: "a1", ansi2: "a2", ansi3: "a3", ansi4: "a4", ansi5: "a5", ansi6: "a6", dim: "d" });
 sandbox.settings = () => ({ font_family: "Mono", font_size: 13 });
 sandbox.EditorState = { new: (o) => { sandbox.__calls.push(o); return { on() {}, value: () => o.value, release() {} }; } };
+// The close run opens a dialog through the host (spec 0042). Recorded rather than faked: the
+// assertions are about *what was asked*, and the answer is then handed straight to
+// `takeAnswer`, which is exactly the path a real dialog takes.
+sandbox.__overlays = [];
+sandbox.openOverlay = (spec) => { sandbox.__overlays.push(spec); };
+sandbox.closeOverlay = () => {};
 vm.runInNewContext(source, sandbox, { filename: "main.js" });
-const { FileTree } = sandbox.__tabTests;
+const { FileTree, closeTargets, tabLabels, pinOrder } = sandbox.__tabTests;
 
 // A view with the strip and the two accessors the close path reads. `FileTree.prototype`
 // supplies `closeDoc`, `closePreview` and `closeTab` themselves.
@@ -268,6 +274,188 @@ const check = (name, cond, extra) => {
     return sandbox.__calls.at(-1);
   })();
   check("a commit's version is still read-only", committed.readonly === true);
+}
+
+// ── 10. The four bulk closes (spec 0042) ─────────────────────────────────────────────────
+// `target` is the tab that was right-clicked, not the active one. Getting that wrong means
+// "Close Others" on a background tab closes the tab the person was pointing at.
+{
+  const docs = [
+    { id: "a", rel: "a", pinned: false, seq: 1 },
+    { id: "b", rel: "b", pinned: true, seq: 2 },
+    { id: "c", rel: "c", pinned: false, seq: 3 },
+    { id: "d", rel: "d", pinned: false, seq: 4 },
+  ];
+  const ids = (list) => list.map((d) => d.id).join(",");
+  check("close returns only that tab", ids(closeTargets(docs, docs[0], "close")) === "a");
+  check("close on a pinned tab still closes it", ids(closeTargets(docs, docs[1], "close")) === "b");
+  check("close-others excludes the target", ids(closeTargets(docs, docs[0], "close-others")) === "c,d",
+    ids(closeTargets(docs, docs[0], "close-others")));
+  check("close-others skips pinned", !closeTargets(docs, docs[0], "close-others").includes(docs[1]));
+  check("close-others on a pinned target keeps it out anyway",
+    ids(closeTargets(docs, docs[1], "close-others")) === "a,c,d", ids(closeTargets(docs, docs[1], "close-others")));
+  check("close-right returns only what is after the target", ids(closeTargets(docs, docs[0], "close-right")) === "c,d",
+    ids(closeTargets(docs, docs[0], "close-right")));
+  check("close-right on the last tab returns nothing", closeTargets(docs, docs[3], "close-right").length === 0);
+  check("close-all skips pinned", ids(closeTargets(docs, docs[0], "close-all")) === "a,c,d",
+    ids(closeTargets(docs, docs[0], "close-all")));
+  check("close-all with one tab returns it", ids(closeTargets([docs[0]], docs[0], "close-all")) === "a");
+  check("a bulk close keeps strip order", ids(closeTargets(docs, docs[0], "close-all")) === "a,c,d");
+  check("an unknown action closes nothing", closeTargets(docs, docs[0], "nonsense").length === 0);
+  check("a missing target closes nothing", closeTargets(docs, null, "close-others").length === 0);
+}
+
+// ── 11. Pinning moves a tab to the left and back (spec 0042) ─────────────────────────────
+{
+  const docs = [
+    { id: "a", rel: "a", pinned: false, seq: 1 },
+    { id: "b", rel: "b", pinned: false, seq: 2 },
+    { id: "c", rel: "c", pinned: false, seq: 3 },
+  ];
+  const ids = (list) => list.map((d) => d.id).join(",");
+  docs[2].pinned = true;
+  check("a pinned tab moves to the left", ids(pinOrder(docs)) === "c,a,b", ids(pinOrder(docs)));
+  docs[2].pinned = false;
+  check("unpinning puts it back by open order", ids(pinOrder(docs)) === "a,b,c", ids(pinOrder(docs)));
+  docs[1].pinned = true; docs[2].pinned = true;
+  check("two pinned tabs keep their relative order", ids(pinOrder(docs)) === "b,c,a", ids(pinOrder(docs)));
+  check("pinning does not mutate the array", ids(docs) === "a,b,c", ids(docs));
+  check("an empty strip is fine", pinOrder([]).length === 0);
+}
+
+// ── 12. Shortest distinguishing label (spec 0042) ────────────────────────────────────────
+// Two tabs that both read "index.ts" say nothing about which is which.
+{
+  const labels = (docs) => {
+    const m = tabLabels(docs);
+    return docs.map((d) => `${d.rel}=${m.get(d.id)}`).join(" ");
+  };
+  const d = (rel, on = null) => ({ id: `${on}:${rel}`, rel, on });
+
+  check("a lone file keeps its bare name", labels([d("src/a.ts")]) === "src/a.ts=a.ts", labels([d("src/a.ts")]));
+  check("two different names are unchanged",
+    labels([d("src/a.ts"), d("src/b.ts")]) === "src/a.ts=a.ts src/b.ts=b.ts", labels([d("src/a.ts"), d("src/b.ts")]));
+  check("same base name in two folders gets the parent",
+    labels([d("src/index.ts"), d("lib/index.ts")]) === "src/index.ts=src/index.ts lib/index.ts=lib/index.ts",
+    labels([d("src/index.ts"), d("lib/index.ts")]));
+  check("three levels: the shortest unique suffix wins",
+    labels([d("a/x/i.ts"), d("b/x/i.ts"), d("c/i.ts")]) === "a/x/i.ts=a/x/i.ts b/x/i.ts=b/x/i.ts c/i.ts=c/i.ts",
+    labels([d("a/x/i.ts"), d("b/x/i.ts"), d("c/i.ts")]));
+  check("only the colliding group is touched",
+    labels([d("src/index.ts"), d("lib/index.ts"), d("readme.md")]).endsWith("readme.md=readme.md"),
+    labels([d("src/index.ts"), d("lib/index.ts"), d("readme.md")]));
+  check("the same path on two machines gets the machine",
+    labels([d("src/a.ts", "laptop"), d("src/a.ts", "desk")]).includes("laptop: a.ts") &&
+    labels([d("src/a.ts", "laptop"), d("src/a.ts", "desk")]).includes("desk: a.ts"),
+    labels([d("src/a.ts", "laptop"), d("src/a.ts", "desk")]));
+  check("the same path with no machine says so",
+    labels([d("src/a.ts"), d("src/a.ts")]).includes("this computer: a.ts"), labels([d("src/a.ts"), d("src/a.ts")]));
+  check("an empty strip is fine", tabLabels([]).size === 0);
+}
+
+// ── 13. A temporary tab's life (spec 0042) ───────────────────────────────────────────────
+// `activate` used to clear the flag, which made every click on a preview tab permanent — the
+// opposite of what a preview is.
+{
+  const v = view(["a", "b"], "a");
+  v.docs[0].temporary = true;
+  v.activate(v.docs[1].id, cx);
+  check("switching away does not clear the flag", v.docs[0].temporary === true);
+  v.activate(v.docs[0].id, cx);
+  check("switching back does not clear it either", v.docs[0].temporary === true);
+}
+
+// ── 14. A run of closes asks one tab at a time (spec 0042) ───────────────────────────────
+// A `for` loop over the targets would open every dialog at once. This is the state machine:
+// clean tabs go in one pass, dirty ones are asked about one per frame.
+{
+  // A view whose dialogs are recorded instead of opened, and whose save is instant.
+  const runner = (specs, activeRel = null) => {
+    const docs = specs.map(([rel, dirty], i) => ({
+      id: FileTree.idOf(null, rel), rel, dirty, seq: i + 1, pinned: false, temporary: false,
+      base: dirty ? "old" : "", code: { value: () => "new", release() {} },
+    }));
+    const v = Object.create(FileTree.prototype);
+    Object.assign(v, {
+      docs, active: activeRel ? FileTree.idOf(null, activeRel) : docs[0].id,
+      draftAt: null, draftSeq: 0, closing: null, warned: false,
+      find: { matches: [], at: -1, error: null, count: 0 }, findOpen: false,
+      asked: [], saved: [], dropped: [],
+      flushDraft() {},
+      afterClose() { FileTree.prototype.afterClose.call(this); },
+      saveTab(d, _cx, after) { this.saved.push(d.rel); d.dirty = false; after?.(); },
+      closeDoc(d, discard) { this.dropped.push(`${d.rel}${discard ? "!" : ""}`); FileTree.prototype.closeDoc.call(this, d, discard); },
+    });
+    return v;
+  };
+  const cx = { notify() {}, spawn() {}, timer: { after() {} } };
+  // The dialog is `openOverlay`, which the sandbox does not have; intercept by shadowing it
+  // is not possible from here, so the run is driven by reading `closing.asked` instead.
+  const askedFor = (v) => (v.closing ? v.closing.files[0]?.rel ?? null : null);
+
+  // Every tab clean: one pass, no dialog.
+  {
+    const v = runner([["a", false], ["b", false], ["c", false]], "b");
+    v.beginClose(v.docs.slice(), cx);
+    check("clean run closes them all", v.docs.length === 0, `docs=${v.docs.length}`);
+    check("clean run never asks", v.closing === null);
+    check("clean run leaves no active id", v.active === null);
+  }
+  // One dirty tab among clean ones: the clean ones go, the dirty one is asked about.
+  {
+    const v = runner([["a", false], ["b", true], ["c", false]], "a");
+    v.beginClose(v.docs.slice(), cx);
+    check("the clean ones are gone before the question", v.docs.map((d) => d.rel).join(",") === "b", v.docs.map((d) => d.rel).join(","));
+    check("the dirty one is the one asked about", askedFor(v) === "b", String(askedFor(v)));
+    check("the run is still open", v.closing !== null);
+  }
+  // Discard the asked tab: the run carries on and finishes.
+  {
+    const v = runner([["a", true], ["b", true]], "a");
+    v.beginClose(v.docs.slice(), cx);
+    const first = v.closing.files[0];
+    v.takeAnswer({ kind: "guard", tab: first.id, answer: "discard" }, cx);
+    check("discarding drops that tab", !v.docs.includes(first));
+    check("discarding asks about the next", askedFor(v) === "b", String(askedFor(v)));
+    const second = v.closing.files[0];
+    v.takeAnswer({ kind: "guard", tab: second.id, answer: "discard" }, cx);
+    check("the run ends empty", v.docs.length === 0, `docs=${v.docs.length}`);
+    check("the run is closed", v.closing === null);
+  }
+  // Cancel stops the rest: the tab being asked about stays, and so does the one after it.
+  {
+    const v = runner([["a", true], ["b", true], ["c", true]], "a");
+    v.beginClose(v.docs.slice(), cx);
+    const first = v.closing.files[0];
+    v.takeAnswer({ kind: "guard", tab: first.id, answer: "cancel" }, cx);
+    check("cancel closes nothing", v.docs.length === 3, `docs=${v.docs.length}`);
+    check("cancel ends the run", v.closing === null);
+  }
+  // Save, then carry on: the save callback is what advances the run.
+  {
+    const v = runner([["a", true], ["b", true]], "a");
+    v.beginClose(v.docs.slice(), cx);
+    const first = v.closing.files[0];
+    v.takeAnswer({ kind: "guard", tab: first.id, answer: "save" }, cx);
+    check("save saved the asked tab", v.saved.join(",") === "a", v.saved.join(","));
+    check("save advanced to the next", askedFor(v) === "b", String(askedFor(v)));
+  }
+  // Closing a background tab that is dirty must ask, not silently drop it.
+  {
+    const v = runner([["a", false], ["b", true]], "a");
+    v.closeTab(v.docs[1].id, cx);
+    check("a dirty background tab is asked about", v.closing !== null && askedFor(v) === "b", String(askedFor(v)));
+    check("its sibling is untouched", v.docs.map((d) => d.rel).join(",") === "a,b", v.docs.map((d) => d.rel).join(","));
+  }
+  // The dialog names the tab it is about, or the answer cannot be matched to a document.
+  {
+    const v = runner([["a", true], ["b", true]], "a");
+    sandbox.__overlays.length = 0;
+    v.beginClose(v.docs.slice(), cx);
+    const ask = sandbox.__overlays.at(-1)?.props?.ask;
+    check("the guard dialog carries the tab id", ask?.tab === v.docs[0].id, String(ask?.tab));
+    check("the guard dialog says how many are queued", /2 unsaved tabs/.test(ask?.detail ?? ""), String(ask?.detail));
+  }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

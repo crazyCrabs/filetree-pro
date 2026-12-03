@@ -452,6 +452,24 @@ its own `config.json`. No network.
 
 ## Watch out
 
+- **A run of closes is a state machine, not a loop.** The close guard is answered through
+  `shared(NAME.answer)` on a **later frame**, so a `for` loop over the tabs would open every
+  dialog at once. `beginClose` / `advanceClose` close every clean tab in one pass, then ask
+  about one dirty tab per frame, re-entering from `takeAnswer`. `Cancel` drops the rest of the
+  run — a sweep that kept going after a Cancel would close the files the person just refused.
+- **A scroll container clips its own siblings.** `overflow_x_scroll` on the row that also
+  held the `‹` `›` arrows scrolled the arrows away, so the only control that could reach a
+  clipped tab was clipped itself. The strip is two rows: tabs scroll inside, arrows outside.
+  Measured on the real panel: 8 tabs, content 718.67 px, viewport 344 px.
+- **Opening a tab does not go through `activate()`.** `show()` assigns `this.active`
+  directly, so anything `activate` does about the *strip* (revealing the new tab) has to be
+  done in `show()` too. A new eighth tab opened off-screen until this was fixed.
+- **`() => for (...)` is not an expression.** A probe that generates `go(n, () => <step>)`
+  produces invalid JavaScript for a `for` statement, and the whole module fails to load with
+  `unexpected token in expression: 'for'`. Wrap the body in a block: `() => { ... }`. The
+  symptom is a panel that renders the *previous* version with no errors of its own.
+- **`cx.timer.every(1000, …)` means a probe threshold above 1000 never comes due.** `tick`
+  runs once a second, so `now - last > 1500` is false on every call. Use 900 or less.
 - **A `\t` is about 2.4 columns wide and a mod cannot change that.** `EditorState.new` takes
   `tab_size` and `hard_tabs`, and both are honoured — for what `Tab` inserts and for where
   the indent guides sit. The *drawn width* of a tab character is Herdr's text renderer's,
