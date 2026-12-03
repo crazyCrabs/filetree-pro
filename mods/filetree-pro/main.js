@@ -6007,23 +6007,23 @@ export default class FileTree extends View {
       // Pinning is working on a tab, so a preview stops being a preview (spec 0028).
       d.temporary = false;
       // **Reordered in place, not replaced** (spec 0048). `pinOrder` answers a new array, and
-      // swapping `docs` for it mid-render left the strip's elements in a different order than
-      // the one the layout had already walked — the panel then failed with "This view could
-      // not be re-rendered". `splice(...docs)` keeps the same array, which is also what spec
-      // 0035 requires of the global that carries the documents to the next mount.
+      // swapping `docs` for it left the strip's elements in a different order than the one the
+      // layout had already walked. `splice(...docs)` keeps the same array, which is also what
+      // spec 0035 requires of the global that carries the documents to the next mount.
       this.docs.splice(0, this.docs.length, ...pinOrder(this.docs));
       this.tabScrollTo = d.id;
-      cx.notify();
+      // **No `notify()` here.** This runs from `render`, and `cx.notify()` is refused during
+      // the render phase — that is the throw the panel reported as "This view could not be
+      // re-rendered" (spec 0049). The splice above already changed the array this frame is
+      // drawing from, so the strip is correct without asking for another frame.
       return;
     }
     const targets = closeTargets(this.docs, d, req.action);
     // Deferred, because this runs **during `render`**: the frame has already walked `docs`
     // and is about to draw the strip and the editor, and `closeDoc` releases the editor state
-    // the frame is still holding. Doing that in place is what made "Close Others" and "Close
-    // to the Right" fail with "This view could not be re-rendered" (spec 0049). The spawn
-    // runs after the frame, and takes **its own** `cx` — the render's is dead by then.
+    // the frame is still holding. The spawn runs after the frame, and takes **its own** `cx` —
+    // the render's is dead by then, and a `notify()` from it would be refused anyway.
     if (targets.length) { cx.spawn(async (acx) => { this.beginClose(targets, acx); }); return; }
-    cx.notify();
   }
 
   renderConfirm(cx) {

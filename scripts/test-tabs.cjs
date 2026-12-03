@@ -532,10 +532,23 @@ const check = (name, cond, extra) => {
 
   // Pin reorders **the same array**. A new one leaves the frame drawing a list it no longer
   // owns, and leaves `globalThis.__filetreeDocs` pointing at the old one (spec 0035).
+  //
+  // The context here refuses `notify()`, which is what the host does during `render`. That is
+  // the whole bug spec 0049 is about: `tabAction` runs from `render`, so a `notify()` in it
+  // throws `cx.notify() is not allowed during the render phase`, and the panel reports it as
+  // "This view could not be re-rendered". The mock has to be as strict as the host or these
+  // tests pass while the panel is broken — which is exactly what happened once.
+  const renderCx = {
+    notify() { throw new Error("cx.notify() is not allowed during the `render` phase"); },
+    spawn(fn) { spawns.push(fn); },
+  };
   {
     const v = view(["a", "b", "c"], "b");
     const same = v.docs;
-    v.tabAction({ tab: FileTree.idOf(null, "c"), action: "toggle-pin" }, menuCx);
+    let threw = null;
+    try { v.tabAction({ tab: FileTree.idOf(null, "c"), action: "toggle-pin" }, renderCx); }
+    catch (e) { threw = e; }
+    check("pin does not notify during render", threw === null, threw ? String(threw.message) : "");
     check("pin reorders in place", v.docs === same, v.docs === same ? "" : "array was replaced");
     check("pin puts the pinned tab first", v.docs.map((d) => d.rel).join(",") === "c,a,b",
       v.docs.map((d) => d.rel).join(","));
@@ -549,7 +562,10 @@ const check = (name, cond, extra) => {
     v.docs[0].pinned = true;
     v.docs.splice(0, v.docs.length, ...pinOrder(v.docs));
     const same = v.docs;
-    v.tabAction({ tab: FileTree.idOf(null, "a"), action: "toggle-pin" }, menuCx);
+    let threw = null;
+    try { v.tabAction({ tab: FileTree.idOf(null, "a"), action: "toggle-pin" }, renderCx); }
+    catch (e) { threw = e; }
+    check("unpin does not notify during render", threw === null, threw ? String(threw.message) : "");
     check("unpin reorders in place", v.docs === same);
     check("unpin clears the mark", v.docs.find((d) => d.rel === "a").pinned === false);
   }
@@ -557,7 +573,7 @@ const check = (name, cond, extra) => {
   // A bulk close is **deferred**: nothing is released while the frame is still drawing.
   {
     const v = view(["a", "b", "c"], "a");
-    v.tabAction({ tab: FileTree.idOf(null, "a"), action: "close-right" }, menuCx);
+    v.tabAction({ tab: FileTree.idOf(null, "a"), action: "close-right" }, renderCx);
     check("a close from the menu is deferred to a task", spawns.length === 1, String(spawns.length));
     check("nothing is released during the frame", v.released.length === 0, v.released.join(","));
     check("nothing is closed during the frame", v.docs.length === 3, String(v.docs.length));
@@ -566,7 +582,7 @@ const check = (name, cond, extra) => {
   // And when the task runs, the tabs on the right really go.
   {
     const v = view(["a", "b", "c"], "a");
-    v.tabAction({ tab: FileTree.idOf(null, "a"), action: "close-right" }, menuCx);
+    v.tabAction({ tab: FileTree.idOf(null, "a"), action: "close-right" }, renderCx);
     for (const fn of spawns.splice(0)) fn(menuCx);
     check("the deferred close closes the right-hand tabs", v.docs.map((d) => d.rel).join(",") === "a",
       v.docs.map((d) => d.rel).join(","));
@@ -577,7 +593,7 @@ const check = (name, cond, extra) => {
   {
     const v = view(["a", "b", "c"], "a");
     v.docs[2].pinned = true;
-    v.tabAction({ tab: FileTree.idOf(null, "a"), action: "close-right" }, menuCx);
+    v.tabAction({ tab: FileTree.idOf(null, "a"), action: "close-right" }, renderCx);
     for (const fn of spawns.splice(0)) fn(menuCx);
     check("a deferred close still keeps a pinned tab", v.docs.map((d) => d.rel).join(",") === "a,c",
       v.docs.map((d) => d.rel).join(","));
