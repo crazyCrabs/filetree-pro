@@ -35,6 +35,10 @@ const BAR = 8;
 const MARK_AFTER = 200, HEAD_EVERY = 2000;
 // Its height, and the two arrow buttons' width.
 const CHANGE_H = 20, CHANGE_ARROW = 16;
+// The space between tabs, matching the strip row's `gap(2)` (spec 0048). `tabSlot` needs it
+// because it walks the widths it is given, and the gaps between them are part of where a
+// midpoint is.
+const TAB_GAP = 2;
 const PER_FOLDER = 2000;
 const FIND_LIMIT = 200;
 const FLASH_MS = 2700, TINT_MS = 45000, RUNNING_MS = 600000, CHIP_MS = 45000;
@@ -710,6 +714,30 @@ function closeTargets(docs, target, action) {
 function pinOrder(docs) {
   return docs.slice().sort((a, b) =>
     (Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))) || ((a.seq ?? 0) - (b.seq ?? 0)));
+}
+
+// Where a dragged tab lands (spec 0048). `widths` is every tab's width in strip order,
+// `from` the dragged one's index, and `at` the pointer in the strip's content coordinates.
+// The answer is the number of tabs whose **midpoint** is left of the pointer, not counting
+// the dragged one — which is also the index to insert at, for a move left or right alike.
+//
+// A press answers `from` with no threshold: the pointer is inside the tab, so every tab
+// before it has its midpoint left of the pointer and every tab after has it right. That is
+// why a click cannot reorder, and why no "did it move 3px" flag is needed on top.
+//
+// `lo`/`hi` are the slots the drag may land in. Pinned tabs are first and a drag does not
+// pin, so an unpinned tab is stopped at the boundary (spec 0048).
+function tabSlot(widths, from, at, gap, lo, hi) {
+  const n = widths.length;
+  if (!n) return from;
+  let x = 0, count = 0;
+  for (let i = 0; i < n; i++) {
+    // An unmeasured tab is `0` wide, which still answers a slot: refusing to move because a
+    // measurement has not arrived yet would make the first drag of a session dead.
+    if (i !== from && x + (widths[i] ?? 0) / 2 < at) count++;
+    x += (widths[i] ?? 0) + gap;
+  }
+  return Math.max(lo, Math.min(hi, count));
 }
 
 // The shortest label that tells two open files apart (spec 0042), taken from
@@ -1903,6 +1931,16 @@ export default class FileTree extends View {
     // strip is a scrolling row of children, not a virtual list: `scroll_to_item(index)`
     // reveals the nth direct child, which is exactly one tab.
     this.tabX = ScrollHandle.new();
+    // Each tab's width, measured by its own `on_size_change` (spec 0048). A drag needs them
+    // to know where a midpoint is, and `on_size_change` is the only way to learn a layout
+    // size — `e.bounds` is in window px and would still need the strip's own offset.
+    this.tabW = new Map();
+    // The tab being dragged: `{ id, from, grab, x }`, or null. `grab` is how far into the tab
+    // the press landed, `x` the pointer in window px at the press.
+    this.tabDrag = null;
+    // Set when a drag actually reordered, so the click that follows it does not also activate
+    // whatever tab the pointer happened to end up over (spec 0048).
+    this.tabDragged = false;
     // The tab that must be brought into view on the next render, or null. Set by anything
     // that changes `active` from off-screen — the arrows, a new tab, `Ctrl+W`.
     this.tabScrollTo = null;
@@ -2096,6 +2134,9 @@ export default class FileTree extends View {
       // left the global pointing at the old array while the panel used the new one, and the
       // next mount then restored documents this mount had already closed.
       this.docs.length = 0; this.active = null;
+      // The widths belong to the tabs that just closed; a new folder's tabs start unmeasured
+      // and the drag refuses to guess (spec 0048).
+      this.tabW.clear(); this.tabDrag = null;
       this.afterClose();
     }
     if (this.ctx?.root) this.saved.set(this.ctx.key, { folders: this.folders, cursor: this.cursor });
@@ -5862,11 +5903,34 @@ export default class FileTree extends View {
             .when(on, (el) => el.bg(t.selected).text_color(t.foreground))
             .when(!on, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
             .tooltip(`${d.pinned ? "Pinned · " : ""}${d.temporary ? "Preview · " : ""}${d.rel}`)
-            .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); })
+            // Its width, for the drag to know where the midpoints are (spec 0048). No notify:
+            // a measurement is not a change, and notifying here would re-render on every
+            // layout pass.
+            .on_size_change((size) => { this.tabW.set(d.id, size.width / (settings().zoom ?? 1)); })
+            .on_mouse_down("left", (e, cx) => {
+              cx.stop_propagation();
+              // A drag starts here and may never move; the reorder is decided by `tabSlot`
+              // from the pointer's position, so recording the press costs nothing and a
+              // plain click still falls through to `on_click` below.
+              //
+              // `tabDragged` is cleared on every press: it says "the previous gesture moved
+              // a tab", and the click that may follow a drag must not also activate
+              // whatever ended up under the pointer.
+              this.tabDragged = false;
+              this.tabDrag = {
+                id: d.id,
+                from: this.docs.findIndex((x) => x.id === d.id),
+                grab: (e.local_position?.x ?? 0) / (settings().zoom ?? 1),
+                x: e.position.x,
+              };
+            })
             // The click, not the press: the press only keeps the event away from the panel,
             // and `click_count` is what tells a second click on an open tab from the first.
             .on_click((e, cx) => {
               cx.stop_propagation();
+              // A drag reordered the strip, so the pointer is now over a tab it did not press.
+              // Activating that one would look like the drag opened a different file.
+              if (this.tabDragged) { this.tabDragged = false; return; }
               // A double-click keeps the tab, which is the other half of the single-click
               // rule: looking at a file and keeping it are the same gesture on the tab
               // (spec 0042).
@@ -6277,11 +6341,11 @@ export default class FileTree extends View {
       // The diff's drag lives here, not on the bar: `on_mouse_move` is delivered only while
       // its own element is hovered, so a bar-mounted handler stops the moment the pointer
       // reaches the diff below it. The root hears every move in the panel.
-      .on_mouse_move((e, cx) => { this.moveDiffDrag(e, cx); this.movePaneDrag(e, cx); this.moveTreeDrag(e, cx); })
-      .on_mouse_up("left", (_e, cx) => { this.endDiffDrag(cx); this.endPaneDrag(cx); this.endTreeDrag(cx); })
+      .on_mouse_move((e, cx) => { this.moveDiffDrag(e, cx); this.movePaneDrag(e, cx); this.moveTreeDrag(e, cx); this.moveTabDrag(e, cx); })
+      .on_mouse_up("left", (_e, cx) => { this.endDiffDrag(cx); this.endPaneDrag(cx); this.endTreeDrag(cx); this.endTabDrag(cx); })
       // A pointer that leaves the panel mid-drag ends it, so the height does not keep
       // following once the button is released outside.
-      .on_hover((hovered, cx) => { if (!hovered) { this.endDiffDrag(cx); this.endPaneDrag(cx); this.endTreeDrag(cx); } })
+      .on_hover((hovered, cx) => { if (!hovered) { this.endDiffDrag(cx); this.endPaneDrag(cx); this.endTreeDrag(cx); this.endTabDrag(cx); } })
       // Layout sizes are window px; `height` is compared against the heights `h()` takes,
       // so it is divided by the zoom. Width stays as reported — spec 0031 divides it by the
       // zoom where it compares it to `SPLIT_MIN`, because a threshold chosen as logical px
@@ -6497,6 +6561,52 @@ export default class FileTree extends View {
   endTreeDrag(cx) {
     if (!this.treeDrag) return;
     this.treeDrag = null; cx.notify();
+  }
+
+  // Dragging a tab to a new slot (spec 0048). There is no `transform` on an element, so the
+  // tab cannot follow the pointer; what moves is the **order**, redrawn as the pointer crosses
+  // a neighbour's midpoint. The order on screen is therefore the real one at every moment,
+  // and releasing has nothing left to do.
+  //
+  // The pointer's place in the strip is derived, never measured: the press gives the tab's
+  // slot and how far into it the pointer went, and the movement from there is the drag. That
+  // makes the strip's own scroll offset cancel out — a drag in a scrolled strip behaves the
+  // same as one at the start.
+  moveTabDrag(e, cx) {
+    const d = this.tabDrag;
+    if (!d) return;
+    // A release outside the window never sends `on_mouse_up`, so the button going away ends
+    // the drag. Same guard as the tree, pane and diff drags.
+    if (e.pressed_button === undefined) { this.tabDrag = null; cx.notify(); return; }
+    const z = settings().zoom ?? 1;
+    const from = this.docs.findIndex((x) => x.id === d.id);
+    if (from < 0) { this.tabDrag = null; return; }
+    const widths = this.docs.map((x) => this.tabW.get(x.id) ?? 0);
+    // The dragged tab's left edge, from the widths before it — which is why no element
+    // position is needed.
+    let left = 0;
+    for (let i = 0; i < from; i++) left += widths[i] + TAB_GAP;
+    const at = left + d.grab + (e.position.x - d.x) / z;
+    // Pinned tabs are the first `pinnedCount` slots and a drag never pins, so a tab stays in
+    // its own group (spec 0048). An unpinned tab cannot pass them; a pinned one cannot leave.
+    const pinnedCount = this.docs.filter((x) => x.pinned).length;
+    const lo = this.docs[from].pinned ? 0 : pinnedCount;
+    const hi = this.docs[from].pinned ? Math.max(0, pinnedCount - 1) : this.docs.length - 1;
+    const to = tabSlot(widths, from, at, TAB_GAP, lo, hi);
+    if (to === from) return;
+    // In place, for the reason spec 0035 gives: `globalThis.__filetreeDocs` holds this array.
+    const [moved] = this.docs.splice(from, 1);
+    this.docs.splice(to, 0, moved);
+    // `pinOrder` sorts by `seq`, so a drag that left `seq` alone would be undone by the next
+    // pin toggle. After a drag, `seq` is the strip order — which is what a pin should keep.
+    this.docs.forEach((x, i) => { x.seq = i; });
+    this.tabDragged = true;
+    cx.notify();
+  }
+
+  endTabDrag(cx) {
+    if (!this.tabDrag) return;
+    this.tabDrag = null; cx.notify();
   }
 
   // The diff, with a height the person can drag. `this.diffH` is 0 until they do, and

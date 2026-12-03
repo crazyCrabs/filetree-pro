@@ -11,7 +11,7 @@ const vm = require("node:vm");
 const source = fs.readFileSync("mods/filetree-pro/main.js", "utf8")
   .replace(/^import .*$/gm, "")
   .replace("export default class FileTree", "class FileTree")
-  + "\nglobalThis.__tabTests = { FileTree, closeTargets, tabLabels, pinOrder };\n";
+  + "\nglobalThis.__tabTests = { FileTree, closeTargets, tabLabels, pinOrder, tabSlot };\n";
 
 const sandbox = { View: class View {} };
 // `buildEditor` (spec 0041) needs the three host pieces it reads. They are recorded rather
@@ -28,7 +28,7 @@ sandbox.__overlays = [];
 sandbox.openOverlay = (spec) => { sandbox.__overlays.push(spec); };
 sandbox.closeOverlay = () => {};
 vm.runInNewContext(source, sandbox, { filename: "main.js" });
-const { FileTree, closeTargets, tabLabels, pinOrder } = sandbox.__tabTests;
+const { FileTree, closeTargets, tabLabels, pinOrder, tabSlot } = sandbox.__tabTests;
 
 // A view with the strip and the two accessors the close path reads. `FileTree.prototype`
 // supplies `closeDoc`, `closePreview` and `closeTab` themselves.
@@ -455,6 +455,68 @@ const check = (name, cond, extra) => {
     const ask = sandbox.__overlays.at(-1)?.props?.ask;
     check("the guard dialog carries the tab id", ask?.tab === v.docs[0].id, String(ask?.tab));
     check("the guard dialog says how many are queued", /2 unsaved tabs/.test(ask?.detail ?? ""), String(ask?.detail));
+  }
+}
+
+// ── dragging a tab to a new slot (spec 0048) ───────────────────────────────────────────
+// The rule is "how many tabs have their midpoint left of the pointer", and these tests are
+// about the two things that must hold for it to be usable: a press never reorders, and a
+// move lands where the pointer crossed a midpoint.
+{
+  const G = 2;
+  // Three 50px tabs at 0, 52, 104. Midpoints at 25, 77, 129.
+  const w = [50, 50, 50];
+  const all = (from) => [0, w.length - 1];
+
+  // A press is inside the tab, so the answer is the tab's own index — for every position.
+  check("a press on the first tab keeps it first", tabSlot(w, 0, 10, G, ...all(0)) === 0);
+  check("a press on a middle tab keeps its index", tabSlot(w, 1, 60, G, ...all(1)) === 1);
+  check("a press on the last tab keeps it last", tabSlot(w, 2, 110, G, ...all(2)) === 2);
+  check("a press at a tab's right edge keeps its index", tabSlot(w, 1, 100, G, ...all(1)) === 1,
+    String(tabSlot(w, 1, 100, G, ...all(1))));
+
+  // Moving right: past the next tab's midpoint (77) the dragged tab takes that slot.
+  check("past one midpoint to the right moves one", tabSlot(w, 0, 80, G, ...all(0)) === 1,
+    String(tabSlot(w, 0, 80, G, ...all(0))));
+  check("past two midpoints to the right moves two", tabSlot(w, 0, 140, G, ...all(0)) === 2,
+    String(tabSlot(w, 0, 140, G, ...all(0))));
+
+  // Moving left: the same rule from the other side. Tab 0's midpoint is 25, so the pointer
+  // has to be past it for tab 0 to end up in front of the dragged one.
+  check("past one midpoint to the left moves one", tabSlot(w, 2, 40, G, ...all(2)) === 1,
+    String(tabSlot(w, 2, 40, G, ...all(2))));
+  check("left of every midpoint moves to the front", tabSlot(w, 2, 20, G, ...all(2)) === 0,
+    String(tabSlot(w, 2, 20, G, ...all(2))));
+  check("past two midpoints to the left moves two", tabSlot(w, 2, 0, G, ...all(2)) === 0,
+    String(tabSlot(w, 2, 0, G, ...all(2))));
+
+  // Off the ends, the index clamps rather than going negative or past the last slot.
+  check("dragging far left clamps to 0", tabSlot(w, 1, -500, G, ...all(1)) === 0);
+  check("dragging far right clamps to the last slot", tabSlot(w, 1, 5000, G, ...all(1)) === 2);
+
+  // Uneven widths: the midpoints are not evenly spaced, so this is not the same as counting
+  // tabs. 100px, 20px, 100px at 0, 102, 124 — midpoints 50, 112, 174.
+  {
+    const u = [100, 20, 100];
+    check("a narrow tab's midpoint is where its own width puts it", tabSlot(u, 0, 60, G, ...all(0)) === 0,
+      String(tabSlot(u, 0, 60, G, ...all(0))));
+    check("past a narrow tab's midpoint moves one", tabSlot(u, 0, 120, G, ...all(0)) === 1,
+      String(tabSlot(u, 0, 120, G, ...all(0))));
+  }
+
+  // The group boundary: a drag stops at the pinned edge instead of crossing it.
+  check("an unpinned tab cannot pass the pinned ones", tabSlot(w, 2, 0, G, 1, 2) === 1,
+    String(tabSlot(w, 2, 0, G, 1, 2)));
+  check("a pinned tab cannot leave the pinned run", tabSlot(w, 0, 5000, G, 0, 0) === 0,
+    String(tabSlot(w, 0, 5000, G, 0, 0)));
+
+  // Degenerate cases answer something usable instead of throwing.
+  check("one tab answers its own index", tabSlot([50], 0, 999, G, 0, 0) === 0);
+  check("no tabs answers the index given", tabSlot([], 0, 10, G, 0, 0) === 0);
+  // A tab not measured yet is 0 wide; the slot is still an index, not NaN.
+  {
+    const s = tabSlot([0, 0, 0], 0, 10, G, 0, 2);
+    check("unmeasured widths still answer an index", Number.isInteger(s) && s >= 0 && s <= 2, String(s));
   }
 }
 

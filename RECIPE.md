@@ -882,6 +882,17 @@ its own `config.json`. No network.
   `robocopy /MOVE` was measured to leave a folder's source behind while reporting success.
   Copying first and removing only after the copy reported OK cannot lose a file: a failed copy
   leaves the source exactly where it was.
+- **`herdr-app shot` writes a 2560×1528 PNG; `SetCursorPos` speaks 1706×1066.** The app is a
+  DPI-scaled window, so a screenshot coordinate has to be divided by about 1.5 before it is a
+  click coordinate — and `SetCursorPos` **silently clamps** to the smaller space rather than
+  failing, so a click at x=2100 lands at x=1706 and does nothing, with no error anywhere. This
+  cost three wrong clicks during spec 0048. Measure the space once
+  (`SetCursorPos(x, y)` then `GetCursorPos`) instead of assuming the screenshot is the screen.
+- **A `TEMP-TEST` probe that compares against a snapshot stops logging when the file is
+  deleted.** `writeTextFile(path, body, last)` skips a write whose text is unchanged, so a
+  probe whose body has not changed writes nothing — and one whose file was removed by hand
+  never recreates it, because it still remembers the old text. Write with `expected: null` and
+  no comparison while probing: a log that is skipped is a log that lies about being live.
 
 ## Done when
 
