@@ -404,6 +404,51 @@ function shortestUnique(rel, name, seen) {
   return rel;
 }
 
+// What to do about a document whose file changed on disk (spec 0043). Pure, so the decision
+// can be tested without a panel: `null` means nothing to do, `"reload"` means the editor can
+// simply take the new text, and `"changed"` means the person has to choose.
+//
+// The three skips are all "there is nothing to compare against":
+//   * a commit's version was read from git, and a working-tree write does not touch it;
+//   * `base === null` is a truncated read or a remote folder, where a save is refused anyway;
+//   * a document being written right now is about to set `base` to what the read would find.
+function noticeFor(doc, text) {
+  if (!doc || doc.fileRev !== null) return null;
+  if (doc.base === null) return null;
+  if (doc.saving) return null;
+  // The same text the panel already has: the usual case, because `save()` writes the file and
+  // the watch then reports it. Returning null here is what keeps a save from raising a notice
+  // about itself.
+  if (text === null || text === doc.base) return null;
+  return doc.dirty ? "changed" : "reload";
+}
+
+// The open documents a watch batch is about (spec 0043). `relTo` strips the `\\?\` prefix the
+// watch reports and folds Windows case **for the comparison it makes**, but it returns the
+// path in the spelling it was given — measured: `relTo("C:/proj", "C:/PROJ/A.TS")` answers
+// `"A.TS"`, while the document's `rel` is `"a.ts"`. So the match here folds too, or a path that
+// differs only in case would find nothing.
+//
+// Two kinds are left out, and for different reasons. A **commit's version** was read from git,
+// so a working-tree write does not touch it. A document with **no `base`** is a truncated read,
+// a folder on another machine, or one still being read — there is nothing to compare against,
+// and a save is refused anyway. An image is the exception to that second rule: it never had a
+// `base` because it never went through the text read, and re-staging it is the whole point.
+function docsInBatch(docs, root, paths) {
+  // Windows paths are case-insensitive and POSIX ones are not. Read from the root, the same way
+  // `relTo` decides, so the two agree about which file this is.
+  const win = /^[a-zA-Z]:[\\/]/.test(root);
+  const fold = (p) => (win ? p.toLowerCase() : p);
+  const rels = new Set();
+  for (const abs of paths) {
+    const rel = relTo(root, abs);
+    if (rel === null || rel === "" || rel === ".git" || rel.startsWith(".git/")) continue;
+    rels.add(fold(rel));
+  }
+  if (!rels.size) return [];
+  return docs.filter((d) => rels.has(fold(d.rel)) && d.fileRev === null && (Boolean(d.img) || d.base !== null));
+}
+
 const draftKey = (root, on, rel) => DRAFT + JSON.stringify([root, on ?? null, rel]);
 
 function draftRead(root, on, rel) {
@@ -1868,6 +1913,115 @@ export default class FileTree extends View {
     }
     if (structural && !this.query) this.index = null;
     this.refresh(cx, dirs);
+    // A file that is open here and changed on disk (spec 0043). The folder pass above keeps
+    // the tree right; this keeps the *editor* right, which it never did — an agent rewriting
+    // an open file left the panel showing the old text with no way to know.
+    this.reopenChanged(paths, cx);
+  }
+
+  // Re-reads the open documents a watch batch is about. Runs after the folder pass so the
+  // tree and the editor agree by the time the frame is drawn.
+  reopenChanged(paths, cx) {
+    const hits = docsInBatch(this.docs, this.root, paths);
+    if (!hits.length) return;
+    for (const doc of hits) {
+      const rel = doc.rel, ctx = this.ctx;
+      // An image is not text: its bytes are re-staged, and the staged name carries the mtime
+      // so `image()` draws a new texture (spec 0030, 0043).
+      if (doc.img) {
+        cx.spawn(async (cx) => {
+          try {
+            const staged = await this.stageImage(join(ctx.root, rel), rel, ctx);
+            if (!this.docs.includes(doc) || this.ctx !== ctx) return;
+            doc.img = staged;
+          } catch { /* still there but unreadable: the next batch tries again */ }
+          cx.notify();
+        });
+        continue;
+      }
+      const isMd = doc.md !== null;
+      cx.spawn(async (cx) => {
+        let text = null;
+        try {
+          text = await readTextFile(join(ctx.root, rel), { on: ctx.on });
+        } catch { return; }
+        // The document may have been closed, or the folder changed, while the read was in
+        // flight. `cx` after an await is the spawn's own; `this.ctx` is what says "same panel".
+        if (!this.docs.includes(doc) || this.ctx !== ctx) return;
+        if (text === null) {
+          // Deleted: say so and stop. A file that was removed should stay removed unless the
+          // person asks for it back.
+          if (doc.error === "This file is no longer on disk") return;
+          doc.notice = "gone";
+          doc.disk = null;
+          cx.notify();
+          return;
+        }
+        const verdict = noticeFor(doc, text);
+        if (verdict === "reload") this.takeDiskText(doc, text, isMd, cx);
+        else if (verdict === "changed") { doc.notice = "changed"; doc.disk = text; cx.notify(); }
+        // A document that was "gone" and is back is simply fine again.
+        else if (doc.notice === "gone") { doc.notice = null; cx.notify(); }
+      });
+    }
+  }
+
+  // Puts the disk's text into a document without losing more than it has to (spec 0043).
+  // A clean document has nothing unsaved, so its text is replaced outright and the caret is
+  // put back where it was, clamped to the new length. This is not `afterProgrammaticEdit`:
+  // that writes a draft, and a document that just took the disk's own content has nothing to
+  // draft.
+  takeDiskText(doc, text, isMd, cx) {
+    // The same rules `openDoc` applies, and for the same reasons: a truncated read and a
+    // folder on another machine cannot be written back, and `base === null` is how the rest
+    // of the panel spells that. A truncated read is also cut short here, or the editor would
+    // hold 2 MB of text the file's own read would have refused to show.
+    const truncated = text.length > 400000;
+    const value = truncated ? text.slice(0, 400000) + "\n… (file truncated)" : text;
+    doc.base = truncated || this.on ? null : text;
+    doc.dirty = false;
+    doc.notice = null;
+    doc.disk = null;
+    doc.error = null;
+    if (isMd) { doc.md = value; cx.notify(); return; }
+    if (!doc.code) { doc.text = value; cx.notify(); return; }
+    // The caret and the selection survive where they still fit. `set_value` raises no
+    // `change` event, so the bookkeeping above is the only record that this happened.
+    let range = null;
+    try { range = doc.code.selected_range(); } catch { range = null; }
+    doc.code.set_value(value);
+    doc.text = value;
+    if (range) {
+      const at = (n) => Math.max(0, Math.min(n, value.length));
+      try { doc.code.set_selected_range({ start: at(range.start), end: at(range.end) }); } catch {}
+    }
+    cx.notify();
+  }
+
+  // `Load the file`: the disk wins, and the draft goes with it so reopening does not
+  // resurrect it.
+  loadDiskText(doc, cx) {
+    if (!doc || doc.disk === null) return;
+    const text = doc.disk, isMd = doc.md !== null;
+    draftDrop(this.root, this.on, doc.rel);
+    this.takeDiskText(doc, text, isMd, cx);
+    cx.notify();
+  }
+
+  // `Keep my text`: the editor's text stays, and the disk's bytes become the new `base`, so
+  // the next save replaces what is there instead of being refused as stale. Without this the
+  // bar would be a dead end — the file could never be saved again.
+  keepMyText(doc, cx) {
+    if (!doc || doc.disk === null) return;
+    doc.base = doc.disk;
+    doc.notice = null;
+    doc.disk = null;
+    doc.dirty = doc.text !== doc.base;
+    // The draft belongs to the active document (`queueDraft` reads `this.file`), and this bar
+    // is only ever drawn for the active one — but the document is the source of truth, so the
+    // flag is set on it either way and the draft is written only when it is the one on screen.
+    if (this.active === doc.id) this.queueDraft(cx);
+    cx.notify();
   }
 
   toggle(path, cx) {
@@ -2816,6 +2970,11 @@ export default class FileTree extends View {
     const doc = {
       id, rel, fileRev: rev ? String(rev) : null, code: null, md: null, img: null, error: null,
       base: null, text: null, editor: 0, dirty: false, warned: false, pinned: false,
+      // A change on disk while this was open (spec 0043). `notice` is "changed" or "gone";
+      // `disk` is the text the disk had, kept so `Load the file` has something to load.
+      notice: null, disk: null,
+      // A write is in flight: the watch must not mistake the panel's own save for a change.
+      saving: false,
       // A temporary tab is only ever a single click's doing, and never on something that
       // cannot be re-read: a commit's version is asked for by sha and is not what the next
       // click in the tree would replace (spec 0042).
@@ -2944,7 +3103,14 @@ export default class FileTree extends View {
   // which is the part that would be work lost.
   rehydrate(cx) {
     for (const doc of this.docs) {
-      if (doc.img || doc.md !== null || doc.error) continue;
+      // An image, a rendered Markdown page, and a document that failed to open have no text
+      // editor to rebuild. **But a document whose file was deleted while it was open does
+      // have one** — it has an editor and text and only gained an error (spec 0043). Skipping
+      // it would leave `doc.code` pointing at a state the previous mount released, which is
+      // the crash spec 0040 exists to prevent. So the skip is narrowed to "nothing was ever
+      // read", which is the case it was written for.
+      const empty = !doc.code && typeof doc.text !== "string";
+      if (doc.img || doc.md !== null || (doc.error && empty)) continue;
       if (doc.editor === this.mountId) continue;
       doc.code = null;
       if (typeof doc.text === "string") { this.buildEditor(doc, doc.text); continue; }
@@ -3108,6 +3274,11 @@ export default class FileTree extends View {
     if (text === undefined) return;
     if (text === d.base) { notify({ title: "Nothing to save", body: d.rel, level: "info", timeout: 1500 }); after?.(); return; }
     const rel = d.rel, ctx = this.ctx, abs = join(ctx.root, rel), expected = d.base;
+    // A write in flight is not a disk change (spec 0043). The watch reports the panel's own
+    // save, and without this flag the re-read would find text that differs from `base` and
+    // raise a notice about the person's own work. A flag, not a time window: the write's own
+    // duration is the thing to test.
+    d.saving = true;
     cx.spawn(async (cx) => {
       try {
         await writeTextFile(abs, text, expected);
@@ -3126,6 +3297,10 @@ export default class FileTree extends View {
         after?.();
       } catch (e) {
         notify({ title: "Could not save", body: `${String(e?.message ?? e)} · ↺ reloads the file`, level: "error", timeout: 6000 });
+      } finally {
+        // Cleared even on a failed write: a document stuck `saving` would never notice a disk
+        // change again, which is worse than one spurious notice.
+        d.saving = false;
       }
       cx.notify();
     });
@@ -5001,6 +5176,32 @@ export default class FileTree extends View {
           .text_color(t.foreground).hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.replaceAll(cx); cx.stop_propagation(); }).child("All"))));
   }
 
+  // A line about the file on screen (spec 0043): it changed on disk, or it is gone. Sits in
+  // the same slot as the find bar, so it never covers the text and never moves it.
+  //
+  // A bar rather than a dialog: the text under it is unsaved work, and a modal box would
+  // interrupt typing — possibly in another tab — to say something the person can read when
+  // they get here.
+  noticeBar(t, R) {
+    const d = this.doc();
+    if (!d || !d.notice) return null;
+    const act = (id, label, primary, run) => h_flex().id(id).h(22).px(8).flex_none().items_center().rounded(5).border_1()
+      .border_color(primary ? t.ansi1 : t.input ?? t.border).bg(primary ? t.ansi1 : t.raised)
+      .text_color(primary ? t.background : t.foreground).text_size(11.5).cursor_pointer()
+      .hover((s) => s.opacity(0.88)).on_click((_e, cx) => { cx.stop_propagation(); run(cx); }).child(label);
+    if (d.notice === "gone") {
+      return h_flex().id("ft-notice").flex_none().h(30).px(8).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim)
+          .child("This file is no longer on disk. Saving writes it again."))
+        .child(act("ft-notice-ok", "OK", false, (cx) => { d.notice = null; cx.notify(); }));
+    }
+    return h_flex().id("ft-notice").flex_none().h(30).px(8).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground)
+        .child("This file changed on disk."))
+      .child(act("ft-notice-load", "Load the file", false, (cx) => this.loadDiskText(d, cx)))
+      .child(act("ft-notice-keep", "Keep my text", true, (cx) => this.keepMyText(d, cx)));
+  }
+
   // The strip above the file header (spec 0028): one tab per open file, drawn only when
   // there is more than one. The icon, the name, a dot when dirty, a pin when pinned, and a
   // `×` on the active tab. Names truncate in the middle, because a file's extension and the
@@ -5491,9 +5692,15 @@ export default class FileTree extends View {
     // file, so it has to be next to it: on `root` it sat above the tree, describing something
     // two rows below it, and in the wide layout it spanned the panel while the file it named
     // was in one column.
+    // Built once: `noticeBar` builds elements, and calling it twice would hand the layout two
+    // copies of the same bar.
+    const notice = this.noticeBar(t, R);
     const fileHalf = v_flex().flex_1().min_h(0).min_w(0)
       .when(Boolean(strip), (el) => el.child(strip))
       .when(this.findOpen, (el) => el.child(this.findBar(t, R)))
+      // Above the text, below the strip: it is about the file on screen, so it goes next to
+      // it, and it pushes the text down rather than covering a line (spec 0043).
+      .when(Boolean(notice), (el) => el.child(notice))
       // `text_size` as well as the state's `font_size`: the state decides the text, the
       // element decides the box it is laid out in, and `file-editor` sets both (spec 0041).
       .child(this.code ? Editor.new(this.code).font_family(settings().font_family).text_size(settings().font_size ?? 12).flex_1().min_h(0)

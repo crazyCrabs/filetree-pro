@@ -52,6 +52,7 @@ open at once — they read the same folder and the same repository.
 | Cut / copy / paste | — | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` on the system clipboard |
 | Markdown | rendered | rendered, **`Source`** button for its text |
 | Unsaved work | lost when the panel closes | **kept as a draft**, restored on reopen |
+| A file changed on disk | you find out on the next save | **noticed**: a clean file follows, a dirty one offers Load / Keep |
 | Images | "no text preview" | **drawn in the pane**, with size and path |
 | Find in a file | — | `Ctrl+F`, with case / whole word / regex, and replace |
 | Several files open | one at a time | **tabs**, with pinning, a `×` on each, and `Ctrl+W` |
@@ -131,6 +132,13 @@ only moves the cursor.
 The bulk closes act on the tab you right-clicked, not the one showing, and they skip pinned
 tabs — which is what pinning is for. Dirty tabs are asked about one at a time, and `Cancel`
 stops the rest of the run.
+
+**An open file follows the disk.** The panel watches the folder, so a file rewritten by an
+agent, a `git checkout` or another editor is noticed without polling. A file with **no unsaved
+changes** just updates. A file with unsaved changes gets a bar above the text — `Load the file`
+takes the disk's version, `Keep my text` keeps yours and makes the next save replace what is
+there instead of being refused. A file deleted underneath an open tab goes read-only and says
+so.
 
 **The tab strip belongs to the file half**, not to the panel: it is the first row above the
 editor, so it is always next to what it names. In the wide layout it sits inside the right
@@ -396,6 +404,10 @@ creates both directories and the file in one step.
 - **No tab reordering by drag.** Order is open order with pinned tabs first, which is
   predictable; drag reordering is a second interaction to maintain for little gain in a
   320px panel.
+- **A rename from a terminal is not followed.** `mv` reaches the panel as "the old path went
+  away", so an open tab says the file is no longer on disk instead of following it. The panel's
+  own rename dialog does re-key the tab. Following an external rename means guessing which new
+  path is the old one, and a wrong guess moves your editor to the wrong file.
 - **A pin survives `Close All`, not a restart.** The open documents live on `globalThis` and
   go with the process, so the strip starts empty every time. Persisting it means persisting
   paths and their order.

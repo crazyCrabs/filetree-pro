@@ -452,6 +452,25 @@ its own `config.json`. No network.
 
 ## Watch out
 
+- **`relTo` returns the path in the spelling it was given.** It folds Windows case for the
+  comparison it makes, but `relTo("C:/proj", "C:/PROJ/A.TS")` answers `"A.TS"` — measured, not
+  assumed. So anything matching a watch path against a stored `rel` has to fold too, and has to
+  decide **whether** to fold from the root the same way `relTo` does: folding a POSIX path would
+  merge `A.ts` with `a.ts`, which are two files there. `docsInBatch` does this; a naive
+  `rels.has(d.rel)` does not, and the failure is silent — the file simply never updates.
+- **A write in flight looks like a disk change.** `saveTab` writes asynchronously and the folder
+  watch reports the panel's own write. `doc.saving` is set around the write and cleared in a
+  `finally`; the document pass skips a document that has it. Do not replace the flag with a time
+  window — the write's own duration is the thing to test, and a window either misses a slow write
+  or hides a real change that arrived right after a fast one.
+- **`rehydrate` must not skip a document merely because it has an error.** A file deleted while
+  its tab was open has an error *and* an editor and text. Skipping it left `doc.code` pointing at
+  a state the previous mount released — the crash spec 0040 exists to prevent. The skip is for
+  "nothing was ever read".
+- **`set_value` raises no `change` event, and the re-read must not reuse
+  `afterProgrammaticEdit`.** That method writes a draft; a document that just took the disk's own
+  content has nothing to draft. `takeDiskText` sets `text`, `base` and `dirty` itself and leaves
+  the draft alone.
 - **A run of closes is a state machine, not a loop.** The close guard is answered through
   `shared(NAME.answer)` on a **later frame**, so a `for` loop over the tabs would open every
   dialog at once. `beginClose` / `advanceClose` close every clean tab in one pass, then ask
