@@ -1444,6 +1444,10 @@ export default class FileTree extends View {
     // back to `null` — which is what dropped an image opened during the start (spec 0035).
     if (!again) this.reset(null, null);
     else if (this.root) this.reset(this.root, this.on, true);
+    // A carried document's editor died with the mount that made it (spec 0040), so it is
+    // rebuilt here — in `init`, which is where `EditorState.new` belongs — rather than on a
+    // later frame: the very first `render` must not hand the host a released state.
+    if (again) this.rehydrate(cx);
     cx.spawn(async (cx) => {
       try {
         const text = await readTextFile(`${appHome()}/mods/${MOD}/config.json`);
@@ -2581,7 +2585,7 @@ export default class FileTree extends View {
     if (have) this.closeDoc(have, false);
     const doc = {
       id, rel, fileRev: rev ? String(rev) : null, code: null, md: null, img: null, error: null,
-      base: null, dirty: false, warned: false, pinned: false, temporary: false,
+      base: null, text: null, dirty: false, warned: false, pinned: false, temporary: false,
     };
     // A temporary tab is what a single click opens: at most one, so browsing the tree does
     // not leave forty tabs behind (spec 0028).
@@ -2614,6 +2618,66 @@ export default class FileTree extends View {
     if (d.temporary) d.temporary = false;
     if (this.findOpen) this.search(cx, false);
     cx.notify();
+  }
+
+  // Is this editor still usable? A re-mount releases the states the last mount created, and
+  // a released state throws on every read — including the one `Editor.new()` does before it
+  // draws. There is no `is_released()`, so the test is the read itself (spec 0040).
+  static alive(state) {
+    if (!state) return false;
+    try { state.value(); return true; } catch { return false; }
+  }
+
+  // Builds one document's editor from `text`, and remembers that text on the document so a
+  // later mount can rebuild it (spec 0040). `base` is the disk snapshot and cannot stand in
+  // for this: the whole point of a dirty document is that the two differ.
+  buildEditor(doc, text) {
+    const ext = doc.rel.includes(".") ? doc.rel.split(".").pop().toLowerCase() : "txt";
+    const t = theme();
+    doc.text = text;
+    doc.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: doc.base === null, value: text,
+      font_family: settings().font_family, font_size: 12,
+      syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
+    // Typing only edits once the editor has the keyboard (a click or Enter); until then the
+    // list's keys still work. `editing` keeps those keys out of the text.
+    doc.code.on("focus", (_e, cx) => { if (this.active !== doc.id) return; this.editing = true; this.flushDraft(); cx.notify(); });
+    doc.code.on("blur", (_e, cx) => { if (this.active !== doc.id) return; this.editing = false; this.flushDraft(); cx.notify(); });
+    doc.code.on("change", (_e, cx) => {
+      const text = doc.code.value();
+      // The mount that owns this state may be replaced at any time, and the state goes with
+      // it. Keeping the text here is what lets the next mount rebuild the editor with what
+      // was typed (spec 0040).
+      doc.text = text;
+      const dirty = text !== doc.base;
+      // An edit makes a tab permanent: a temporary tab is one being looked at, not one
+      // being worked in (spec 0028).
+      doc.temporary = false;
+      if (this.active === doc.id) this.queueDraft(cx);
+      if (dirty !== doc.dirty) { doc.dirty = dirty; if (this.active === doc.id) cx.notify(); }
+    });
+    return doc.code;
+  }
+
+  // A re-mount is a new `this` and a **new set of native states**: the host released the ones
+  // the last mount made (measured, spec 0040 — `carried=…:DEAD(this editor state has been
+  // released)`), so every carried document has to have its editor built again from the text
+  // it was holding. Skipping this is what made a tab click throw "this editor state has been
+  // released and can no longer be rendered": the frame was drawn from a dead state.
+  //
+  // The undo history, the caret and the selection are gone with the old state — nothing can
+  // read them back, since `selected_range()` throws on a released one too. The text is not,
+  // which is the part that would be work lost.
+  rehydrate(cx) {
+    for (const doc of this.docs) {
+      if (doc.img || doc.md !== null || doc.error) continue;
+      if (FileTree.alive(doc.code)) continue;
+      doc.code = null;
+      if (typeof doc.text === "string") { this.buildEditor(doc, doc.text); continue; }
+      // The read that would have filled `text` belonged to the mount that went away: its
+      // `live()` compares `this.ctx` and answers no. Asking again is the only way this tab
+      // ever shows anything but "Loading file…".
+      this.openDoc(doc, cx, false, doc.fileRev);
+    }
   }
 
   // Reads one document's text and builds its editor, markdown view or image.
@@ -2662,22 +2726,7 @@ export default class FileTree extends View {
         // remote folder — so those never had a draft and never look for one.
         const draft = doc.base === null ? null : this.draftFor(rel, text);
         const shown = draft ? draft.text : value;
-        const t = theme();
-        doc.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: doc.base === null, value: shown,
-          font_family: settings().font_family, font_size: 12,
-          syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
-        // Typing only edits once the editor has the keyboard (a click or Enter); until
-        // then the list's keys still work. `editing` keeps those keys out of the text.
-        doc.code.on("focus", (_e, cx) => { if (this.active !== doc.id) return; this.editing = true; this.flushDraft(); cx.notify(); });
-        doc.code.on("blur", (_e, cx) => { if (this.active !== doc.id) return; this.editing = false; this.flushDraft(); cx.notify(); });
-        doc.code.on("change", (_e, cx) => {
-          const dirty = doc.code.value() !== doc.base;
-          // An edit makes a tab permanent: a temporary tab is one being looked at, not one
-          // being worked in (spec 0028).
-          doc.temporary = false;
-          if (this.active === doc.id) this.queueDraft(cx);
-          if (dirty !== doc.dirty) { doc.dirty = dirty; if (this.active === doc.id) cx.notify(); }
-        });
+        this.buildEditor(doc, shown);
         if (draft) {
           // The draft is dirty by definition — its text differs from the base it began
           // from. Restored silently unless the disk moved underneath it, which is the one
@@ -2763,6 +2812,8 @@ export default class FileTree extends View {
       try {
         await writeTextFile(abs, text, expected);
         if (this.file !== rel) return;
+        const d = this.doc();
+        if (d) d.text = text;
         this.base = text; this.dirty = false;
         // The disk has it now, so there is nothing left to restore (spec 0027).
         this.draftAt = null;
@@ -3257,30 +3308,18 @@ export default class FileTree extends View {
       // `show()` read the file asynchronously and, for a `.md`, rendered Markdown — an
       // empty file then had neither a body nor a code pane, so the panel fell through to
       // "Loading file…" (issue #1). `base: ""` makes it immediately editable and savable.
-      const ext = rel.includes(".") ? rel.split(".").pop().toLowerCase() : "txt";
-      const t = theme();
       const id = FileTree.idOf(this.on, rel);
       const old = this.docs.find((d) => d.id === id);
       if (old) this.closeDoc(old, false);
       const doc = { id, rel, fileRev: null, code: null, md: null, img: null, error: null,
-        base: "", dirty: false, warned: false, pinned: false, temporary: false };
+        base: "", text: null, dirty: false, warned: false, pinned: false, temporary: false };
       this.docs.push(doc);
       this.active = id;
       // A file that was just created is empty, so any draft under its path is from a file
       // that used to be there and is not this one. Dropping it keeps a new file from
       // opening with a stranger's text in it.
       draftDrop(this.root, this.on, rel);
-      doc.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: false, value: "",
-        font_family: settings().font_family, font_size: 12,
-        syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
-      doc.code.on("focus", (_e, cx) => { if (this.active !== id) return; this.editing = true; this.flushDraft(); cx.notify(); });
-      doc.code.on("blur", (_e, cx) => { if (this.active !== id) return; this.editing = false; this.flushDraft(); cx.notify(); });
-      doc.code.on("change", (_e, cx) => {
-        const dirty = doc.code.value() !== doc.base;
-        doc.temporary = false;
-        if (this.active === id) this.queueDraft(cx);
-        if (dirty !== doc.dirty) { doc.dirty = dirty; if (this.active === id) cx.notify(); }
-      });
+      this.buildEditor(doc, "");
       // Taking the keyboard needs a retry, not one call — see `focusEditorSoon`.
       acx.notify();
       this.focusEditorSoon(acx);
@@ -4564,7 +4603,11 @@ export default class FileTree extends View {
   afterProgrammaticEdit(cx) {
     const d = this.doc();
     if (!d || !d.code) return;
-    const dirty = d.code.value() !== d.base;
+    const text = d.code.value();
+    // Same reason as the `change` handler: a programmatic edit raises no event, so this is
+    // the only place the document's own copy of its text gets updated (spec 0040).
+    d.text = text;
+    const dirty = text !== d.base;
     if (dirty !== d.dirty) d.dirty = dirty;
     this.queueDraft(cx);
   }

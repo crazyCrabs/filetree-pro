@@ -580,6 +580,22 @@ its own `config.json`. No network.
   top of `init` and logging `SAME`/`NEW`: four mounts in one start, all `NEW`. Anything that
   must outlive a mount goes on `globalThis`; anything that must *not* (focus handles, scroll
   handles, input states) is rebuilt each time.
+- **A re-mount also releases every `EditorState` the last mount made.** This is the part that
+  is easy to miss, because the document objects themselves survive: carrying them across
+  `globalThis` carries the *state* too, and the host has already freed it. A released state
+  throws on every read, including the one `Editor.new()` does before drawing, so the panel
+  fails with `this editor state has been released and can no longer be rendered` — which
+  looks like a tab bug and is not. Measured with a probe that only reads each carried state
+  at `init`: `MOUNT #2 carried=a.txt:DEAD(this editor state has been released), …`. There is
+  no `is_released()`; the only test is `try { state.value() }`. So the text has to live on
+  the document (`doc.text`, updated in the `change` handler and in
+  `afterProgrammaticEdit`) and the editor has to be rebuilt on every mount (spec 0040). The
+  undo history, the caret and the selection cannot come back — `selected_range()` throws on
+  a released state too.
+- **A save reloads the mod, and a reload is a re-mount.** `scripts/install.ps1` copies the
+  file and the host reloads it, so anything open at that moment crosses a mount boundary.
+  A session that has installed the mod ten times (`?v=10`) has crossed it ten times, which
+  is why a re-mount bug can look like "it worked for an hour and then broke".
 - **An array kept on `globalThis` must never be replaced, only mutated.** `this.docs = []` and
   `this.docs = this.docs.filter(...)` both hand back a different array, leaving the global
   pointing at the old one — so the next mount restored an empty list, or documents that had

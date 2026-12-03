@@ -116,5 +116,87 @@ const check = (name, cond, extra) => {
   check("the survivor's editor is not the released one", v.released.join(",") === "a");
 }
 
+// ── 8. A re-mount rebuilds the editors (spec 0040) ───────────────────────────────────────
+// The host releases every state the previous mount made, so a carried document arrives with
+// a dead `code`. Rendering it is exactly the reported crash. These use the real
+// `rehydrate` / `buildEditor` / `alive`.
+{
+  // A view whose editor factory records what it was asked to build.
+  const remount = (docs) => {
+    const v = Object.create(FileTree.prototype);
+    Object.assign(v, {
+      docs, active: docs[0]?.id ?? null, on: null, root: "/r",
+      ctx: { key: "k", root: "/r", on: null },
+      active2: null, editing: false, draftAt: null, draftSeq: 0,
+      find: { matches: [], at: -1, error: null, count: 0 },
+      flushDraft() {}, queueDraft() {}, draftFor() { return null; },
+      notified: 0,
+      built: [],
+      buildEditor(doc, text) { this.built.push({ rel: doc.rel, text }); doc.text = text; doc.code = liveState(text); return doc.code; },
+      openDoc(doc) { this.reopened.push(doc.rel); },
+      reopened: [],
+    });
+    return v;
+  };
+  // A state that answers like a live one.
+  const liveState = (text) => ({ _v: text, released: false, value() { if (this.released) throw new Error("this editor state has been released and can no longer be rendered"); return this._v; }, release() { this.released = true; return true; } });
+
+  const dead = liveState("old");
+  dead.release();
+  check("alive() says no to a released state", FileTree.alive(dead) === false);
+  check("alive() says yes to a live state", FileTree.alive(liveState("x")) === true);
+  check("alive() says no to no state", FileTree.alive(null) === false);
+
+  // The reported case: three tabs carried over, all dead, and one is active.
+  {
+    const docs = ["a.txt", "b.txt", "c.txt"].map((rel) => {
+      const s = liveState("text of " + rel); s.release();
+      return { id: FileTree.idOf(null, rel), rel, code: s, text: "text of " + rel, md: null, img: null, error: null, base: "x", dirty: false, temporary: false, pinned: false };
+    });
+    const v = remount(docs);
+    v.rehydrate(cx);
+    check("every carried tab is rebuilt", v.built.length === 3, JSON.stringify(v.built.map((b) => b.rel)));
+    check("the rebuilt editor keeps the text that was typed", v.built.every((b, i) => b.text === docs[i].text), JSON.stringify(v.built.map((b) => b.text)));
+    check("no tab is left holding a released state", docs.every((d) => FileTree.alive(d.code)));
+    check("the active tab is renderable", FileTree.alive(v.code));
+    check("nothing was re-read from disk", v.reopened.length === 0, v.reopened.join(","));
+  }
+
+  // A state that belongs to this mount is left alone: rebuilding it would throw away the
+  // undo history for nothing.
+  {
+    const s = liveState("kept");
+    const docs = [{ id: FileTree.idOf(null, "a.txt"), rel: "a.txt", code: s, text: "kept", md: null, img: null, error: null, base: "kept", dirty: false, temporary: false, pinned: false }];
+    const v = remount(docs);
+    v.rehydrate(cx);
+    check("a live editor is not rebuilt", v.built.length === 0);
+    check("a live editor is the same object", docs[0].code === s);
+  }
+
+  // A document whose read was still in flight has no text, and the task that would have
+  // filled it belonged to the mount that went away, so it has to be read again.
+  {
+    const s = liveState(""); s.release();
+    const docs = [{ id: FileTree.idOf(null, "a.txt"), rel: "a.txt", code: s, text: null, md: null, img: null, error: null, base: null, dirty: false, temporary: false, pinned: false }];
+    const v = remount(docs);
+    v.rehydrate(cx);
+    check("a tab with no text is read again", v.reopened.join(",") === "a.txt", v.reopened.join(","));
+    check("a tab with no text is not rebuilt from nothing", v.built.length === 0);
+  }
+
+  // An image and a rendered Markdown document never had an editor, so there is nothing to
+  // rebuild and asking for one would draw a text pane over the picture.
+  {
+    const docs = [
+      { id: FileTree.idOf(null, "a.png"), rel: "a.png", code: null, text: null, md: null, img: { src: "x" }, error: null, base: null, dirty: false, temporary: false, pinned: false },
+      { id: FileTree.idOf(null, "b.md"), rel: "b.md", code: null, text: null, md: "# hi", img: null, error: null, base: null, dirty: false, temporary: false, pinned: false },
+    ];
+    const v = remount(docs);
+    v.rehydrate(cx);
+    check("an image is not rebuilt as text", v.built.length === 0);
+    check("a rendered Markdown page is not rebuilt as text", v.built.length === 0);
+  }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail) process.exitCode = 1;

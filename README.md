@@ -402,6 +402,10 @@ creates both directories and the file in one step.
 - **At most 20 open files.** Each holds an `EditorState`; past twenty the least recently
   used unpinned tab is closed, through the guard if it is dirty. Stated here because a
   silent eviction would be a surprise.
+- **A reload keeps the text, not the undo history.** Saving the mod reloads it, and a reload
+  rebuilds every open editor from the text it was holding — so nothing typed is lost, but
+  `Ctrl+Z` cannot go back past the reload, and the caret returns to the top. The state itself
+  cannot be carried: the host frees it when the view goes away.
 - **No split view of two files.** The diff already uses both halves of the panel. Two files
   side by side is what a dedicated editor pane is for.
 

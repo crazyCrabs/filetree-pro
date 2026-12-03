@@ -67,8 +67,14 @@ already closed, and the mount after a push restored an empty list.
 ### What a mount still rebuilds
 
 Focus handles, scroll handles, input states and the config read. Those are bound to the mount
-that made them, and a stale handle is worse than a new one. `EditorState` is *not* rebuilt,
-which is the point: the caret, the selection and the undo history are still there.
+that made them, and a stale handle is worse than a new one.
+
+> **Corrected by spec 0040.** This spec assumed an `EditorState` could be carried across a
+> mount. It cannot: the host releases every state the previous mount made, so the next mount
+> inherited a dead one and threw `this editor state has been released and can no longer be
+> rendered` as soon as it drew a tab. The text is now kept on the document and the editor is
+> rebuilt on every mount. The undo history, the caret and the selection do not survive — that
+> part of the paragraph above was wrong.
 
 The editor's `focus`/`blur` handlers keep working across a mount because they receive the
 event's `cx`, not a captured one — the same reason `focusEditorSoon` can retry with a fresh
