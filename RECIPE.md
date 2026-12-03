@@ -452,6 +452,17 @@ its own `config.json`. No network.
 
 ## Watch out
 
+- **A `\t` is about 2.4 columns wide and a mod cannot change that.** `EditorState.new` takes
+  `tab_size` and `hard_tabs`, and both are honoured — for what `Tab` inserts and for where
+  the indent guides sit. The *drawn width* of a tab character is Herdr's text renderer's,
+  measured at about 2.4 columns on 0.1.18, so a tab-indented file's guides do not line up
+  with eight. `file-editor` fixes this with a native patch to the app; a mod cannot. Pass the
+  settings, and say so in the README rather than pretending the guides are right.
+- **`soft_wrap` defaults to `false`.** A new `EditorState` scrolls long lines sideways unless
+  told otherwise, and the default panel is 320px — so the omission is not neutral, it is a
+  horizontal scrollbar on most real files. `set_soft_wrap()` changes it on a live state and
+  keeps the text and the selection; rebuilding the editor to change it throws away the undo
+  history for a display preference.
 - **`EditorState.set_value()` raises no `change` event, and `replace()` does not reliably
   either.** Measured twice, in two different files: `set_value` left `dirty` false and wrote
   no draft, and `replace()` grew the text while the `change` handler counted zero calls. So

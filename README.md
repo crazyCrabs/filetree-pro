@@ -139,6 +139,7 @@ While a file is open:
 | `Ctrl+W` | close this tab; a dirty one asks Save / Discard / Cancel |
 | tab `×` | close that tab; the same guard |
 | tab strip `‹` `›` | previous / next tab (shown from the second tab on) |
+| `w` | wrap long lines, or scroll them sideways; remembered |
 | `Esc` | leave the editor and put the keyboard back on the tree — the file stays open |
 | `r` / `↺` | reload from disk |
 | `o` / `↗` | open in the default app |
@@ -382,6 +383,14 @@ creates both directories and the file in one step.
   its size and path under it. Every other binary file (a NUL byte and no image extension)
   is reported as binary and not previewed or edited. **SVG is text**, and previews as
   source. **No PDF or CSV table.**
+- **HTML inside Markdown shows as tags.** The preview renders Markdown, not the HTML in it,
+  so `<br>`, `<img>` and a `<details>` block appear as text. That is deliberate: a
+  half-rendered tag is harder to read than a visible one, and it is what `file-editor` does.
+- **A tab is about 2.4 columns wide.** The editor's renderer picks the width of a `\t`
+  itself; a mod cannot set it. So a tab-indented file gets the right `tab_size` and
+  `hard_tabs` — and therefore the right indentation when you press `Tab` — but its
+  indent guides line up with the renderer's width, not with eight columns. This is the
+  stock renderer's behaviour, not a choice made here.
 - **400 KB.** A larger file is cut at 400,000 characters for preview and opens
   read-only, since a truncated read can't be saved back safely.
 - **Folder sizes** are off on Windows: `du` isn't there. **File sizes** work everywhere

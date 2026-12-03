@@ -14,6 +14,13 @@ const source = fs.readFileSync("mods/filetree-pro/main.js", "utf8")
   + "\nglobalThis.__tabTests = { FileTree };\n";
 
 const sandbox = { View: class View {} };
+// `buildEditor` (spec 0041) needs the three host pieces it reads. They are recorded rather
+// than faked: the assertions are about *what the constructor was asked for*, so the stub
+// keeps the last options object and the test reads it.
+sandbox.__calls = [];
+sandbox.theme = () => ({ ansi1: "a1", ansi2: "a2", ansi3: "a3", ansi4: "a4", ansi5: "a5", ansi6: "a6", dim: "d" });
+sandbox.settings = () => ({ font_family: "Mono", font_size: 13 });
+sandbox.EditorState = { new: (o) => { sandbox.__calls.push(o); return { on() {}, value: () => o.value, release() {} }; } };
 vm.runInNewContext(source, sandbox, { filename: "main.js" });
 const { FileTree } = sandbox.__tabTests;
 
@@ -210,6 +217,57 @@ const check = (name, cond, extra) => {
     check("an image is not rebuilt as text", v.built.length === 0);
     check("a rendered Markdown page is not rebuilt as text", v.built.length === 0);
   }
+}
+
+// ── 9. The editor is built with the settings and the file's own indentation (spec 0041) ────
+// `buildEditor` is the only place an `EditorState` is made, so what it passes *is* how every
+// file looks. These call the real method with the host stubbed.
+{
+  const build = (rel, text, wrap) => {
+    const v = Object.create(FileTree.prototype);
+    Object.assign(v, {
+      mountId: 7, wrap, active: "x", docs: [], editing: false,
+      flushDraft() {}, queueDraft() {},
+    });
+    const doc = { id: "x", rel, text: null, base: "b", code: null, editor: 0, dirty: false, temporary: false };
+    sandbox.__calls.length = 0;
+    v.buildEditor(doc, text);
+    return { doc, opts: sandbox.__calls.at(-1) };
+  };
+
+  const ts = "function a() {\n    if (x) {\n        return 1;\n    }\n}\n";
+  const four = build("a.ts", ts, true);
+  check("soft_wrap comes from the preference", four.opts.soft_wrap === true);
+  check("tab_size comes from the file", four.opts.tab_size === 4);
+  check("hard_tabs is false for spaces", four.opts.hard_tabs === false);
+  check("font_size comes from settings, not the literal 12", four.opts.font_size === 13, String(four.opts.font_size));
+  check("the font family is settings'", four.opts.font_family === "Mono");
+  check("Markdown syntax keys are passed too", four.opts.syntax.heading === "a5" && four.opts.syntax.quote === "d");
+  check("the document keeps the text for a re-mount", four.doc.text === ts);
+  check("the editor is stamped with this mount", four.doc.editor === 7);
+
+  const off = build("a.ts", ts, false);
+  check("wrap off reaches the constructor", off.opts.soft_wrap === false);
+
+  const make = build("Makefile", "all:\n\techo hi\n", true);
+  check("a Makefile gets a tab indent", make.opts.tab_size === 8 && make.opts.hard_tabs === true,
+    `${make.opts.tab_size}/${make.opts.hard_tabs}`);
+
+  const py = build("a.py", "def a():\n\tif x:\n\t\treturn 1\n", true);
+  check("a tab-indented file gets hard tabs", py.opts.hard_tabs === true && py.opts.tab_size === 8,
+    `${py.opts.tab_size}/${py.opts.hard_tabs}`);
+
+  const readOnly = build("a.ts", ts, true);
+  check("readonly still follows base === null", readOnly.opts.readonly === false);
+  const committed = (() => {
+    const v = Object.create(FileTree.prototype);
+    Object.assign(v, { mountId: 7, wrap: true, active: "x", docs: [], editing: false, flushDraft() {}, queueDraft() {} });
+    const doc = { id: "x", rel: "a.ts", text: null, base: null, code: null, editor: 0, dirty: false, temporary: false };
+    sandbox.__calls.length = 0;
+    v.buildEditor(doc, ts);
+    return sandbox.__calls.at(-1);
+  })();
+  check("a commit's version is still read-only", committed.readonly === true);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

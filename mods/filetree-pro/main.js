@@ -260,6 +260,55 @@ function imageSize(bytes) {
   return null;
 }
 
+// ── indentation ───────────────────────────────────────────────────────────────────────
+// What a file's own indentation is, so the editor draws its guides where the file puts them
+// and `Tab` continues the style already there (spec 0041). Taken from `file-editor`'s
+// `edit.indent()`: same thresholds, same order of questions, rewritten because a mod may
+// import only from its own folder.
+//
+// A Makefile is not a preference — its indentation **must** be a tab, and a recipe indented
+// with spaces does not run. So the name decides before the text is looked at.
+const INDENT_TAB = /\b(makefile|gnumakefile|.*\.(mk|make))$/i;
+const INDENT_STEPS = [2, 4, 8];
+// Only the head of the file decides. A file whose first 2,000 lines are 4 spaces and whose
+// last 200 are 2 is a 4-space file; reading all of a 200 KB file on every open would cost
+// more than the answer is worth.
+const INDENT_LINES = 2000;
+const INDENT_SIZE = 8;
+
+function indentOf(name, text) {
+  if (INDENT_TAB.test(String(name ?? ""))) return { size: INDENT_SIZE, hard: true };
+  let tabs = 0, spaces = 0, prev = 0;
+  const count = { 2: 0, 4: 0, 8: 0 };
+  for (let i = 0, n = 0; i < text.length && n < INDENT_LINES; n++) {
+    let end = text.indexOf("\n", i);
+    if (end < 0) end = text.length;
+    if (text[i] === "\t") tabs++;
+    else {
+      let w = 0;
+      while (text[i + w] === " ") w++;
+      // A blank line has no indentation of its own: counting its zero would make every
+      // indented line look like a step away from nothing.
+      const blank = i + w >= end || text[i + w] === "\r" || text[i + w] === "\t";
+      if (!blank) {
+        if (w >= 2) spaces++;
+        const step = Math.abs(w - prev);
+        if (step in count) count[step]++;
+        prev = w;
+      }
+    }
+    i = end + 1;
+  }
+  // More tab-indented lines than space-indented ones: the file is tab-indented, and the
+  // number is the renderer's default width since the text itself does not say.
+  if (tabs > spaces) return { size: INDENT_SIZE, hard: true };
+  let best = 0;
+  for (const s of INDENT_STEPS) if (count[s] > (count[best] ?? 0)) best = s;
+  // Nothing to go on — an empty file, or every line at one level. 2 is the constructor's
+  // own default, so an unknown file behaves exactly as it did before this existed.
+  return best ? { size: best, hard: false } : { size: 2, hard: false };
+}
+
 const draftKey = (root, on, rel) => DRAFT + JSON.stringify([root, on ?? null, rel]);
 
 function draftRead(root, on, rel) {
@@ -1353,6 +1402,10 @@ export default class FileTree extends View {
     try { prefs = JSON.parse(localStorage.getItem("prefs") ?? "{}"); } catch {}
     this.showHidden = prefs.showHidden ?? true;
     this.showSize = prefs.showSize ?? null;
+    // Long lines wrap by default (spec 0041): the shipped panel is 320px, and a horizontal
+    // scrollbar on every line over ~40 characters is the worst thing about reading a file
+    // there. `w` turns it off, and the choice is remembered.
+    this.wrap = prefs.wrap ?? true;
     this.follow = true; this.pinned = null;
     this.view = VIEWS.some(([v]) => v === prefs.view) ? prefs.view : "tree";
     this.saved = new Map(); this.flashes = new Map(); this.bashStarts = new Map(); this.recent = [];
@@ -1480,7 +1533,7 @@ export default class FileTree extends View {
   }
 
   savePrefs() {
-    try { localStorage.setItem("prefs", JSON.stringify({ showHidden: this.showHidden, showSize: this.showSize, view: this.view, logAll: this.logScope?.all ?? false })); } catch {}
+    try { localStorage.setItem("prefs", JSON.stringify({ showHidden: this.showHidden, showSize: this.showSize, view: this.view, logAll: this.logScope?.all ?? false, wrap: this.wrap })); } catch {}
   }
 
   setView(view, cx) {
@@ -2635,13 +2688,27 @@ export default class FileTree extends View {
   // Builds one document's editor from `text`, and remembers that text on the document so a
   // later mount can rebuild it (spec 0040). `base` is the disk snapshot and cannot stand in
   // for this: the whole point of a dirty document is that the two differ.
+  //
+  // Everything that decides how the text *looks* is an argument here rather than a call
+  // afterwards, so a re-mount rebuilds with the same options and there is one place to look
+  // when a file reads wrong (spec 0041).
   buildEditor(doc, text) {
     const ext = doc.rel.includes(".") ? doc.rel.split(".").pop().toLowerCase() : "txt";
     const t = theme();
+    // The same size the terminals and the diff use. The literal 12 that was here made a
+    // 13px diff sit directly above a 12px editor in one panel.
+    const size = settings().font_size ?? 12;
+    // Read from the text being shown, not from the disk: a draft is what is on screen.
+    const indent = indentOf(doc.rel, text);
     doc.text = text;
     doc.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: doc.base === null, value: text,
-      font_family: settings().font_family, font_size: 12,
-      syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
+      font_family: settings().font_family, font_size: size,
+      soft_wrap: this.wrap, tab_size: indent.size, hard_tabs: indent.hard,
+      // Markdown's own keys are only read for a Markdown file; passing them for every file
+      // is one object instead of two branches that have to be kept in step. Headings and
+      // list marks as keywords, code as strings, quotes as comments, links as functions.
+      syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6,
+        heading: t.ansi5, list: t.ansi5, code: t.ansi2, quote: t.dim, link: t.ansi4, strong: t.ansi3, emphasis: t.ansi6 } });
     // Which mount made this editor. A re-mount rebuilds every document whose stamp is not
     // its own — see `rehydrate`, and do not replace this with a liveness check.
     doc.editor = this.mountId;
@@ -2805,6 +2872,18 @@ export default class FileTree extends View {
       if (tries <= 0) return;
       cx.timer.after(80, (cx) => { if (this.code && !this.editing) this.focusEditorSoon(cx, tries - 1); });
     });
+  }
+
+  // "w": long lines wrap, or scroll sideways. `set_soft_wrap` keeps the text and the
+  // selection, so the undo history survives — rebuilding the editor for a display
+  // preference would throw it away, which is why this is not a `buildEditor` call
+  // (spec 0041).
+  toggleWrap(cx) {
+    if (!this.code) return;
+    this.wrap = !this.wrap;
+    this.code.set_soft_wrap(this.wrap);
+    this.savePrefs();
+    cx.notify();
   }
 
   // "e" (or the pencil button): put the keyboard in the editor. A Markdown file is
@@ -3423,9 +3502,14 @@ export default class FileTree extends View {
       // `Esc` mean "the tree has it now", so it is asked for explicitly.
       //
       // Everything the tree already binds belongs to the tree, because the tree is on screen
-      // and its cursor is what the next `Enter` opens. Only the three keys with no tree
-      // meaning stay with the file, and only in the Files view, where `r` is not "refresh".
+      // and its cursor is what the next `Enter` opens. Only the keys with no tree meaning
+      // stay with the file, and only in the Files view, where `r` is not "refresh".
       if (k === "escape") this.handle.focus();
+      // Wrapping is about looking at the file, not writing it, so unlike `e` / `r` / `o` it
+      // does not ask for `base !== null`: a commit's version and a read-only file wrap too.
+      // It is allowed in both views as well — `w` has no meaning in Changes, where the other
+      // three do.
+      if (k === "w" && this.code) { this.toggleWrap(cx); cx.stop_propagation(); cx.notify(); return; }
       if (this.view === "tree") {
         if (k === "e" && this.base !== null) { this.edit(cx); cx.stop_propagation(); cx.notify(); return; }
         if (k === "r" && this.base !== null) { this.show(this.file, cx, false, false, this.fileRev); cx.stop_propagation(); cx.notify(); return; }
@@ -5045,9 +5129,14 @@ export default class FileTree extends View {
     const fileHalf = v_flex().flex_1().min_h(0).min_w(0)
       .when(Boolean(strip), (el) => el.child(strip))
       .when(this.findOpen, (el) => el.child(this.findBar(t, R)))
-      .child(this.code ? Editor.new(this.code).flex_1().min_h(0)
+      // `text_size` as well as the state's `font_size`: the state decides the text, the
+      // element decides the box it is laid out in, and `file-editor` sets both (spec 0041).
+      .child(this.code ? Editor.new(this.code).font_family(settings().font_family).text_size(settings().font_size ?? 12).flex_1().min_h(0)
       : this.img ? this.imagePane(this.img, t)
-      : this.md !== null ? div().id("ft-md").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).child(TextView.markdown("ft-md-text", this.md).selectable(true))
+      // `raw_html(false)`: HTML inside a Markdown file shows as tags rather than being
+      // rendered. `file-editor` does the same, and a half-rendered tag is harder to reason
+      // about than a visible one (spec 0041).
+      : this.md !== null ? div().id("ft-md").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).child(TextView.markdown("ft-md-text", this.md).raw_html(false).selectable(true))
       : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…"));
 
     // Wide enough for two columns, so the tree goes left. Narrow — the shipped 320px panel —
