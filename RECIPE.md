@@ -515,6 +515,16 @@ its own `config.json`. No network.
   never happens, with no message anywhere. `open()` now hands its callback the task's own
   `cx`; use that. This is why a new file opened without focus for three rounds: the focus
   helper's first line was `cx.timer.after`, it threw, and nothing said so.
+- **A save's continuation must take the task's `cx`, not the caller's.** The same trap one
+  level deeper, and it reached a person: editing a file, pressing `Ctrl+W`, and choosing
+  **Save** in the unsaved-changes dialog threw `cx is no longer valid` and left the tab open.
+  `saveTab` wrote the file through `await writeTextFile(...)` and then called its `after`
+  callback — but that callback had been built at the dialog's `render` frame as
+  `() => this.advanceClose(cx)`, so the `cx` it closed over was dead. `after` now receives the
+  task's own context (`after?.(cx)` inside the spawn) and both call sites take it:
+  `(acx) => this.refresh(acx)` and `(acx) => this.advanceClose(acx)`. **The general rule:
+  anything called after an `await` in a spawn takes the spawn's `cx` as an argument; never
+  let a continuation close over the context that started the task.**
 - **A probe must enter through the same door as the real flow.** The 0023 fixes were tested
   by probes that called `cx.spawn` themselves — so they held a valid `AsyncContext` and the
   same code passed in the probe and failed in use. Drive the real entry point

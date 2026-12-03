@@ -3514,13 +3514,21 @@ export default class FileTree extends View {
   save(cx) {
     const d = this.doc();
     if (!d) return;
-    this.saveTab(d, cx, () => this.refresh(cx));
+    // `refresh` gets the task's context, not this frame's: the write is an `await`, so the
+    // context this call holds is dead by the time the refresh is asked for.
+    this.saveTab(d, cx, (acx) => this.refresh(acx));
     cx.notify();
   }
 
   // Saves one document, active or not, and calls `after` once the write has landed. Split
   // from `save` because a close run (spec 0042) has to save a tab that is not the one on
   // screen, and a save that only knew about `this.doc()` would write the wrong file.
+  //
+  // **`after` is handed the task's own `cx`, never the caller's.** The write is an `await`,
+  // so the `cx` this was called with is dead by the time it lands — a `Context` "is valid
+  // only for the call that produced it", and using it later throws `cx is no longer valid`.
+  // The close guard hit exactly that: Save in the unsaved-changes dialog called
+  // `advanceClose(cx)` with the render frame's context and threw instead of closing the tab.
   saveTab(d, cx, after) {
     if (!d) return;
     if (d.base === null) {
@@ -3529,7 +3537,7 @@ export default class FileTree extends View {
     }
     const text = d.code?.value();
     if (text === undefined) return;
-    if (text === d.base) { notify({ title: "Nothing to save", body: d.rel, level: "info", timeout: 1500 }); after?.(); return; }
+    if (text === d.base) { notify({ title: "Nothing to save", body: d.rel, level: "info", timeout: 1500 }); after?.(cx); return; }
     const rel = d.rel, ctx = this.ctx, abs = join(ctx.root, rel), expected = d.base;
     // A write in flight is not a disk change (spec 0043). The watch reports the panel's own
     // save, and without this flag the re-read would find text that differs from `base` and
@@ -3541,7 +3549,7 @@ export default class FileTree extends View {
         await writeTextFile(abs, text, expected);
         // The document may have been closed while the write was in flight, which is not an
         // error: the bytes are on disk either way. Only the bookkeeping is skipped.
-        if (!this.docs.includes(d)) { after?.(); cx.notify(); return; }
+        if (!this.docs.includes(d)) { after?.(cx); cx.notify(); return; }
         d.text = text;
         d.base = text; d.dirty = false;
         // The disk has it now, so there is nothing left to restore (spec 0027).
@@ -3551,7 +3559,7 @@ export default class FileTree extends View {
         }
         draftDrop(ctx.root, ctx.on, rel);
         notify({ title: "Saved", body: rel, level: "info", timeout: 1500 });
-        after?.();
+        after?.(cx);
       } catch (e) {
         notify({ title: "Could not save", body: `${String(e?.message ?? e)} · ↺ reloads the file`, level: "error", timeout: 6000 });
       } finally {
@@ -5160,7 +5168,11 @@ export default class FileTree extends View {
         // Save, then carry on with the run (spec 0042). `save` is async and answers through
         // `cx.spawn`, so the next tab is asked about on the frame after it finishes; asking
         // now would stack a second dialog over a save that has not written yet.
-        if (d) this.saveTab(d, cx, () => this.advanceClose(cx));
+        //
+        // The continuation takes the **task's** context (`acx`), not this render frame's.
+        // The write is an `await`, so by the time it lands the context here is dead and
+        // `advanceClose` would throw `cx is no longer valid` instead of closing the tab.
+        if (d) this.saveTab(d, cx, (acx) => this.advanceClose(acx));
         else this.closing = null;
         cx.notify();
         return;
