@@ -520,5 +520,69 @@ const check = (name, cond, extra) => {
   }
 }
 
+// ── the tab menu's actions (spec 0049) ─────────────────────────────────────────────────
+// Both of these used to fail with "This view could not be re-rendered", because the answer
+// arrives **during `render`**: the frame has already walked `docs` and is about to draw the
+// strip, and the action either replaced the array under it (pin) or released the editor
+// state it was still holding (close). The tests below are about those two properties, not
+// about what the actions mean — the meaning is already covered above.
+{
+  const spawns = [];
+  const menuCx = { notify() {}, spawn(fn) { spawns.push(fn); } };
+
+  // Pin reorders **the same array**. A new one leaves the frame drawing a list it no longer
+  // owns, and leaves `globalThis.__filetreeDocs` pointing at the old one (spec 0035).
+  {
+    const v = view(["a", "b", "c"], "b");
+    const same = v.docs;
+    v.tabAction({ tab: FileTree.idOf(null, "c"), action: "toggle-pin" }, menuCx);
+    check("pin reorders in place", v.docs === same, v.docs === same ? "" : "array was replaced");
+    check("pin puts the pinned tab first", v.docs.map((d) => d.rel).join(",") === "c,a,b",
+      v.docs.map((d) => d.rel).join(","));
+    check("pin marks the tab", v.docs[0].pinned === true);
+    check("pin does not close anything", v.released.length === 0);
+  }
+
+  // Unpin puts it back among the unpinned ones, still in place.
+  {
+    const v = view(["a", "b", "c"], "b");
+    v.docs[0].pinned = true;
+    v.docs.splice(0, v.docs.length, ...pinOrder(v.docs));
+    const same = v.docs;
+    v.tabAction({ tab: FileTree.idOf(null, "a"), action: "toggle-pin" }, menuCx);
+    check("unpin reorders in place", v.docs === same);
+    check("unpin clears the mark", v.docs.find((d) => d.rel === "a").pinned === false);
+  }
+
+  // A bulk close is **deferred**: nothing is released while the frame is still drawing.
+  {
+    const v = view(["a", "b", "c"], "a");
+    v.tabAction({ tab: FileTree.idOf(null, "a"), action: "close-right" }, menuCx);
+    check("a close from the menu is deferred to a task", spawns.length === 1, String(spawns.length));
+    check("nothing is released during the frame", v.released.length === 0, v.released.join(","));
+    check("nothing is closed during the frame", v.docs.length === 3, String(v.docs.length));
+  }
+
+  // And when the task runs, the tabs on the right really go.
+  {
+    const v = view(["a", "b", "c"], "a");
+    v.tabAction({ tab: FileTree.idOf(null, "a"), action: "close-right" }, menuCx);
+    for (const fn of spawns.splice(0)) fn(menuCx);
+    check("the deferred close closes the right-hand tabs", v.docs.map((d) => d.rel).join(",") === "a",
+      v.docs.map((d) => d.rel).join(","));
+    check("the deferred close released them", v.released.sort().join(",") === "b,c", v.released.join(","));
+  }
+
+  // A pinned tab is skipped by a bulk close, as before — the deferral must not change that.
+  {
+    const v = view(["a", "b", "c"], "a");
+    v.docs[2].pinned = true;
+    v.tabAction({ tab: FileTree.idOf(null, "a"), action: "close-right" }, menuCx);
+    for (const fn of spawns.splice(0)) fn(menuCx);
+    check("a deferred close still keeps a pinned tab", v.docs.map((d) => d.rel).join(",") === "a,c",
+      v.docs.map((d) => d.rel).join(","));
+  }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail) process.exitCode = 1;

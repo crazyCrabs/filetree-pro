@@ -878,6 +878,17 @@ its own `config.json`. No network.
   the copy succeeded and was reported as a failure. Every batch script that echoes a path must
   start with `[Console]::OutputEncoding=[Text.Encoding]::UTF8`. Found by a test for
   `中文 名.txt`; a smoke test with `a b.txt` misses it.
+- **`render()` must not release an editor state it is still drawing.** The tab menu's answer
+  arrives at the top of `render`, and acting on it there was the whole of spec 0049: pin
+  replaced `this.docs` with `pinOrder`'s new array while the frame was drawing the old one,
+  and "Close to the Right" released the editor states the frame was about to hand to
+  `Editor.new`. Both surfaced as `This view could not be re-rendered`, with nothing in the
+  error naming the action. Two fixes, and they are opposites: a reorder must happen **in
+  place** (`splice(0, len, ...next)`) because both the frame and
+  `globalThis.__filetreeDocs` hold that array; a close must be **deferred**
+  (`cx.spawn(async (acx) => …)`, with the task's own `cx`) because releasing is what the
+  frame cannot survive. A single "Close" never showed it — `closeTab` runs from a click, not
+  from a frame.
 - **A cut is copy-then-remove, not a rename.** `cmd move` fails across volumes, and
   `robocopy /MOVE` was measured to leave a folder's source behind while reporting success.
   Copying first and removing only after the copy reported OK cannot lose a file: a failed copy
