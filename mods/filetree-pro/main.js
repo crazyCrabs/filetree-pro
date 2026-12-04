@@ -1469,34 +1469,52 @@ async function listDir(path, on) {
   // The fast path: names and "is a directory" in a millisecond or two. `size` is left
   // null for the size pass to fill, and `link` is false because `Dirent` does not report
   // reparse points — a symlink shows its `↪` once that pass has run.
+  //
+  // `repo` marks a folder that holds a `.git` entry, which is what spec 0059 needs to know
+  // before it asks git anything. The name is already in the listing this call is walking, so
+  // the flag costs nothing here — but it costs a `git rev-parse` per candidate later, which
+  // is why it is recorded at all rather than guessed at.
   try {
     const dirents = await readdir(path, { withFileTypes: true });
-    const list = [];
+    const list = [], repos = new Set();
     for (const d of dirents) {
-      if (d.name === ".git") continue;
-      if (list.length >= PER_FOLDER) return { entries: sortEntries(list), more: true };
+      if (d.name === ".git") { repos.add(path); continue; }
+      if (list.length >= PER_FOLDER) return { entries: sortEntries(list), more: true, repo: repos.has(path) };
       list.push({ name: d.name, dir: d.isDirectory(), link: false, size: null });
     }
-    return { entries: sortEntries(list), more: false };
+    const repo = repos.has(path);
+    if (repo) for (const e of list) if (e.dir) e.maybeRepo = true;
+    return { entries: sortEntries(list), more: false, repo };
   } catch { /* fall through to the process paths below */ }
   if (windows(on)) {
-    const r = await exec("powershell", ["-NoProfile", "-Command", `& { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First ${PER_FOLDER + 1} | ForEach-Object { $rp = [bool]($_.Attributes -band [IO.FileAttributes]::ReparsePoint); @{ name=$_.Name; dir=($_.PSIsContainer -and -not $rp); link=$rp; size=$(if ($_.PSIsContainer) {0} else {$_.Length}) } }) | ConvertTo-Json -Compress } ${psQuote(path)}`]);
+    // `.git` is listed here rather than filtered, so the folder's own repository state can be
+    // read from the same call; it is dropped from `entries` below. `gitMarker` on a child is
+    // its own `.git` — spec 0059's candidate list, with no extra process.
+    const r = await exec("powershell", ["-NoProfile", "-Command", `& { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Select-Object -First ${PER_FOLDER + 2} | ForEach-Object { $rp = [bool]($_.Attributes -band [IO.FileAttributes]::ReparsePoint); @{ name=$_.Name; dir=($_.PSIsContainer -and -not $rp); link=$rp; size=$(if ($_.PSIsContainer) {0} else {$_.Length}) } }) | ConvertTo-Json -Compress } ${psQuote(path)}`]);
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
-    const raw = JSON.parse(r.stdout || "[]"), list = Array.isArray(raw) ? raw : [raw];
-    return { entries: sortEntries(list.slice(0, PER_FOLDER)), more: list.length > PER_FOLDER };
+    const raw = JSON.parse(r.stdout || "[]"), all = Array.isArray(raw) ? raw : [raw];
+    const repo = all.some((e) => e.name === ".git");
+    const list = all.filter((e) => e.name !== ".git").slice(0, PER_FOLDER);
+    if (repo) for (const e of list) if (e.dir) e.maybeRepo = true;
+    return { entries: sortEntries(list), more: all.filter((e) => e.name !== ".git").length > PER_FOLDER, repo };
   }
   // One stat call for the folder: GNU's -c, else BSD's -f. "/" can't be in a name, so it splits.
-  const script = `cd "$1" 2>/dev/null || exit 3; set --; for p in * .[!.]* ..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; [ "$p" = .git ] && continue; set -- "$@" "$p"; [ $# -gt ${PER_FOLDER} ] && break; done; [ $# -eq 0 ] && exit 0; if stat -c %s . >/dev/null 2>&1; then stat -c '%F/%s/%n' -- "$@"; else stat -f '%HT/%z/%N' -- "$@"; fi; exit 0`;
+  // `.git` is kept in the listing for the same reason as the Windows branch above: it is the
+  // folder's own repository marker, and it is dropped from `entries` after being read.
+  const script = `cd "$1" 2>/dev/null || exit 3; set --; for p in * .[!.]* ..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; set -- "$@" "$p"; [ $# -gt ${PER_FOLDER + 2} ] && break; done; [ $# -eq 0 ] && exit 0; if stat -c %s . >/dev/null 2>&1; then stat -c '%F/%s/%n' -- "$@"; else stat -f '%HT/%z/%N' -- "$@"; fi; exit 0`;
   const r = await exec("sh", ["-c", script, NAME, path], { on });
   if (r.code === 3) throw new Error("Cannot open this folder");
-  const list = [];
+  const all = [];
   for (const line of r.stdout.split("\n")) {
     const m = /^([^/]*)\/(\d+)\/(.+)$/.exec(line);
     if (!m) continue;
     const kind = m[1].toLowerCase();
-    list.push({ name: m[3], dir: kind === "directory", link: kind.includes("link"), size: Number(m[2]) });
+    all.push({ name: m[3], dir: kind === "directory", link: kind.includes("link"), size: Number(m[2]) });
   }
-  return { entries: sortEntries(list.slice(0, PER_FOLDER)), more: list.length > PER_FOLDER };
+  const repo = all.some((e) => e.name === ".git");
+  const list = all.filter((e) => e.name !== ".git").slice(0, PER_FOLDER);
+  if (repo) for (const e of list) if (e.dir) e.maybeRepo = true;
+  return { entries: sortEntries(list), more: all.filter((e) => e.name !== ".git").length > PER_FOLDER, repo };
 }
 const sortEntries = (list) => list.sort((a, b) => Number(b.dir) - Number(a.dir) || collator.compare(a.name, b.name));
 
