@@ -63,6 +63,7 @@ open at once — they read the same folder and the same repository.
 | Bring files in | — | **Add files…** in the menu (drag from Explorer is wired but unproven — see below) |
 | Get a file's path into a terminal | — | **drag the row** — Herdr types the path where you drop it |
 | Open in an editor | — | **any launcher in `config.json`**, offered only when a probe finds it installed |
+| A folder that is its own repository | the outer repository's marks, so every file inside looks untracked | **its own marks**, and an ignored checkout stays a visible repository |
 | Git view | a status line | **Changes tab**: groups, per-file diff, stage / unstage / discard / commit, history |
 | What this file changed | — | **a line under the editor**: `+2 −1 · 2 changes`, with `‹` `›` to step to them |
 
@@ -186,6 +187,20 @@ thousands of entries. Spec `0056` has the three alternatives and why each was re
 delivers the event it works. It has not been confirmed with a real drop: a synthesised drag
 never starts an OLE drag at all (no drag ghost), so the gesture cannot be reproduced from
 here. Use `Add files…` if a drop does nothing. Spec `0058` has the details.
+
+**A folder that is its own repository is marked by *that* repository.** A vendored package, a
+worktree, or a folder that is simply its own project: its rows show its own status, not the
+outer repository's — which would otherwise call the whole folder untracked and mark every
+tracked file inside it as new. A nested checkout that the outer repository **ignores** is drawn
+with a faded name and icon (the outer repository does ignore it, and that is worth knowing)
+but a **full-colour badge**, so it reads as "a repository that happens to be ignored" rather
+than as "ignored". The badge's `⊘` is not drawn for such a folder.
+
+Two limits, both deliberate: a nested checkout is asked about when its folder is **expanded**,
+so a folded one shows the outer marks until then (one `git` process per folded candidate on
+every listing was measured at 71 ms each); and the **Changes** tab stays the outermost
+repository's, so a file inside a nested checkout still diffs against the outer `HEAD`. Spec
+`0059` has both decisions and why.
 
 **An open file follows the disk.** The panel watches the folder, so a file rewritten by an
 agent, a `git checkout` or another editor is noticed without polling. A file with **no unsaved

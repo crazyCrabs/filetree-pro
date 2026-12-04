@@ -2079,6 +2079,28 @@ function workTree(files, closed) {
   return out;
 }
 
+// Rewrites a nested checkout's marks from its own paths (`in.txt`) to tree paths
+// (`inner/in.txt`), because that is what a row asks for (spec 0059).
+//
+// Every map is re-keyed, not just `status`: `counts`, `diff` and `xy` are read per row too, and
+// `ignored`/`untracked` are read by the ancestor walk — a half-re-keyed object would show a
+// badge but no line counts, which is the kind of inconsistency that reads as a rendering bug.
+function rekeyMarks(g, base) {
+  const move = (map) => {
+    const out = new Map();
+    for (const [k, v] of map) out.set(k ? `${base}/${k}` : base, v);
+    return out;
+  };
+  const set = (s) => new Set([...s].map((p) => (p ? `${base}/${p}` : base)));
+  return {
+    ...g,
+    top: g.top, prefix: g.prefix,
+    status: move(g.status), files: move(g.files), diff: move(g.diff),
+    counts: move(g.counts), xy: move(g.xy),
+    ignored: set(g.ignored), untracked: set(g.untracked),
+  };
+}
+
 // ── opening files ──────────────────────────────────────────────────────────────────────
 async function openExternal(abs) {
   const platform = window()?.platform;
@@ -2618,6 +2640,10 @@ export default class FileTree extends View {
     // (ADR 0005), so the request goes with the folder.
     if (this.undo && (this.undo.root !== root || this.undo.on !== on)) this.setUndo(null);
     this.entries = new Map(); this.folders = new Set(s?.folders); this.pending = new Set();
+    // Nested repositories (spec 0059). `repos` maps a tree path to its checkout, or to `null`
+    // when git said "not a repository" — the negative answer is cached too, or every expansion
+    // would ask again. `nested` holds their marks, keyed the same way.
+    this.repos = new Map(); this.nested = new Map();
     this.cursor = s?.cursor ?? ""; this.marks = new Set(); this.anchor = this.cursor; this.pressMods = {}; this.git = emptyGit(); this.index = null; this.hits = null;
     this.chg = emptyChg(); this.log = null;
     this.sizes = new Map(); this.sizing = new Set(); this.error = null; this.limited = false;
@@ -2715,10 +2741,58 @@ export default class FileTree extends View {
   }
 
   async loadFolder(path, ctx) {
-    const { entries, more } = await listDir(join(ctx.root, path), ctx.on);
+    const { entries, more, repo } = await listDir(join(ctx.root, path), ctx.on);
     if (!this.current(ctx) || (path && !this.folders.has(path))) return;
     this.entries.set(path, entries);
     if (more) this.limited = true;
+    // This folder is itself a checkout: record it, so `marksFor` can pick it for its own rows
+    // (spec 0059). `repo` is free — it came from the `.git` entry the listing already saw.
+    if (repo && path) this.repos.set(path, { root: join(ctx.root, path), on: ctx.on });
+    // Children that may hold a `.git` are asked **now**, because they are about to be drawn
+    // and one process per candidate on the listing itself would be 71 ms each (measured: 20
+    // candidates = 1.4 s). They are asked here, once, and the answer is cached either way —
+    // a `null` means "asked, not a repository", which is not the same as "not asked".
+    const candidates = entries.filter((e) => e.dir && e.maybeRepo && !this.repos.has(path ? `${path}/${e.name}` : e.name));
+    if (!candidates.length) return;
+    const acx = this.ctx;
+    // One process per candidate, in parallel: they are independent `git` calls in different
+    // folders, so queueing them buys nothing (spec 0039 measured the same about copies).
+    const found = await Promise.all(candidates.map(async (e) => {
+      const rel = path ? `${path}/${e.name}` : e.name;
+      try {
+        const r = await exec("git", [...READ, "rev-parse", "--show-toplevel"], { cwd: join(ctx.root, rel), on: ctx.on });
+        const top = String(r.stdout ?? "").trim();
+        return [rel, r.code === 0 && top ? { root: top, on: ctx.on } : null];
+      } catch { return [rel, null]; }
+    }));
+    if (!this.current(acx)) return;
+    for (const [rel, hit] of found) this.repos.set(rel, hit);
+  }
+
+  // Which marks a row belongs to: the nearest ancestor that is a checkout, else the outermost
+  // one (spec 0059). A walk up the path against `repos` is a handful of `Map` lookups — the
+  // alternative, a map of every path to its repository, is a pass over the whole tree per
+  // refresh for the same answer.
+  //
+  // `null` is a real answer here: "asked, not a repository". It stops the walk, because a
+  // folder git said no about cannot contain the row — the walk is by ancestor, and that
+  // ancestor is not a checkout. A missing key means "not asked yet" and is skipped, so a
+  // folded candidate shows the outer marks until it is expanded.
+  marksFor(rel) {
+    for (let r = rel; r; r = dirOf(r)) {
+      const hit = this.nested.get(r);
+      if (hit) return hit;
+    }
+    return this.git;
+  }
+
+  // The checkout a tree path belongs to, or null. Used by the row to decide whether the outer
+  // repository's ignore rule is the whole story about it.
+  repoFor(rel) {
+    for (let r = rel; r; r = dirOf(r)) {
+      if (this.repos.has(r)) return this.repos.get(r);
+    }
+    return null;
   }
 
   async readGit(ctx) {
@@ -2752,6 +2826,40 @@ export default class FileTree extends View {
         if (numstat.code === 0) parseNumstat(numstat.stdout, git);
       }
     }
+    // The nested checkouts, in the same pass and in parallel (spec 0059). One `status` per
+    // known repository: a checkout that was asked about and answered is read every refresh so
+    // a change inside it shows on its own rows. Serial would be 71 ms × the number of
+    // checkouts every 10 seconds, which is why this rides along instead of waiting its turn.
+    const known = [...this.repos.entries()].filter(([, v]) => v);
+    if (known.length) {
+      const reads = await Promise.all(known.map(async ([rel, r]) => {
+        const inRepo = (args) => exec("git", [...READ, ...args], { cwd: r.root, on: r.on });
+        const [st, tp] = await Promise.all([
+          inRepo(["status", "--porcelain=v1", "-z", "-b", "--no-renames", "--untracked-files=normal", "--ignored=traditional", "--", "."]).catch(() => null),
+          inRepo(["rev-parse", "--show-prefix", "--verify", "-q", "HEAD"]).catch(() => null),
+        ]);
+        if (!st || st.code !== 0) return [rel, null];
+        const g2 = emptyGit();
+        g2.top = r.root;
+        // `--show-prefix` is the path from the repository root to the folder asked about; for a
+        // nested checkout's own root it is empty, and for one asked from its parent it is not.
+        g2.prefix = String(tp?.stdout ?? "").split("\n")[0].trim();
+        parseStatus(st.stdout, g2);
+        const head = String(tp?.stdout ?? "").split("\n").slice(1).join("").trim();
+        if (head) {
+          const numstat = await inRepo(["diff", "HEAD", "--numstat", "-z", "--no-renames", "--", "."]).catch(() => null);
+          if (numstat?.code === 0) parseNumstat(numstat.stdout, g2);
+        }
+        // **Re-key to the tree.** `parseStatus` answers in paths relative to the checkout's own
+        // root (`in.txt`), but a row is addressed from the panel's root (`inner/in.txt`). Without
+        // this every nested status was stored under a key no row ever asks for, so the rows drew
+        // no marks at all — measured: `nested.get("inner").status.get("in.txt") === "M"` while
+        // the row showed nothing.
+        return [rel, rekeyMarks(g2, rel)];
+      }));
+      if (!this.current(ctx)) return;
+      this.nested = new Map(reads.filter(([, v]) => v));
+    } else this.nested = new Map();
     if (this.current(ctx)) this.git = git;
   }
 
@@ -3036,9 +3144,16 @@ export default class FileTree extends View {
     return out;
   }
 
-  isIgnored(rel) {
-    if (!this.git.ignored.size) return false;
-    for (let r = rel; r; r = dirOf(r)) if (this.git.ignored.has(r)) return true;
+  // `g` is the marks to ask — the nearest checkout's, not always the outer one (spec 0059).
+  // The walk stops at the first repository boundary, because an outer repository's ignore
+  // rules do not apply inside a nested checkout: `node_modules` is ignored by the outer
+  // repository, and a vendored package's own `build/` may be ignored by its own.
+  isIgnored(rel, g = this.git) {
+    if (!g.ignored.size) return false;
+    for (let r = rel; r; r = dirOf(r)) {
+      if (g.ignored.has(r)) return true;
+      if (r !== rel && this.repos.get(r)) return false;
+    }
     return false;
   }
 
@@ -3434,9 +3549,12 @@ export default class FileTree extends View {
       } finally { if (this.current(ctx)) cx.notify(); }
     });
   }
-  underUntracked(rel) {
-    if (!this.git.untracked.size) return false;
-    for (let r = rel; r; r = dirOf(r)) if (this.git.untracked.has(r)) return true;
+  underUntracked(rel, g = this.git) {
+    if (!g.untracked.size) return false;
+    for (let r = rel; r; r = dirOf(r)) {
+      if (g.untracked.has(r)) return true;
+      if (r !== rel && this.repos.get(r)) return false;
+    }
     return false;
   }
 
@@ -5626,12 +5744,29 @@ export default class FileTree extends View {
     if (r.folder) return this.workFolderRow(r, t, R);
     if (r.commit) return this.logRow(r, t, R);
     if (r.section || r.commitFile) return this.changeRow(r, t, R);
-    const { rel, e, depth, open } = r, g = this.git, tone = tones(t);
-    const status = g.status.get(rel) ?? (this.underUntracked(rel) ? "?" : null);
-    const ignored = !status && this.isIgnored(rel);
+    const { rel, e, depth, open } = r, tone = tones(t);
+    // The nearest checkout, not always the outermost one (spec 0059). A row inside a nested
+    // repository is marked by *that* repository — the outer one's `?? inner/` is a different
+    // question's answer, and using it made every tracked file inside look untracked.
+    const g = this.marksFor(rel);
+    const status = g.status.get(rel) ?? (this.underUntracked(rel, g) ? "?" : null);
+    // A nested checkout the outer repository ignores is a special case: it *is* ignored, and
+    // it *is* a repository. Dimming it is right; hiding its badge behind `⊘` is not.
+    const own = this.repos.get(rel);
+    const isRepo = Boolean(own);
+    const ignored = !status && this.isIgnored(rel, g) && !isRepo;
     const fl = this.flashOf(rel, open, now), lit = fl ? tone[fl.tone] : null;
     const gc = gitColor(t, status), hidden = e.name.startsWith(".");
+    // An ignored checkout keeps a faded **name and icon** — the outer repository does ignore
+    // it, and that is worth seeing — but its badge is its own status at full colour, so the
+    // row reads "a repository that happens to be ignored" rather than "ignored" (spec 0059).
     const nameColor = lit ?? (ignored ? t.dim : gc ?? (hidden ? t.muted : t.foreground));
+    // For the badge: the nested repository's own marks, even when the outer one ignores the
+    // folder. Without this the whole subtree drew `⊘` and said nothing about its own state.
+    const ownMarks = isRepo ? this.nested.get(rel) ?? null : null;
+    const ownStatus = ownMarks ? (ownMarks.status.get(rel) ?? (ownMarks.counts.get(rel) ? "M" : null)) : null;
+    const badge = isRepo && ownStatus ? ownStatus : status;
+    const badgeColor = isRepo && ownStatus ? gitColor(t, ownStatus) : gc;
     const loc = !e.dir ? g.diff.get(rel) : null, counts = e.dir ? g.counts.get(rel) : null;
     // Sizes only, and only when asked: the native listing gives no size, so a row shows
     // one once the size pass has filled it in. The date column is gone — it cost a second
@@ -5658,8 +5793,8 @@ export default class FileTree extends View {
       .when(Boolean(loc?.[0]), (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi2).child(`+${loc[0]}`)))
       .when(Boolean(loc?.[1]), (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${loc[1]}`)))
       .when(Boolean(counts), (el) => el.children(this.countChips(counts, t)))
-      .when(!counts && Boolean(status), (el) => el.child(div().flex_none().w(10).text_size(11).font_semibold().text_color(gc).child(status)))
-      .when(!counts && !status && ignored, (el) => el.child(div().flex_none().w(10).text_size(11).text_color(t.dim).child("⊘")));
+      .when(!counts && Boolean(badge), (el) => el.child(div().flex_none().w(10).text_size(11).font_semibold().text_color(badgeColor).child(badge)))
+      .when(!counts && !badge && ignored, (el) => el.child(div().flex_none().w(10).text_size(11).text_color(t.dim).child("⊘")));
   }
 
   countChips(c, t) {

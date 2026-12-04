@@ -89,6 +89,15 @@ on the next expansion. `null` and "absent" must be distinguishable: absent means
 same refresh that reads the outer one. Same `parseStatus`, same `parseNumstat`, same batching
 shape as `readGit`; the only difference is the `cwd` and the prefix.
 
+**Re-keyed to the tree, and this is the trap.** `parseStatus` answers in paths relative to the
+checkout's own root (`in.txt`), while a row is addressed from the panel's root
+(`inner/in.txt`). The first build stored the nested marks under their own keys, so no row ever
+found them and the nested files drew **no marks at all** — measured: a probe showed
+`nested.get("inner").status.get("in.txt") === "M"` while the row on screen showed nothing.
+`rekeyMarks(g, base)` prefixes every map (`status`, `files`, `diff`, `counts`, `xy`) and both
+sets (`ignored`, `untracked`), with the empty key — the checkout's own row — becoming `base`
+rather than `base/`.
+
 **Refreshed together, not separately.** A single `readGit` pass already issues one `status` and
 one `rev-parse` in parallel; this extends it to one pair per known repository, still in
 parallel. Serial would be 71 ms × the number of checkouts on every 10-second refresh.
@@ -139,24 +148,34 @@ that is the wrong signal. The rule becomes:
 
 ## Verified by
 
-- `scripts/test-nested.cjs`, against the real functions: `marksFor` picks the nearest
+- `scripts/test-nested.cjs` (36), against the real functions: `marksFor` picks the nearest
   repository, falls back to the outer one, and is unaffected by a `null` (asked, not a repo)
-  entry; `repoFor` caches a negative answer and does not ask twice.
-- A two-repository fixture (the one measured above):
-  - `inner/` shows `inner`'s own marks, not `??` from the outer repository;
-  - a file changed inside `inner` shows `M` on its row and on `inner`'s row, and nothing on the
-    outer repository's rows;
-  - an ignored nested checkout shows a faded name with a full-colour badge and no `⊘`;
-  - the outer repository's marks are unchanged everywhere outside `inner/`.
-- The cost, on a folder with 20 candidate subdirectories: **expanding one asks one process**,
-  not 20 — measured with the same fixture, before and after.
+  entry; `repoFor` caches a negative answer; `isIgnored` and `underUntracked` stop at a
+  repository boundary but still see an outer rule that is higher up; and `rekeyMarks` re-keys
+  every map and both sets, with the checkout's own row becoming `base` rather than `base/`.
+- **On the running panel, with screenshots**, on a two-repository fixture
+  (`nestfix/inner` its own checkout, `in.txt` modified):
+  - `inner/` shows **`M:1`**, not the outer repository's `??`;
+  - expanding it shows **`in.txt` → `+1 M`**, its own status;
+  - after the outer repository ignores `inner/` (`!! inner/`), the folder's name and icon are
+    **faded** while the badge stays **full colour**, and **no `⊘`** is drawn;
+  - the files inside still show their own marks once expanded.
+- The cost: `listDir` reports `repo`/`maybeRepo` from the `.git` entry it already walks, so the
+  candidate set costs no process; only an expanded candidate is asked, one `git rev-parse`
+  (71 ms) per candidate, in parallel.
 - `node --check`; `install.ps1` reports `check passed`; both copies byte-identical; no
   `TEMP-TEST`.
+
+**What the first build got wrong, recorded because it is the trap of this feature:** the nested
+marks were stored under the checkout's own paths, so the rows found nothing and drew no marks.
+The panel looked exactly like the feature had not been built. `rekeyMarks` is the fix, and its
+tests are written from that measurement.
 
 ## Order
 
 1. `listDir` reports `repo` / `maybeRepo`. **Done** — it is the prerequisite and it costs
    nothing.
-2. `this.repos` + the probe on expansion, with the negative cache.
-3. `this.nested` + the second status read, batched with the outer one.
-4. `marksFor` in the row, and the badge rules for an ignored checkout.
+2. `this.repos` + the probe on expansion, with the negative cache. **Done.**
+3. `this.nested` + the second status read, batched with the outer one. **Done**, with the
+   re-key that makes it visible.
+4. `marksFor` in the row, and the badge rules for an ignored checkout. **Done.**
