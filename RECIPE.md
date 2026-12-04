@@ -1010,6 +1010,30 @@ its own `config.json`. No network.
   `Alt+L` did not move the keyboard onto the panel; without the flag, identical. Keep the
   branch (it is what makes the flag safe) and leave the flag out until a pass can show it
   working.
+- **A root `on_mouse_down("left")` that calls `handle.focus()` ends every drag in the text.**
+  Measured in 0068: a drag across a line in the `Editor` selected nothing, while the same
+  drag in a terminal pane selected text and a double-click in the editor selected a word.
+  The press starts the drag, the editor takes the keyboard for it, and the root handler takes
+  it back — `blur` ends the drag. `Ctrl+C` after a double-click was dead for the same reason.
+  The test cannot be `this.editing`: the root handler runs before the editor's `focus` event.
+  It has to be geometric, and the point must be `e.local_position` — `e.position` is window
+  coordinates, and comparing it to the panel's own `this.width` never matches.
+- **`TextView` reports `on_selection_change(null)` when it loses the keyboard.** Opening a
+  popup takes the keyboard, so a menu that reads the live selection when it opens finds it
+  gone — `Copy` drew dim on a selection still visibly highlighted. Keep the last non-empty
+  selection (ignore the `null`) and carry a snapshot into the popup; do not read the live
+  selection at press time.
+- **`drag.ps1` does not drag.** It moves with `SetCursorPos`, which produces no
+  `WM_MOUSEMOVE`, so nothing is dragged — a terminal pane selected text only because the
+  press and release happened to be enough there. `drag3.ps1` moves with
+  `mouse_event(0x0001, dx, dy)`, which does produce moves and does select in both the
+  `Editor` and a `TextView`. Use `drag3.ps1` to prove a drag, and read a silent `drag.ps1`
+  as "the harness never dragged", not "the panel ignored it".
+- **The screenshot is the window's client area, 1:1, at this DPI.** `herdr-app shot` writes
+  2378×1489 for a 2400×1500 window whose client area is 2378×1489, so a point measured in
+  the PNG maps to the screen as `png + client origin` (measured `(101, 60)` here). Adding the
+  origin twice, or none, puts every click on a different row — this cost most of a session
+  in 0068. Confirm with `wr2.ps1` before trusting a coordinate.
 
 ## Done when
 

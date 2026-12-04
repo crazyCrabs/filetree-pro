@@ -1972,6 +1972,24 @@ const TREE_SHARE = 0.4;
 // still a file; past that the bar stops instead of letting one side vanish.
 const HALF_MIN = 120;
 
+// Whether a window-space point lands on the text, as data rather than as a closure so the
+// two layouts can be tested without a window (spec 0068).
+//
+// `box` is `{ x, y, w, h, wide, split }`: the file half's origin and size in window px,
+// whether the panel drew two columns, and the tree's share when it did not. The tab strip,
+// the find bar, the notice, the Markdown commands and the change line are all *above or
+// below* the text inside the file half, and none of them is a place a drag should select
+// from — but treating them as text is harmless (a press there selects nothing anyway),
+// while treating text as chrome is the bug this exists to fix. So the whole file half
+// counts, and the test is only about which half that is.
+function inTextArea(x, y, box) {
+  if (!box || !box.w || !box.h) return false;
+  if (x < box.x || x >= box.x + box.w) return false;
+  if (y < box.y || y >= box.y + box.h) return false;
+  if (box.wide) return x >= box.x + box.split;
+  return y >= box.y + box.split;
+}
+
 // The diff, line by line, numbered. `git diff` output is hunks of context, "-" and "+"
 // lines; the numbers restart at each @@ and count each side separately. The rows the
 // panel draws are these, so a frame only touches what is on screen.
@@ -2310,6 +2328,82 @@ export default class FileTree extends View {
 
   doc() { return this.docs?.find((d) => d.id === this.active) ?? null; }
 
+  // The text a copy would take, or `""` (spec 0068). Two views, two sources: the source
+  // editor holds a selection as a UTF-16 range, and the rendered Markdown view reports its
+  // own through `on_selection_change` into `this.mdSel`.
+  //
+  // Read from the states, not from a cached string: a copy is rare enough that one extra
+  // slice costs nothing, and a cache is one more thing that can outlive the document it
+  // came from — the trap the drafts and the undo slot both had to be taught about.
+  selectedText() {
+    const d = this.doc();
+    if (!d) return "";
+    if (d.code) {
+      const r = d.code.selected_range();
+      if (!r || r.start === r.end) return "";
+      return d.code.value().slice(r.start, r.end);
+    }
+    // The rendered view: the selection recorded by `on_selection_change` (spec 0068). It
+    // survives the popup taking the keyboard, which is why it is not read live.
+    return this.mdSel?.text ?? "";
+  }
+
+  // Puts the selection on the clipboard and answers whether there was one. The answer is
+  // what dims the menu's `Copy` row, so it is not decoration (spec 0068).
+  copySelection(cx) {
+    const text = this.selectedText();
+    if (!text) return false;
+    cx.write_to_clipboard(text);
+    return true;
+  }
+
+  // `Select all` from the text menu (spec 0068). The source view takes a range; the rendered
+  // Markdown view has no range to set — its selection belongs to the `TextView` — so it is
+  // told to select everything through the same `Ctrl+A` the widget already handles. There is
+  // no API for it, so the rendered view falls back to copying the whole document, which is
+  // what "select all then copy" would have done anyway.
+  selectAll(cx) {
+    const d = this.doc();
+    if (!d) return;
+    if (d.code) {
+      const len = d.code.value().length;
+      d.code.set_selected_range({ start: 0, end: len });
+    } else if (d.md) {
+      // The rendered view keeps its source in `md`, not `text` — `openDoc` returns before
+      // building an editor, so `text` is null for a Markdown file shown rendered.
+      this.mdSel = { text: d.md, range: { start: 0, end: d.md.length } };
+    }
+    cx.notify();
+  }
+
+  // Whether a point on the panel is in the text (spec 0068). The point must be the panel's
+  // **local** position, not `e.position`: `this.width` is the panel's own size, and comparing
+  // a window coordinate against it is how the first build failed — a right-click at window
+  // x=2050 was measured against a 728px panel and never counted as text.
+  //
+  // Both numbers are window px, so no zoom division is needed; they are only compared to
+  // each other. The split is recomputed from the same numbers `render` uses instead of
+  // calling `treePx()`, which *writes* `this.bodyH` as a side effect — a press handler has no
+  // business changing layout state.
+  textRegion(p) {
+    if (!this.file) return false;
+    const wide = this.width / (settings().zoom ?? 1) >= SPLIT_MIN;
+    const split = wide
+      ? Math.round((this.width - 1) * TREE_SHARE)
+      : this.treePxAt(frameLook().header + SPLIT_BAR);
+    return inTextArea(p?.x ?? 0, p?.y ?? 0, { x: 0, y: 0, w: this.width, h: this.height, wide, split });
+  }
+
+  // `treePx` without the write (spec 0068). Kept beside it rather than inlined so the two
+  // cannot disagree about the share or the minimum: a press that lands on the tree half and
+  // one that lands on the file half have to be divided where the renderer divided them.
+  treePxAt(used) {
+    const room = Math.max(2 * HALF_MIN, Math.round((this.height || 700) - used));
+    const want = this.treeH > 0 ? this.treeH : Math.round(room * TREE_SHARE);
+    return Math.round(Math.max(HALF_MIN, Math.min(room - HALF_MIN, want)));
+  }
+
+
   get code() { return this.doc()?.code ?? null; }
   set code(v) { const d = this.doc(); if (d) d.code = v; }
   get base() { return this.doc()?.base ?? null; }
@@ -2433,6 +2527,10 @@ export default class FileTree extends View {
     this.findOpen = false; this.findReplace = false; this.findTyping = false;
     this.find = { query: "", to: "", cs: false, word: false, regex: false, matches: [], at: -1, error: null, count: 0 };
     this.findInput = null; this.replaceInput = null;
+    // The rendered Markdown view's selection, reported by `on_selection_change` (spec 0068).
+    // `null` means "nothing selected"; a document switch clears it, because it describes
+    // what is on screen and the screen has changed.
+    this.mdSel = null;
     // The Changes view's split: which section is folded, and how tall the diff was dragged.
     // The diff's height is a number of pixels the person set; 0 means "automatic", where the
     // list and the diff share what is left.
@@ -2461,7 +2559,7 @@ export default class FileTree extends View {
     // branches is not a per-session mood.
     this.logLimit = LOG_PAGE; this.moreAsked = 0;
     this.logScope = { all: Boolean(prefs.logAll) };
-    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0; this.seenClip = shared(`${NAME}.clip`)?.n ?? 0; this.seenRename = shared(`${NAME}.rename`)?.n ?? 0; this.seenPaste = shared(`${NAME}.paste`)?.n ?? 0; this.seenDuplicate = shared(`${NAME}.duplicate`)?.n ?? 0; this.seenDiff = shared(`${NAME}.diff`)?.n ?? 0; this.seenAdd = shared(`${NAME}.addfiles`)?.n ?? 0; this.seenRenamed = shared(`${NAME}.renamed`)?.n ?? 0; this.seenTabMenu = shared(`${NAME}.tabmenu`)?.n ?? 0; this.seenAnswer = shared(`${NAME}.answer`)?.n ?? 0;
+    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0; this.seenClip = shared(`${NAME}.clip`)?.n ?? 0; this.seenRename = shared(`${NAME}.rename`)?.n ?? 0; this.seenPaste = shared(`${NAME}.paste`)?.n ?? 0; this.seenDuplicate = shared(`${NAME}.duplicate`)?.n ?? 0; this.seenDiff = shared(`${NAME}.diff`)?.n ?? 0; this.seenAdd = shared(`${NAME}.addfiles`)?.n ?? 0; this.seenRenamed = shared(`${NAME}.renamed`)?.n ?? 0; this.seenTabMenu = shared(`${NAME}.tabmenu`)?.n ?? 0; this.seenAnswer = shared(`${NAME}.answer`)?.n ?? 0; this.seenTextMenu = shared(`${NAME}.textmenu`)?.n ?? 0;
     this.input = InputState.new({ placeholder: "Filter files" });
     this.input.on("change", (_e, cx) => this.search(this.input.value(), cx));
     this.input.on("submit", (_e, cx) => this.jump(cx));
@@ -3698,6 +3796,28 @@ export default class FileTree extends View {
       open.headAt = now;
       this.readHead(open, cx);
     }
+    // A text menu row was pressed (spec 0068). `copy` reads the selection *now*, not when
+    // the popup opened: one code path serves the menu and any future chord, and a copy taken
+    // at press time cannot be the one from a document that has since been closed.
+    //
+    // Read from `tick`, not from `render`: the popup is a second copy of the mod, and this
+    // branch has to run once when its answer arrives. In `render` it would run on *every*
+    // frame, and the `cx.notify()` a selection change needs is refused there — the host
+    // reports "This view could not be re-rendered" and the panel keeps the old drawing.
+    const txt = shared(`${NAME}.textmenu`);
+    if (txt && txt.n !== this.seenTextMenu) {
+      this.seenTextMenu = txt.n;
+      // `copy` carries the text the menu snapshotted (spec 0068). Reading the selection here
+      // instead would read it after the popup stole the keyboard, which is the bug that made
+      // `Copy` do nothing in the rendered view.
+      if (txt.act === "copy") {
+        if (typeof txt.text === "string" && txt.text) cx.write_to_clipboard(txt.text);
+      }
+      else if (txt.act === "all") this.selectAll(cx);
+      else if (txt.act === "find") this.openFind(cx);
+      cx.notify();
+      dirty = true;
+    }
     if (this.showSize && this.view === "tree") this.pumpSizes(cx);
     if (dirty) cx.notify();
   }
@@ -4053,6 +4173,9 @@ export default class FileTree extends View {
     this.flushDraft();
     this.active = id;
     this.editing = false; this.warned = false;
+    // A selection belongs to the text that was on screen, so the rendered view's copy goes
+    // with it (spec 0068). The source view's selection travels inside its `EditorState`.
+    this.mdSel = null;
     // The change line belongs to the file on screen, so stepping starts over for a new one
     // (spec 0047). A stale line number would make the first `›` jump somewhere arbitrary.
     if (d.markLine !== undefined) d.markLine = undefined;
@@ -4409,6 +4532,23 @@ export default class FileTree extends View {
       } catch (e) { notify({ title: "Could not open the file", body: String(e?.message ?? e), level: "error", timeout: 4000 }); this.show(rel, cx); }
       cx.notify();
     });
+  }
+
+  // The text menu (spec 0068): a right-click on the preview. Three rows, and the first one
+  // dims when there is nothing selected. The popup is a second copy of the mod, so every
+  // answer comes back through `shared(NAME.textmenu)` and is performed by the panel.
+  openTextMenu() {
+    const d = this.doc();
+    if (!d) return;
+    // Snapshot the selection **now** (spec 0068). Opening the popup takes the keyboard, and
+    // a `TextView` that loses the keyboard reports `on_selection_change(null)` — so a menu
+    // that read the live selection would find it gone by the time it was drawn, and `Copy`
+    // would be dim on a selection the person could still see highlighted. The snapshot is
+    // also what `Copy` acts on, so the text copied is the text that was highlighted.
+    const picked = this.selectedText();
+    const menu = { text: true, hasSel: Boolean(picked), picked, source: Boolean(d.code) };
+    const rows = this.menuRows(menu).length;
+    openOverlay({ mod: MOD, kind: "popup", width: 170, height: rows * 28 + 10, props: { menu } });
   }
 
   openMenu(rel, dir, link) {
@@ -7279,6 +7419,29 @@ export default class FileTree extends View {
   menuRows(m) {
     const rows = [];
     const add = (id, label, run) => rows.push({ id, label, run, on: true });
+    // The text menu (spec 0068): a right-click on the preview. Its rows are about the text,
+    // not about a file, so it is a branch here rather than a second renderer — the popup
+    // already knows how to draw rows, walk them from the keyboard and close first.
+    //
+    // `Copy` is dim with nothing selected rather than absent: the row is how the gesture is
+    // discovered, and a menu whose rows move under the pointer is worse than a dim one.
+    if (m.text) {
+      // `Copy` sends the snapshot taken when the menu opened, not a live read: by the time
+      // the row is pressed the `TextView` has long since lost its keyboard and its
+      // selection (spec 0068). The panel writes it; the popup only carries it.
+      const copy = () => { if (m.hasSel) setShared(`${NAME}.textmenu`, { act: "copy", text: m.picked, n: Date.now() }); };
+      rows.push({ id: "t-copy", label: "Copy", on: Boolean(m.hasSel), run: copy });
+      // `Select all` is a source-view row only. `EditorState` has `set_selected_range`, so the
+      // whole file really is selected and the selection is drawn; `TextView` has no such
+      // call, so the rendered view would have had a row that said "select all" and only
+      // recorded the text for a later copy — a row whose name does not describe it. Drag a
+      // sentence there and press Copy, which is what the row was for.
+      if (m.source) {
+        add("t-all", "Select all", () => setShared(`${NAME}.textmenu`, { act: "all", n: Date.now() }));
+        add("t-find", "Find…", () => setShared(`${NAME}.textmenu`, { act: "find", n: Date.now() }));
+      }
+      return rows;
+    }
     // The project menu (spec 0064): nothing was clicked, so there is no entry to act on —
     // only the folder on screen. `m.rel` is null here, which is why the new-file rows name
     // the root explicitly instead of going through `dirOf(rel)`.
@@ -7603,7 +7766,27 @@ export default class FileTree extends View {
       .track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
       // A click anywhere in the panel that no row claims (the summary, the gaps) still
       // puts the keyboard here, so `d` / `n` work without pressing a row first.
-      .on_mouse_down("left", (_e, cx) => { this.handle.focus(); cx.notify(); })
+      //
+      // **Except in the text** (spec 0068). A press on the text is the press that starts a
+      // selection drag, and the editor has already taken the keyboard for it; taking it back
+      // here blurs the editor, which ends its drag and is why nothing could be selected or
+      // copied. The test is a region rather than `this.editing` because this handler runs
+      // before the editor's own `focus` event can set that flag.
+      .on_mouse_down("left", (e, cx) => {
+        if (this.textRegion(e.local_position)) return;
+        this.handle.focus();
+        cx.notify();
+      })
+      // The text's own right-click (spec 0068). The `Editor` and the `TextView` own their
+      // pointer events, so a handler on `textRow` never runs; the panel root does, and the
+      // same region test says whether the press was on the text. `stop_propagation` keeps
+      // the editor's default menu (which has none) out of the way.
+      .on_mouse_down("right", (e, cx) => {
+        if (!this.textRegion(e.local_position)) return;
+        cx.stop_propagation();
+        this.openTextMenu();
+        cx.notify();
+      })
       // The diff's drag lives here, not on the bar: `on_mouse_move` is delivered only while
       // its own element is hovered, so a bar-mounted handler stops the moment the pointer
       // reaches the diff below it. The root hears every move in the panel.
@@ -7661,7 +7844,26 @@ export default class FileTree extends View {
       // `raw_html(false)`: HTML inside a Markdown file shows as tags rather than being
       // rendered. `file-editor` does the same, and a half-rendered tag is harder to reason
       // about than a visible one (spec 0041).
-      : this.md !== null ? div().id("ft-md").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).child(TextView.markdown("ft-md-text", this.md).raw_html(false).selectable(true))
+      : this.md !== null ? div().id("ft-md").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).child(TextView.markdown("ft-md-text", this.md).raw_html(false).selectable(true)
+        // The rendered view reports its own selection, and this is the only way to hear it
+        // (spec 0068). `null` arrives when it is cleared and when it is whitespace alone —
+        // the host's rule, and the right one: copying three spaces is never what was meant.
+        //
+        // Kept on the panel rather than in the document because a selection is about what
+        // is on screen; a document restored from `globalThis.__filetreeDocs` must not carry
+        // a selection from a mount that no longer exists.
+        .on_selection_change((sel, cx) => {
+          // A **non-empty** selection is recorded and kept (spec 0068). A `null` is ignored:
+          // the popup takes the keyboard, and a `TextView` that loses it reports `null`
+          // *before* the press handler runs — so clearing on `null` made `Copy` dim on a
+          // selection the person could still see highlighted, and pressing it copied
+          // nothing. The stale-selection risk is handled where it actually matters: the
+          // record is cleared when the document changes, and `Select all`/a new drag
+          // overwrite it.
+          if (!sel) return;
+          this.mdSel = { text: sel.text, range: sel.range ?? null };
+          cx.notify();
+        }))
       : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…"))
       .when(Boolean(ruler), (el) => el.child(ruler));
     const fileHalf = v_flex().flex_1().min_h(0).min_w(0)
@@ -7854,8 +8056,7 @@ export default class FileTree extends View {
   treePx(used = 0) {
     const room = Math.max(2 * HALF_MIN, Math.round((this.height || 700) - used));
     this.bodyH = room;
-    const want = this.treeH > 0 ? this.treeH : Math.round(room * TREE_SHARE);
-    return Math.round(Math.max(HALF_MIN, Math.min(room - HALF_MIN, want)));
+    return this.treePxAt(used);
   }
 
   // Dragging the bar. Same shape as `moveDiffDrag`: the delta is divided by the zoom because

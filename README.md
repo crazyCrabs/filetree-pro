@@ -448,6 +448,25 @@ its own Rust binary (syntect); this mod is pure JavaScript and has no tokenizer,
 tints the side (`+` green, `−` red) and leaves the text in the theme's foreground.
 That reads better at 12px anyway, and it costs nothing on a 1,500-line diff.
 
+## Copy text out of a file
+
+Select text in the preview and right-click it:
+
+| Row | What it does |
+|---|---|
+| **Copy** | puts the selection on the clipboard |
+| **Select all** | selects the whole file (source view only) |
+| **Find…** | opens the find bar (source view only) |
+
+**Copy** is dim with nothing selected rather than missing, so the row is where the
+gesture is discovered. Drag to select, or double-click a word. A rendered Markdown
+file offers **Copy** alone: its text view has no programmatic "select all", and a row
+that named something it could not do would be worse than one row fewer.
+
+`Ctrl+C` works too, once the editor has the keyboard — which is what a click in the
+text now gives it. Before this, every press in the panel took the keyboard back, so a
+drag selected nothing and `Ctrl+C` after a double-click did nothing.
+
 ## Select several
 
 | Do this | To |
