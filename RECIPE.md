@@ -645,6 +645,22 @@ its own `config.json`. No network.
   stayed 0 while the box was plainly on screen. The panel root's own `on_size_change`
   works. Anywhere else, derive the height from `this.height` and the chrome you already
   know, and write it back to a field so the drag and the layout agree.
+- **A child `div` does not fill the height of an `h_flex` row, and `absolute` percentages do
+  not place.** Four layouts were tried for the change ruler (spec 0052) and three of them drew
+  **one** bar out of three:
+  - `div().w(8)` beside an `Editor` in an `h_flex` — the box is as tall as the row's own
+    sizing, not the editor's, and `h_full()` did not change that (measured ~160px where the
+    text had ~400).
+  - `absolute().top(0).bottom(0).right(0)` with `top("4.5%")` on the bars — the container
+    got a box, and still one bar drew. A **pixel** `top(20)`/`top(100)` did land correctly, so
+    the percentage is what fails to resolve, not the positioning.
+  - `flex_grow(n)` on spacer and bar, and `h(0) + flex_grow(1)` cells — one bar each.
+  What works is a **fixed-height column**: `div().h(200).flex().flex_col()` holding rows of
+  `h(gap)` and `h(4)`, with the offsets computed in JS. No measurement, no percentage, no
+  grow factor. If a strip must be a map, do the arithmetic yourself.
+- **`on_size_change` never fires on a strip with an `id` either**, even one that looks stable
+  (`ft-ruler`). The root's handler is the only one that runs; a probe on the strip logged
+  nothing while the strip was plainly on screen. Do not build a layout that waits for it.
 - **`this.width` is window px; a threshold chosen as logical px needs `/ zoom`.** The
   layout reports the panel scaled by the zoom, so `this.width >= 560` at zoom 1.54 splits
   at 363 logical px — two 181 px columns, which is what the number was picked to avoid.

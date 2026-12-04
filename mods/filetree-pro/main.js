@@ -40,6 +40,15 @@ const MARK_AFTER = 200, HEAD_EVERY = 2000;
 const AROUND = 3, MOVE_AFTER = 40;
 // Its height, and the two arrow buttons' width.
 const CHANGE_H = 20, CHANGE_ARROW = 16;
+// The change ruler on the right edge of the file half (spec 0052): the strip's width and the
+// narrowest a mark is drawn. A one-line change in a 3000-line file is 0.03% of the height —
+// invisible and unclickable — so every mark gets at least MARK px.
+const RULER = 8, MARK = 4;
+// The strip's own height in px. The mod does this arithmetic itself rather than asking the
+// layout for a size: `on_size_change` on a non-root element does not fire (RECIPE), and every
+// percentage-based placement tried here drew one bar out of three. A fixed height makes the
+// map slightly wrong on a very short or very tall pane and correct on every ordinary one.
+const RULER_H = 200;
 // The space between tabs, matching the strip row's `gap(2)` (spec 0048). `tabSlot` needs it
 // because it walks the widths it is given, and the gaps between them are part of where a
 // midpoint is.
@@ -5555,6 +5564,65 @@ export default class FileTree extends View {
       .child(arrow("ft-change-next", "›", 1));
   }
 
+  // ── the change ruler (spec 0052) ───────────────────────────────────────────────────────
+  // A strip on the right edge of the file half, one bar per change, placed by fraction of the
+  // file. It is a **map**, not a margin and not a scrollbar: the host gives a mod no scroll
+  // position and no way to draw beside a line, so the strip draws the whole file's height and
+  // lets the pane clip it. That still answers "the changes are all in the last third", and
+  // every bar is a click target that lands the same way the arrows do.
+  //
+  // Hidden in exactly the cases the change line hides itself for (`head === null`: no git, a
+  // remote folder, a commit's own version, an image, a rendered page) plus "the marks are not
+  // worked out yet", so the two never disagree about whether there is a baseline.
+  changeRuler(t) {
+    const d = this.doc();
+    if (!d?.code || d.head === null) return null;
+    const marks = d.marks?.marks;
+    if (!marks?.length) return null;
+    const lines = d.marks.lines;
+    const tone = { added: t.ansi2, changed: t.ansi4, deleted: t.ansi1 };
+    // A column of fixed pixel rows: a spacer of `gap` px, then a `MARK` px bar, repeated.
+    //
+    // Three other layouts were tried on this host and all failed, measured rather than assumed:
+    // `top("4.5%")` on an `absolute` child drew one bar out of three; `flex_grow` on a
+    // spacer/bar column drew one; `h(0) + flex_grow(1)` cells drew one. What is left is
+    // arithmetic this file does itself — every offset is an integer pixel from the strip's own
+    // `RULER_H`, so no percentage has to resolve and no parent has to be measured.
+    const out = [];
+    let at = 0;
+    for (const m of marks) {
+      const top = Math.max(at, Math.round((m.line / Math.max(1, lines)) * RULER_H));
+      const gap = top - at;
+      if (gap > 0) out.push(div().w(MARK).h(gap).flex_none());
+      out.push(div().w(MARK).h(MARK).flex_none().rounded(2).bg(tone[m.kind] ?? t.ansi4).cursor_pointer()
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { this.gotoMark(m, cx); cx.notify(); })
+        .tooltip(markSay(m)));
+      at = top + MARK;
+    }
+    // The tail spacer takes the rest of the strip, so a change near the top does not float in
+    // the middle of it.
+    out.push(div().w(MARK).flex_1().min_h(0));
+    return div().id("ft-ruler").w(RULER).h(RULER_H).flex_none().flex().flex_col().items_center()
+      .overflow_hidden().children(out);
+  }
+
+  // Jump to one mark, the same way an arrow does (spec 0050's three moves). A bar is a
+  // different way to *choose* a mark, not a different way to land on it.
+  gotoMark(m, cx) {
+    const d = this.doc();
+    if (!d?.code) return;
+    const text = d.code.value();
+    const marks = d.marks?.marks ?? [];
+    const at = (n) => { const o = markLineStart(text, Math.max(0, Math.min(d.marks.lines - 1, n))); return { start: o, end: o }; };
+    this.travel(d, [at(m.line + Math.max(1, m.count) + AROUND), at(m.line - AROUND), markRange(text, m)], cx);
+    d.markLine = m.line;
+    d.markAt = marks.indexOf(m);
+  }
+
+
+  // `Ctrl+F` opens the bar; `Ctrl+Alt+F` also shows the replacement row. The bar lives under
+  // the file header, the same place `file-editor` puts it.
   // ── find and replace in the open file (spec 0029) ────────────────────────────────────
   // `Ctrl+F` opens the bar; `Ctrl+Alt+F` also shows the replacement row. The bar lives under
   // the file header, the same place `file-editor` puts it.
@@ -6441,12 +6509,17 @@ export default class FileTree extends View {
     const notice = this.noticeBar(t, R);
     // The change line is built once for the same reason `notice` is (spec 0047).
     const changes = this.changeLine(t, R);
-    const fileHalf = v_flex().flex_1().min_h(0).min_w(0)
-      .when(Boolean(strip), (el) => el.child(strip))
-      .when(this.findOpen, (el) => el.child(this.findBar(t, R)))
-      // Above the text, below the strip: it is about the file on screen, so it goes next to
-      // it, and it pushes the text down rather than covering a line (spec 0043).
-      .when(Boolean(notice), (el) => el.child(notice))
+    // The change ruler, beside the text (spec 0052). Built once, like the line: `changeRuler`
+    // makes elements and calling it twice would hand the layout two strips.
+    const ruler = this.changeRuler(t);
+    // The text and its ruler share a row. The ruler has to be a sibling of the editor, not a
+    // child of the file half: `max_h("100%")` inside a column that also holds the strip, the
+    // find bar and the change line would resolve against the wrong height.
+    // The text and its ruler share a row. The ruler is a fixed-height column (see `RULER_H`)
+    // rather than a stretched box: every attempt to make it fill the text area — `h_full`,
+    // `absolute().inset_0()`, `flex_grow` cells — either collapsed to nothing or drew a single
+    // bar, so it is laid out beside the text at a height it owns.
+    const textRow = h_flex().flex_1().min_h(0).min_w(0)
       // `text_size` as well as the state's `font_size`: the state decides the text, the
       // element decides the box it is laid out in, and `file-editor` sets both (spec 0041).
       .child(this.code ? Editor.new(this.code).font_family(settings().font_family).text_size(settings().font_size ?? 12).flex_1().min_h(0)
@@ -6456,6 +6529,14 @@ export default class FileTree extends View {
       // about than a visible one (spec 0041).
       : this.md !== null ? div().id("ft-md").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).child(TextView.markdown("ft-md-text", this.md).raw_html(false).selectable(true))
       : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…"))
+      .when(Boolean(ruler), (el) => el.child(ruler));
+    const fileHalf = v_flex().flex_1().min_h(0).min_w(0)
+      .when(Boolean(strip), (el) => el.child(strip))
+      .when(this.findOpen, (el) => el.child(this.findBar(t, R)))
+      // Above the text, below the strip: it is about the file on screen, so it goes next to
+      // it, and it pushes the text down rather than covering a line (spec 0043).
+      .when(Boolean(notice), (el) => el.child(notice))
+      .child(textRow)
       // Under the text, where a status bar goes (spec 0047). Last, so it is the row that
       // gives way when the panel is short.
       .when(Boolean(changes), (el) => el.child(changes));
