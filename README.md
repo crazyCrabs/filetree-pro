@@ -122,6 +122,12 @@ keyboard. Merge these into `mod:filetree-pro` in `~/.config/herdr-app/keys.json`
 own chords in it must not be replaced. A chord added while Herdr is running is not picked up —
 `herdr-app do app.restart` applies it.
 
+The Markdown chords (`Ctrl+B`, `Ctrl+I`, `` Ctrl+` ``, `Ctrl+/`, `Ctrl+Shift+D`, `Ctrl+K`,
+`Ctrl+Alt+X`, `Ctrl+Shift+7/8/9`, `Ctrl+Alt+L`) need **no** entry here: the panel's own key
+handler sees them while the editor has the keyboard. So do `Ctrl+F`, `Ctrl+W` and the tree's
+single-letter keys. The seven above are the ones that must work *from anywhere*, which is what
+`keys.json` buys.
+
 ### The icons it needs
 
 The tree draws its file and folder icons from the **`file-icons`** mod
@@ -198,6 +204,10 @@ While a file is open:
 | `Ctrl+/` | comment or uncomment the selected lines |
 | `Ctrl+Shift+D` | duplicate the selected lines below |
 | `Ctrl+B` / `Ctrl+I` | **bold** / *italic* around the selection, in Markdown |
+| `Ctrl+Alt+X` | ~~strikethrough~~ around the selection, in Markdown |
+| `Ctrl+K` | turn the selection into a `[text](url)` link, in Markdown |
+| `Ctrl+Shift+7` / `8` / `9` | bulleted / numbered / task list, in Markdown; pressing again undoes it, and a task ticks |
+| `Ctrl+Alt+L` | open the `http(s)` address under the caret in the browser |
 | `` Ctrl+` `` | `code` around the selection, in Markdown |
 | `(` `[` `{` `"` `'` | with text selected, wrap it in the pair instead of replacing it |
 | `Enter` | in a Markdown list, continue it (`-`, `*`, `+`, `1.`, `- [ ]`); on an empty item, end it |

@@ -24,7 +24,7 @@ Only **two files** differ from upstream:
 | File | Why |
 |---|---|
 | `main.js` | editing, saving, file creation, rename, cut/copy/paste, the Changes view, the lane graph |
-| `mod.json` | `title`, `forked_from` instead of `cloned_from` |
+| `mod.json` | `title`, `forked_from` instead of `cloned_from`, and a `palette` list (spec 0054) |
 
 Everything else — `icons.js`, `bridge.ts`, `config.json`, the SVGs, the Material
 Icon Theme licence — is upstream's, byte for byte. Keep it that way: the smaller

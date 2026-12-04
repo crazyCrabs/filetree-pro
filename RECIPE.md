@@ -960,6 +960,32 @@ its own `config.json`. No network.
   probe whose body has not changed writes nothing — and one whose file was removed by hand
   never recreates it, because it still remembers the old text. Write with `expected: null` and
   no comparison while probing: a log that is skipped is a log that lies about being live.
+- **Patching the installed copy from a Python heredoc turns `\\n` into a real newline.** The
+  shell's heredoc and Python's own string escapes both act on the text, so a JS template
+  literal meant to be `` `${a}\n${b}` `` arrived split across two source lines — a syntax
+  error, which Herdr reports only as the panel keeping its old drawing. `node --check` on the
+  installed copy caught it; nothing else did, and the probe looked like a mod that was
+  ignoring its command. Use `String.fromCharCode(10)` inside generated code, and always run
+  `node --check` on the installed file after patching it.
+- **A mod command reaches exactly one copy of the panel.** `nextCommand()` is one loop per
+  mounted view, so `herdr-app do filetree-pro.x` answering `{"ok": true}` does not say which
+  panel got it. With two copies on screen — which is the normal case in a wide layout — a
+  probe that writes a file from `this` may be reporting the copy nobody is looking at. Give
+  each instance its own log file name, or drive one panel at a time.
+- **Keyboard injection can stop working for a whole session, and the baseline is the control.**
+  In this session `ctrl-b` did nothing with the caret visibly in the editor, and so did
+  `ctrl-s`; the *same* window with the previous commit installed behaved identically, which
+  is what ruled out a regression. Before spending time on a chord, install the baseline and
+  try the same chord there. A harness that injects keys is a test rig, not the app.
+- **`frame/palette` reads `mods/*/mod.json` once, at start, and caches it.** A `palette` key
+  added to a mod does not appear in `Ctrl+Shift+P` after `app.restart` — the shipped frame is
+  replaced from the app's own copy at start. Verify a palette entry by replaying
+  `modEntry`'s checks against the installed file, not by opening the palette.
+- **`"focusable": true` alone does nothing measurable here.** With the flag set and the
+  `"focus"` branch present, `handle.is_focused()` still answered `false` after a click, and
+  `Alt+L` did not move the keyboard onto the panel; without the flag, identical. Keep the
+  branch (it is what makes the flag safe) and leave the flag out until a pass can show it
+  working.
 
 ## Done when
 

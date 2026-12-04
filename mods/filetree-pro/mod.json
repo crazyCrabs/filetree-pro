@@ -1,11 +1,49 @@
 {
   "place": "none",
+  "title": "filetree-pro",
+  "version": "0.1.0",
+  "palette": [
+    {
+      "title": "Files: Next Change",
+      "command": "filetree-pro.next-change",
+      "group": "Files",
+      "words": "git diff head change jump next"
+    },
+    {
+      "title": "Files: Previous Change",
+      "command": "filetree-pro.prev-change",
+      "group": "Files",
+      "words": "git diff head change jump previous"
+    },
+    {
+      "title": "Files: Next Match",
+      "command": "filetree-pro.find-next",
+      "group": "Files",
+      "words": "find search next match"
+    },
+    {
+      "title": "Files: Previous Match",
+      "command": "filetree-pro.find-prev",
+      "group": "Files",
+      "words": "find search previous match"
+    },
+    {
+      "title": "Files: Select Next Same",
+      "command": "filetree-pro.next-same",
+      "group": "Files",
+      "words": "select word occurrence cursor"
+    },
+    {
+      "title": "Files: Open Link at Cursor",
+      "command": "filetree-pro.open-link",
+      "group": "Files",
+      "words": "url browser website open"
+    }
+  ],
   "overlay": {
     "width": 210,
     "height": 206
   },
-  "title": "filetree-pro",
-  "version": "0.1.0",
   "forked_from": {
     "name": "filetree",
     "repo": "https://github.com/cybertron288/herdr-mods",

@@ -235,18 +235,44 @@ edits. Not in the panel header: the header describes the folder, and this descri
   - `alt-f3` → `Alt+F3`, `ctrl-shift-g` → `Ctrl+Shift+G`, `ctrl-/` → `Ctrl+/`;
   - an unknown single letter is uppercased rather than dropped.
 - A real-panel pass, on screenshots:
-  - `Alt+L` from the terminal beside the panel moves focus onto it, and `j`/`k` then move the
-    tree's cursor — the keyboard arrived;
-  - `Ctrl+Shift+P` lists the five commands, and picking `Files: Next Change` jumps to the next
-    change;
-  - the `›` arrow's tooltip reads `Next change (Alt+F3)`;
-  - a Markdown file shows the toolbar row and a `.txt` file does not;
-  - `Ctrl+K` on a selection produces `[text](url)`, `Ctrl+Shift+7/8/9` toggle the three lists,
-    `Ctrl+Alt+X` wraps `~~`, and `Ctrl+Alt+L` with the caret in a URL opens the browser.
+  - a Markdown file in source mode shows the nine-button row (`B` `I` `S` `</>` `Link`,
+    `• List` `1. List` `☐ Tasks`); a `.txt` file and a rendered Markdown preview show none;
+  - clicking the row's `B` on `# Links` produced `**# Links**` and the change line read
+    `+1 −1 · 1 change` — the button goes through `editCommand`, not a second path;
+  - clicking `• List` on a line prefixed it with `- `.
+- **Driven through `nextCommand()`, not the keyboard.** Keyboard injection was unreliable in
+  this session's window — `Ctrl+B` on the *0053 baseline* also did nothing, with the caret
+  visibly in the editor (the status line moved), so it is the injection harness and not this
+  change. Each of the eleven commands answered `{"ok": true}` from
+  `herdr-app do filetree-pro.<name>`, and a temporary `test-*` command ran the real functions
+  inside the loaded mod and wrote their answers out:
+  - `urlAt` over the real `link.md`: offsets 20/30/40/50 inside the address answer
+    `https://github.com/cytron288/herdr-mods`, offset 0 (the `# Links` line) answers `null`,
+    and offset 70 inside `file:///C:/Windows` answers `null` — `file:` is refused;
+  - `strike` on `hello` → `~~hello~~`; `link` on `hello` → `[hello](url)`;
+  - `bullets` on `a\nb\nc` → `- a\n- b\n- c`; `numbers` → `1. a\n2. b\n3. c`;
+  - `tasks` on `- a\n- b` → `- [ ] a\n- [ ] b`; again on `- [ ] a\n- [ ] b` →
+    `- [x] a\n- [x] b`.
 - `node --check`; `install.ps1` reports `check passed`; both copies byte-identical; no
   `TEMP-TEST`.
-- `test-marks` (61), `test-tabs` (126), `test-edit` (99 + this spec's), `test-indent` (21),
-  `test-watch` (26), `test-paste` (27) still pass.
+- `test-marks` (61), `test-tabs` (126), `test-edit` (145 — 99 before this spec),
+  `test-indent` (21), `test-watch` (26), `test-paste` (27) still pass.
+
+### Two things this pass did not confirm
+
+- **The palette list.** `mod.json`'s six entries parse, and each passes `frame/palette`'s
+  `modEntry` check when its logic is replayed against the installed file — but `Ctrl+Shift+P`
+  in the running app did not list them. `frame/palette` is a shipped frame mod that reads
+  `mods/*/mod.json` once at start and caches the answer, so a `palette` key added to a mod is
+  not picked up by `app.restart`; the shipped frame is replaced at start from the app's own
+  copy. That is host behaviour, not something this mod can change, and the declaration is the
+  same shape `file-editor` ships.
+- **`focusable: true`.** It was added and then **taken back out**: with it in place the panel
+  still answered `handle.is_focused() === false` after a click, exactly as it did without it,
+  and `Alt+L` did not move the keyboard onto it either. Since the `"focus"` branch is the half
+  that makes `focusable` safe and it is harmless on its own, the branch stays and the flag
+  does not — shipping a flag that does not do what it says is worse than not shipping it. If
+  a later pass finds the pane-go path working, the flag is one line to put back.
 
 ## What this deliberately does not do
 

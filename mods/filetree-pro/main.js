@@ -11,7 +11,7 @@ import { v_flex, h_flex, Editor, EditorState, InputState, Input, Scrollbar, Scro
 // so sizes still need a process — see `pumpSizes`.
 import { readdir, mkdir } from "fs/promises";
 import ICONS from "./icons.js"; // copied from the file-icons mod (mods cannot import across folders)
-import { spaces, panes, agents, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, layout, home, appHome, props, run, notify, openOverlay, closeOverlay, shared, setShared, nextCommand } from "herdr";
+import { spaces, panes, agents, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, layout, home, appHome, props, run, notify, openOverlay, closeOverlay, shared, setShared, nextCommand, keys } from "herdr";
 
 const NAME = "filetree"; // shared keys and localStorage stay "filetree", so other mods keep working
 const MOD = "filetree-pro"; // this mod's own folder, overlays and config
@@ -422,6 +422,56 @@ function position(text, at) {
   return { line, column: end - from + 1 };
 }
 
+// A chord as a person reads it: `alt-f3` → `Alt+F3`, `ctrl-shift-g` → `Ctrl+Shift+G`,
+// `ctrl-/` → `Ctrl+/` (spec 0054).
+//
+// **Not `file-editor`'s `formatShortcut`.** That one is 51 lines because it covers three
+// platforms' modifier glyphs (`⌘`, `⌥`, `⇧`), key sequences and a modifier-only stroke. This
+// panel shows one chord in one tooltip on one platform, so a smaller function is the honest
+// size — and it must not print `⌘` on a machine that has no such key.
+//
+// The order is the order people say them in, not the order they are written in: `Ctrl+Alt+X`
+// rather than `Alt+Ctrl+X`.
+function chordLabel(chord) {
+  const text = String(chord ?? "");
+  if (!text) return "";
+  const mods = { ctrl: "Ctrl", control: "Ctrl", alt: "Alt", shift: "Shift", cmd: "Cmd", super: "Super", win: "Win", platform: "Cmd" };
+  const held = [], rest = [];
+  for (const part of text.split("-")) {
+    const lower = part.toLowerCase();
+    if (mods[lower]) held.push(mods[lower]);
+    else rest.push(part);
+  }
+  // `ctrl--` is Ctrl and the minus key: the split leaves an empty part at the end.
+  const key = rest.length === 1 && rest[0] === "" ? "-"
+    : rest.map((part) => (part.length === 1 ? part.toUpperCase() : part.charAt(0).toUpperCase() + part.slice(1))).join("-");
+  return [...held, key].filter(Boolean).join("+");
+}
+
+// The chords `key()` handles itself, with no `keys.json` entry. `hint` consults these second,
+// because a tooltip for one of them would otherwise show nothing — and these cannot be
+// rebound by the person, so this table cannot drift from the binding: it **is** the binding.
+const OWN = {
+  find: "ctrl-f", close: "ctrl-w", save: "ctrl-s", comment: "ctrl-/", duplicate: "ctrl-shift-d",
+  bold: "ctrl-b", italic: "ctrl-i", code: "ctrl-`", strike: "ctrl-alt-x", link: "ctrl-k",
+  bullets: "ctrl-shift-7", numbers: "ctrl-shift-8", tasks: "ctrl-shift-9", "open-link": "ctrl-alt-l",
+  "next-change": "alt-f3", "prev-change": "alt-shift-f3",
+};
+
+// A tooltip that names its chord, looked up rather than typed out (spec 0054). A hard-coded
+// map would drift the first time someone rebinds; `keys()` is what is actually bound, and
+// `OWN` covers the chords this file binds itself. A command with neither gets no suffix,
+// which is correct — a button whose action has no chord should not claim one.
+//
+// A `keys` value with a space is a chord *sequence* (`ctrl-k ctrl-s`), which one tooltip line
+// cannot show, so it is skipped.
+function hint(text, command) {
+  let bound = null;
+  try { bound = keys().find((k) => k.action === `${MOD}.${command}` && !k.keys.includes(" ")); } catch {}
+  const chord = bound?.keys ?? OWN[command];
+  return chord ? `${text} (${chordLabel(chord)})` : text;
+}
+
 // Puts `mark` on both sides of the selection, or takes it off when it is there already —
 // around the selection or just inside it. With nothing selected it is the word under the
 // cursor, and with no word there an empty pair with the cursor in it.
@@ -528,6 +578,102 @@ function commentLines(text, sel, token) {
     : { start: Math.max(span.start, sel.start + (all ? grew : open.length + 1)),
         end: Math.max(span.start, sel.start + (all ? grew : open.length + 1)) };
   return { range: span, insert: out, select };
+}
+
+// A Markdown link from the selection (spec 0054). A selected address becomes the target and
+// the cursor waits for the text; anything else becomes the text and `url` is selected, ready
+// to be typed over.
+function linkAt(text, sel) {
+  let { start, end } = sel;
+  if (start === end) ({ start, end } = wordAt(text, start) ?? sel);
+  const inner = text.slice(start, end);
+  // A whole selection that is an address: `[](https://…)` with the caret in the brackets.
+  if (/^(https?:\/\/|www\.)\S+$/.test(inner)) {
+    return { range: { start, end }, insert: `[](${inner})`, select: { start: start + 1, end: start + 1 } };
+  }
+  const at = start + inner.length + 3;
+  return { range: { start, end }, insert: `[${inner}](url)`, select: { start: at, end: at + 3 } };
+}
+
+// One list item's shape: indentation, marker, task box, and the text after it. The marker and
+// the box are optional, which is what lets a plain line be read by the same expression.
+const ITEM = /^([ \t]*)(?:([-*+]|\d+[.)])[ \t]+(?:(\[[ xX]\])[ \t]+)?)?(.*)$/;
+
+// Makes the selected lines a list of `kind` — "bullet", "number" or "task" — or takes them
+// back out when every non-blank line already is one (spec 0054). Tasks are the exception:
+// a second press ticks them, a third un-ticks, because "make it a task" and "do it" are two
+// things a person wants from the same chord.
+//
+// A mixed selection is made uniform rather than toggled: one bullet and one plain line become
+// two bullets, because that is what the selection asked for. Blank lines are left alone
+// unless the whole span is blank.
+function list(text, sel, kind) {
+  const span = linesOf(text, sel), rows = text.slice(span.start, span.end).split("\n");
+  const parsed = rows.map((row) => {
+    const cr = row.endsWith("\r"), m = ITEM.exec(cr ? row.slice(0, -1) : row);
+    return { indent: m[1], marker: m[2] ?? null, box: m[3] ?? null, rest: m[4], cr, blank: !m[2] && !m[4].trim() };
+  });
+  const used = parsed.filter((p) => !p.blank), on = used.length ? used : parsed;
+  const is = (p) => (kind === "task" ? Boolean(p.box)
+    : kind === "number" ? /^\d/.test(p.marker ?? "") && !p.box
+    : /^[-*+]$/.test(p.marker ?? "") && !p.box);
+  const all = on.every(is), ticked = on.every((p) => p.box && p.box !== "[ ]");
+  let count = 0;
+  const out = parsed.map((p) => {
+    if (!on.includes(p)) return p.indent + p.rest + (p.cr ? "\r" : "");
+    let lead = "";
+    if (kind === "task") lead = all ? `${p.marker} ${ticked ? "[ ]" : "[x]"} ` : `${/^[-*+]$/.test(p.marker ?? "") ? p.marker : "-"} [ ] `;
+    else if (!all) lead = kind === "number" ? `${++count}. ` : "- ";
+    return p.indent + lead + p.rest + (p.cr ? "\r" : "");
+  }).join("\n");
+  const grew = out.length - (span.end - span.start);
+  const select = rows.length > 1 ? { start: span.start, end: span.start + out.length }
+    : { start: Math.max(span.start, sel.start + grew), end: Math.max(span.start, sel.end + grew) };
+  return { range: span, insert: out, select };
+}
+
+// Every `http`/`https` address in the text, with its offsets (spec 0054).
+//
+// The edge cases are the reason this is a generator and not one regex: a trailing `.` or `,`
+// is punctuation rather than part of the address, a balanced `)` belongs to it and an
+// unbalanced one does not, and `http://` with no host is not an address at all. **Only
+// `http`/`https`** — handing a `file://` from file content to the system opener is a
+// different feature with a different risk, and `file-editor` refuses it for the same reason.
+function* urls(text) {
+  for (const match of text.matchAll(/\bhttps?:\/\/[^\s<>"'`]+/gi)) {
+    let url = match[0].replace(/[.,:;!?*]+$/, "");
+    const balance = { ")": 0, "]": 0, "}": 0 };
+    const closes = { "(": ")", "[": "]", "{": "}" };
+    if (/[)\]}]/.test(url)) {
+      for (const ch of url) {
+        if (Object.hasOwn(balance, ch)) balance[ch]--;
+        else if (Object.hasOwn(closes, ch)) balance[closes[ch]]++;
+      }
+      while (balance[url.at(-1)] < 0) {
+        balance[url.at(-1)]++;
+        url = url.slice(0, -1).replace(/[.,:;!?*]+$/, "");
+      }
+    }
+    // A host is required: `http://` in prose is not something to open.
+    if (!/^https?:\/\/(?:\[[0-9a-f:.]+\]|[^/?#()[\]{}\\]+)/i.test(url)) continue;
+    yield { url, start: match.index, end: match.index + url.length };
+  }
+}
+
+// The address the selection touches, or null (spec 0054). Only the caret's own line is
+// scanned, because a selection spanning lines has no single address and matching one in the
+// neighbourhood would open something the person was not pointing at.
+function urlAt(text, sel) {
+  const { start, end } = sel;
+  const before = start > 0 ? Math.max(text.lastIndexOf("\n", start - 1), text.lastIndexOf("\r", start - 1)) + 1 : 0;
+  const line = text.slice(before, Math.min(...["\n", "\r"].map((ch) => {
+    const at = text.indexOf(ch, start);
+    return at < 0 ? text.length : at;
+  })));
+  for (const found of urls(line)) {
+    if (start >= before + found.start && end <= before + found.end) return found.url;
+  }
+  return null;
 }
 
 // A copy of the selected lines under them, with the selection in the copy.
@@ -2141,6 +2287,18 @@ export default class FileTree extends View {
         else if (c === "find-next") this.stepFind(1, cx);
         else if (c === "find-prev") this.stepFind(-1, cx);
         else if (c === "next-same") this.selectNextSame(cx);
+        // Spec 0054. `focus` arrives when `pane.go` moves onto this panel, and it is the
+        // other half of `"focusable": true` — without it the pane takes the keyboard and
+        // hands it to nobody, so every keystroke is swallowed.
+        //
+        // `editing = false` is deliberate: arriving by keyboard means the tree has the
+        // keyboard, not the editor. `e` still puts the caret in the text.
+        else if (c === "focus") { this.handle.focus(); this.editing = false; }
+        // The two spec 0054 commands that are reachable by name as well as by chord. Both
+        // are guarded by the same things their `key()` route is: a Markdown file that is
+        // editable for the five commands, any editor for the link.
+        else if (c === "strike" || c === "link" || c === "bullets" || c === "numbers" || c === "tasks") this.editCommand(c, cx);
+        else if (c === "open-link") this.openLink(cx);
         cx.notify();
       }
     });
@@ -4383,13 +4541,32 @@ export default class FileTree extends View {
     // editor before a mod sees it (measured — see the spec).
     if (ctrl && this.file && this.editing) {
       const shiftKey = Boolean(e.modifiers?.shift);
+      const altKey = Boolean(e.modifiers?.alt);
+      // The chords spec 0054 added are matched on `keystroke`, not on `key`. `Ctrl+Shift+7`
+      // reports `key` as `&` on a US layout and `7` on a German one; the chord is the same
+      // thing on both, and it is the spelling a key binding uses. `cmd` is how the host spells
+      // the platform modifier everywhere, so it is folded into `ctrl` here — the same
+      // equivalence the `ctrl` flag above already makes.
+      const stroke = String(e.keystroke ?? "").replace(/^cmd-/, "ctrl-");
       const name = k === "/" ? "comment"
         : k === "d" && shiftKey ? "duplicate"
         : k === "b" && !shiftKey ? "bold"
         : k === "i" && !shiftKey ? "italic"
         : k === "`" && !shiftKey ? "code"
+        : stroke === "ctrl-alt-x" ? "strike"
+        : stroke === "ctrl-k" ? "link"
+        : stroke === "ctrl-shift-7" ? "bullets"
+        : stroke === "ctrl-shift-8" ? "numbers"
+        : stroke === "ctrl-shift-9" ? "tasks"
         : null;
       if (name && this.editCommand(name, cx)) { cx.stop_propagation(); return; }
+      // The address under the caret, opened in the browser (spec 0054). A command, not a
+      // `Ctrl`+click: the editor owns its mouse events, but a chord reaches the mod.
+      if (stroke === "ctrl-alt-l" && this.code) {
+        this.openLink(cx);
+        cx.stop_propagation();
+        return;
+      }
     }
     // Cut / Copy / Paste. These are the desktop's shortcuts, so they must not reach the
     // editor or the search box while either has the keyboard — the check comes before the
@@ -5584,7 +5761,7 @@ export default class FileTree extends View {
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => { this.stepMark(by, cx); cx.notify(); }))
       .when(!can, (el) => el.opacity(0.4))
-      .tooltip(by > 0 ? "Next change" : "Previous change")
+      .tooltip(hint(by > 0 ? "Next change" : "Previous change", by > 0 ? "next-change" : "prev-change"))
       .child(label);
     return h_flex().id("ft-change").h(CHANGE_H).flex_none().w_full().px(8).gap(6).items_center()
       .border_t(1).border_color(t.border).text_size(11).text_color(t.dim)
@@ -5846,6 +6023,22 @@ export default class FileTree extends View {
     return true;
   }
 
+  // Opens the web address under the caret (spec 0054). A command rather than a
+  // `Ctrl`+click: the editor owns its mouse events, so a click never reaches a mod — but a
+  // chord does. `open_url` itself refuses anything that is not an absolute `http`/`https`
+  // URL with a host, which is the second guard after `urlAt`'s.
+  //
+  // No `cx.notify()`: opening a browser changes nothing on this panel, and a re-render here
+  // would repaint the whole tree to say so.
+  openLink(cx) {
+    const d = this.doc();
+    if (!d?.code) return false;
+    const url = urlAt(d.code.value(), d.code.selected_range());
+    if (!url) { notify({ title: "No web link here", body: "Put the cursor in an http:// or https:// address", level: "info", timeout: 2000 }); return false; }
+    try { cx.open_url(url); } catch (e) { notify({ title: "Could not open the link", body: String(e?.message ?? e), level: "error", timeout: 3000 }); }
+    return true;
+  }
+
   // Runs one named command against the active document. The selection and the text come from
   // the live editor, so a command always acts on what is on screen.
   editCommand(name, cx) {
@@ -5863,6 +6056,13 @@ export default class FileTree extends View {
     else if (name === "bold" && markdown) edit = wrapMark(text, sel, "**");
     else if (name === "italic" && markdown) edit = wrapMark(text, sel, "*");
     else if (name === "code" && markdown) edit = wrapMark(text, sel, "`");
+    // Spec 0054. `strike`, `link` and the three list toggles are Markdown-only, like the
+    // three above: `~~x~~` in a `.ts` file is a bitwise double negation, not emphasis.
+    else if (name === "strike" && markdown) edit = wrapMark(text, sel, "~~");
+    else if (name === "link" && markdown) edit = linkAt(text, sel);
+    else if (name === "bullets" && markdown) edit = list(text, sel, "bullet");
+    else if (name === "numbers" && markdown) edit = list(text, sel, "number");
+    else if (name === "tasks" && markdown) edit = list(text, sel, "task");
     return this.applyEdit(edit, cx);
   }
 
@@ -5983,6 +6183,30 @@ export default class FileTree extends View {
 
   // One row: the query, the count, the toggles, the arrows. `Ctrl+F` again closes it; `Esc`
   // closes it and puts the keyboard back in the text.
+  // A row of Markdown commands above the text (spec 0054). `file-editor` has the same nine
+  // buttons in the same order, and they exist because a chord nobody knows is not a feature:
+  // a person who has not read the keys table will not find bold.
+  //
+  // Shown only for a Markdown file that can be edited. A read-only one gets no row, because
+  // every button in it would do nothing — and a row of dead buttons is worse than none.
+  mdBar(t, R) {
+    const d = this.doc();
+    if (!d?.code || d.base === null) return null;
+    if (!/\.(md|markdown|mdx)$/i.test(d.rel)) return null;
+    const b = (name, label, tip) => this.button(`ft-md-${name}`, label, hint(tip, name), false, (cx) => this.editCommand(name, cx), t, R);
+    return h_flex().id("ft-mdb").flex_none().h(30).px(4).gap(2).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+      .child(b("bold", "B", "Bold"))
+      .child(b("italic", "I", "Italic"))
+      .child(b("strike", "S", "Strikethrough"))
+      .child(b("code", "</>", "Inline code"))
+      .child(div().flex_none().w(1).h(14).bg(t.border))
+      .child(b("link", "Link", "Link"))
+      .child(div().flex_none().w(1).h(14).bg(t.border))
+      .child(b("bullets", "• List", "Bulleted list"))
+      .child(b("numbers", "1. List", "Numbered list"))
+      .child(b("tasks", "☐ Tasks", "Task list"));
+  }
+
   findBar(t, R) {
     const f = this.find;
     const toggle = (id, label, on, tip, act) => h_flex().id(id).h(20).px(5).items_center().rounded(4).cursor_pointer().text_size(11)
@@ -6461,7 +6685,7 @@ export default class FileTree extends View {
       .when(Boolean(this.file), (el) => el
         .child(btn("ft-newfile", "+", "New file (n) · Shift+n for a folder", false, (cx) => this.newThing("file", cx)))
         .when(this.md !== null, (el) => el.child(btn("ft-source", "Source", "Edit this Markdown as text (e)", false, (cx) => this.edit(cx))))
-        .when(Boolean(this.code), (el) => el.child(btn("ft-save", "Save", this.dirty ? "Save (Ctrl+S)" : "No changes to save", this.dirty, (cx) => this.save(cx))))
+        .when(Boolean(this.code), (el) => el.child(btn("ft-save", "Save", this.dirty ? hint("Save", "save") : "No changes to save", this.dirty, (cx) => this.save(cx))))
         .when(Boolean(this.code) && this.base === null, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).tooltip(this.fileRev ? "A commit's version cannot be saved over the working file" : this.on ? "This folder is on another machine" : "Too large to edit here").child("read-only")))
         .when(Boolean(this.code), (el) => el.child(btn("ft-edit", "✎", this.editing ? "Leave the editor (Esc)" : "Edit (e)", this.editing, (cx) => (this.editing ? this.code?.blur() : this.edit(cx)))))
         .when(Boolean(this.code), (el) => el.child(btn("ft-reload", "↺", this.fileRev ? "Read this commit's version again (r)" : "Reload from disk (r)", false, (cx) => this.show(this.file, cx, false, false, this.fileRev))))
@@ -6568,6 +6792,9 @@ export default class FileTree extends View {
     // The change ruler, beside the text (spec 0052). Built once, like the line: `changeRuler`
     // makes elements and calling it twice would hand the layout two strips.
     const ruler = this.changeRuler(t);
+    // The Markdown commands, above the text (spec 0054). Built once for the same reason as
+    // `notice` and `changes`.
+    const mdBar = this.mdBar(t, R);
     // The text and its ruler share a row. The ruler has to be a sibling of the editor, not a
     // child of the file half: `max_h("100%")` inside a column that also holds the strip, the
     // find bar and the change line would resolve against the wrong height.
@@ -6592,6 +6819,9 @@ export default class FileTree extends View {
       // Above the text, below the strip: it is about the file on screen, so it goes next to
       // it, and it pushes the text down rather than covering a line (spec 0043).
       .when(Boolean(notice), (el) => el.child(notice))
+      // The Markdown commands sit with the text they edit (spec 0054): the header describes
+      // the folder, this describes the file.
+      .when(Boolean(mdBar), (el) => el.child(mdBar))
       .child(textRow)
       // Under the text, where a status bar goes (spec 0047). Last, so it is the row that
       // gives way when the panel is short.

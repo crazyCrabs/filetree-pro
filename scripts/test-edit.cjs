@@ -12,11 +12,11 @@ const vm = require("node:vm");
 const source = fs.readFileSync("mods/filetree-pro/main.js", "utf8")
   .replace(/^import .*$/gm, "")
   .replace("export default class FileTree", "class FileTree")
-  + "\nglobalThis.__editTests = { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem, nextSame, position, FileTree };\n";
+  + "\nglobalThis.__editTests = { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem, nextSame, position, linkAt, list, urlAt, chordLabel, hint, FileTree };\n";
 
 const sandbox = { View: class View {} };
 vm.runInNewContext(source, sandbox, { filename: "main.js" });
-const { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem, nextSame, position, FileTree } =
+const { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem, nextSame, position, linkAt, list, urlAt, chordLabel, hint, FileTree } =
   sandbox.__editTests;
 
 let pass = 0, fail = 0;
@@ -418,6 +418,102 @@ const applied = ({ text, edit: e }) => {
   check("an offset past the end clamps to the last column", p("ab", 99) === "1:3");
   check("a CRLF text counts the line after the newline", p("a\r\nb", 3) === "2:1");
 }
+
+// ── linkAt (spec 0054) ──────────────────────────────────────────────────────────────────
+{
+  const l = (text, sel) => {
+    const e = linkAt(text, sel);
+    return `${range(e.range)}|${JSON.stringify(e.insert)}|${range(e.select)}`;
+  };
+  check("a selection becomes [text](url) with url selected",
+    l("alpha beta", { start: 0, end: 5 }) === '0-5|"[alpha](url)"|8-11');
+  check("a selected URL becomes [](url) with the caret in the brackets",
+    l("https://example.com", { start: 0, end: 19 }) === '0-19|"[](https://example.com)"|1-1');
+  check("a www. address is treated as an address too",
+    l("www.example.com", { start: 0, end: 15 }) === '0-15|"[](www.example.com)"|1-1');
+  check("a collapsed caret takes the word under it",
+    l("alpha beta", { start: 2, end: 2 }) === '0-5|"[alpha](url)"|8-11');
+  check("a collapsed caret with no word makes an empty link",
+    l("   ", { start: 1, end: 1 }) === '1-1|"[](url)"|4-7');
+  check("the selection stays put when the text already ends in a URL",
+    l("see https://a.b", { start: 4, end: 17 }) === '4-17|"[](https://a.b)"|5-5');
+}
+
+// ── list (spec 0054) ───────────────────────────────────────────────────────────────────
+{
+  const apply = (text, sel, kind) => {
+    const e = list(text, sel, kind);
+    return e ? text.slice(0, e.range.start) + e.insert + text.slice(e.range.end) : null;
+  };
+  const all = (text, kind) => ({ start: 0, end: text.length });
+  const plain = "a\nb\nc";
+  check("bullets prefixes every line", apply(plain, all(plain), "bullet") === "- a\n- b\n- c");
+  check("bullets again takes them out", apply("- a\n- b\n- c", { start: 0, end: 13 }, "bullet") === "a\nb\nc");
+  check("numbers count up", apply(plain, all(plain), "number") === "1. a\n2. b\n3. c");
+  check("numbers again takes them out", apply("1. a\n2. b\n3. c", { start: 0, end: 16 }, "number") === "a\nb\nc");
+  check("tasks make unchecked boxes", apply("- a\n- b", { start: 0, end: 7 }, "task") === "- [ ] a\n- [ ] b");
+  check("tasks again ticks them", apply("- [ ] a\n- [ ] b", { start: 0, end: 15 }, "task") === "- [x] a\n- [x] b");
+  check("tasks a third time un-ticks them", apply("- [x] a\n- [x] b", { start: 0, end: 15 }, "task") === "- [ ] a\n- [ ] b");
+  check("tasks on plain lines adds the bullet as well",
+    apply("a\nb", { start: 0, end: 3 }, "task") === "- [ ] a\n- [ ] b");
+  // A mixed selection is made uniform, not toggled: one bulleted and one plain line are two
+  // bullets after the press, because that is what the selection asked for.
+  check("a mixed selection is made uniform", apply("- a\nb", { start: 0, end: 5 }, "bullet") === "- a\n- b");
+  // Blank lines are left alone, and do not count towards "all of them are bullets".
+  check("a blank line inside the selection stays blank",
+    apply("a\n\nb", { start: 0, end: 4 }, "bullet") === "- a\n\n- b");
+  check("a blank line does not stop a second press from toggling off",
+    apply("- a\n\n- b", { start: 0, end: 8 }, "bullet") === "a\n\nb");
+  check("indentation is kept", apply("  a\n  b", { start: 0, end: 7 }, "bullet") === "  - a\n  - b");
+  check("CRLF text keeps its carriage returns",
+    apply("a\r\nb", { start: 0, end: 4 }, "bullet") === "- a\r\n- b");
+  // A single line with the caret on it: the caret moves with the text it was in.
+  {
+    const text = "alpha";
+    const e = list(text, { start: 2, end: 2 }, "bullet");
+    check("a single line gets one marker", text.slice(0, e.range.start) + e.insert === "- alpha");
+    check("the caret follows the inserted marker", e.select.start === 4, String(e.select.start));
+  }
+  // `1)` is a numbered marker too, and a task with a box is not a plain bullet.
+  check("a 1) list counts as numbered", apply("1) a\n2) b", { start: 0, end: 9 }, "number") === "a\nb");
+  // A task line turned into a plain bullet drops its box: the press asked for a bullet, and
+  // `- [ ] a` is not one.
+  check("a task becomes a plain bullet without its box", apply("- [ ] a", { start: 0, end: 7 }, "bullet") === "- a");
+}
+
+// ── urlAt (spec 0054) ──────────────────────────────────────────────────────────────────
+{
+  const u = (text, sel) => urlAt(text, { start: sel, end: sel });
+  check("a caret inside an address answers it", u("see https://example.com/x now", 10) === "https://example.com/x");
+  check("a caret before the address answers null", u("see https://example.com/x", 2) === null);
+  check("a trailing full stop is not part of it", u("go to https://a.b/c.", 10) === "https://a.b/c");
+  check("a trailing comma is not part of it", u("https://a.b/c, then", 4) === "https://a.b/c");
+  check("a balanced bracket survives", u("https://a.b/x_(y)", 4) === "https://a.b/x_(y)");
+  check("an unbalanced bracket does not", u("(https://a.b/x)", 5) === "https://a.b/x");
+  check("http with no host answers null", u("http:// then", 3) === null);
+  check("file:// is not a web address", u("file:///C:/x", 4) === null);
+  check("a selection covering the address answers it", urlAt("https://a.b", { start: 0, end: 11 }) === "https://a.b");
+  check("only the caret's own line is scanned", urlAt("https://a.b\nplain", { start: 12, end: 12 }) === null);
+}
+
+// ── chordLabel (spec 0054) ─────────────────────────────────────────────────────────────
+check("alt-f3 reads Alt+F3", chordLabel("alt-f3") === "Alt+F3");
+check("ctrl-shift-g reads Ctrl+Shift+G", chordLabel("ctrl-shift-g") === "Ctrl+Shift+G");
+check("ctrl-/ reads Ctrl+/", chordLabel("ctrl-/") === "Ctrl+/");
+check("ctrl-alt-x reads Ctrl+Alt+X", chordLabel("ctrl-alt-x") === "Ctrl+Alt+X");
+check("cmd is spelled Cmd, not Cmd-key", chordLabel("cmd-s") === "Cmd+S");
+check("an unknown single letter is uppercased rather than dropped", chordLabel("f2") === "F2");
+check("a named key keeps its tail", chordLabel("ctrl-pageup") === "Ctrl+Pageup");
+check("the minus key survives the split", chordLabel("ctrl--") === "Ctrl+-");
+check("nothing is empty", chordLabel("") === "");
+
+// ── hint (spec 0054) ───────────────────────────────────────────────────────────────────
+// `keys()` is absent in this sandbox, so every lookup falls back to `OWN` — which is the
+// other half of the contract: a tooltip works even when the host answers nothing.
+check("hint names a chord this file binds itself", hint("Next change", "next-change") === "Next change (Alt+F3)");
+check("hint names a Markdown chord", hint("Bold", "bold") === "Bold (Ctrl+B)");
+check("hint names Ctrl+Shift+7 for bullets", hint("Bulleted list", "bullets") === "Bulleted list (Ctrl+Shift+7)");
+check("a command with no chord gets no suffix", hint("Something", "nothing-here") === "Something");
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
