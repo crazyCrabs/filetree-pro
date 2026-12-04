@@ -24,9 +24,27 @@ one batch, report what failed.
 and the tree drew normally. `frame/feedback/main.js` is a live use of the same API — it takes
 dropped screenshots — so the host does deliver the event.
 
-**Not known:** that it fires for an OLE drop from Explorer in this panel. Driving one needs an
-`IDropTarget` injection the tooling here does not have. So this is the one item in 0055–0058
-whose *existence* is unverified, and it should be tried before it is built around.
+**Not known, and not resolved: that it fires for an OLE drop from Explorer.** An attempt was
+made and it could not settle the question. Recorded so the next person does not repeat it:
+
+- Herdr and Explorer were placed side by side, `dropped.txt` visible in Explorer at a known
+  screen position.
+- A drag was synthesised with `SetCursorPos` in 40 steps plus `mouse_event` press/release — the
+  shape that works for clicking. **No drag ghost appeared** during the drag, so the source
+  never began an OLE drag at all; Explorer ignores synthetic pointer movement for this
+  gesture. A real OLE drag needs `IDropTarget`/`DoDragDrop` participation that cannot be
+  faked from here.
+- A probe `on_drop` was installed in the installed copy (writing to `shared.json`) and no drop
+  arrived — which proves nothing, because the drag never started.
+
+**So the item stays unverified, and it is now the only thing standing between "built" and
+"working".** The handler is wired up because it costs nothing and it is the same copier
+`Add files…` uses; if it turns out the host does not deliver a drop here, the fix is to
+delete those three lines and correct the README, not to work around it.
+
+**How to settle it in five seconds:** drag any file from Explorer onto the tree with a real
+mouse. If the file appears in the folder shown, it works. If nothing happens, this item is
+closed as "the host does not deliver it here".
 
 ### Why it is its own spec rather than a line in 0055
 
@@ -96,6 +114,13 @@ Until that is answered, this stays unbuilt. It is written down so the absence is
 ## Verified by
 
 For `on_drop`:
+
+**Built, wired, and still owed a real drop.** The handler is on the tree's container and the
+copy path is the one `Add files…` already uses. What is *not* verified is that a drop arrives
+at all — see "What is known and what is not": a synthesised drag from Explorer never began an
+OLE drag (no drag ghost), so the probe proved nothing either way.
+
+The checklist, unchanged, for the person with a mouse:
 
 - drag one file from Explorer onto the tree: it is copied into the folder shown, and the tree
   shows it within a second;

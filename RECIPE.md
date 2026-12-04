@@ -931,13 +931,23 @@ its own `config.json`. No network.
   the cause), then check whether git has a proxy configured. Do not retry the push in a loop —
   five attempts were spent on this, and none of them could have worked. `http.version=HTTP/1.1`
   is not the fix; it was a coincidence that the one push which succeeded had it set.
-- **The screenshot is already in `SetCursorPos` coordinates.** Measured twice, in specs 0048
-  and 0051: `herdr-app shot` writes a 2560×1528 PNG, `SetCursorPos` speaks 1706×1018, and a
-  click at the PNG's own (1373, 387) lands on the row drawn at (1373, 387). Do **not** divide
-  by 1.5 — an earlier note here said to, and the divisions put every click somewhere else.
-  The two numbers differ because the PNG is upscaled, not because the space is scaled.
+- **The screenshot is already in `SetCursorPos` coordinates.** Measured three times, in specs
+  0048, 0051 and 0055: `herdr-app shot` writes a 2560×1528 PNG, `SetCursorPos` speaks
+  1706×1018, and a click at the PNG's own (1373, 387) lands on the row drawn at (1373, 387).
+  Do **not** divide by 1.5 — an earlier note here said to, and the divisions put every click
+  somewhere else. The two numbers differ because the PNG is upscaled, not because the space is
+  scaled.
   `SetCursorPos` still **silently clamps** past the real space, so verify with
   `SetCursorPos(x, y)` then `GetCursorPos` when a click does nothing.
+  **The trap that cost time in 0055:** the click lands wherever the window *is*, so after
+  moving or maximising Herdr the old coordinates point at a different row. Take a fresh
+  screenshot, measure the row in *that* PNG, and click those numbers. Two rounds were spent
+  dividing by the DPI ratio and landing on the terminal pane instead.
+- **A synthetic mouse drag cannot start an OLE drag.** Measured in 0058 while trying to prove
+  `on_drop`: press, 40 steps of `SetCursorPos`, then release produced **no drag ghost** at all,
+  so Explorer never began the drag and nothing was dropped. `mouse_event` is enough to click,
+  to right-click and to hover; it is not enough for a drag out of Explorer. Do not read a
+  silent probe as "the host does not deliver drops" — the gesture may never have happened.
 - **Injected keys reach the app only through a correctly shaped `SendInput`.** Three shapes
   were measured, two of them silently doing nothing:
   - `keybd_event` — **no `KeyEvent` at all**. Not just unreliable; nothing arrives.

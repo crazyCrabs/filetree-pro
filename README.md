@@ -60,7 +60,7 @@ open at once — they read the same folder and the same repository.
 | Delete | — | `d`, **to the Recycle Bin** |
 | Select several | — | `Ctrl`/`Shift`+click, `Ctrl+A` |
 | Take a change back | — | `Ctrl+Z`: the last delete (from the Recycle Bin), rename or move, for five minutes |
-| Bring files in | — | **Add files…** in the menu, or drag them from Explorer onto the tree |
+| Bring files in | — | **Add files…** in the menu (drag from Explorer is wired but unproven — see below) |
 | Get a file's path into a terminal | — | **drag the row** — Herdr types the path where you drop it |
 | Git view | a status line | **Changes tab**: groups, per-file diff, stage / unstage / discard / commit, history |
 | What this file changed | — | **a line under the editor**: `+2 −1 · 2 changes`, with `‹` `›` to step to them |
@@ -179,6 +179,12 @@ pointer handler or keep state between frames, and a move needs a press, a move a
 tracked across rows. Upstream `file-explorer` can drag within its tree because it builds every
 row on every frame; this panel gives that up for a list that stays fast in a folder with
 thousands of entries. Spec `0056` has the three alternatives and why each was refused.
+
+**Files dragged in from Explorer are wired but unproven.** The tree's container registers
+`on_drop` and copies what arrives through the same path `Add files…` uses, so if the host
+delivers the event it works. It has not been confirmed with a real drop: a synthesised drag
+never starts an OLE drag at all (no drag ghost), so the gesture cannot be reproduced from
+here. Use `Add files…` if a drop does nothing. Spec `0058` has the details.
 
 **An open file follows the disk.** The panel watches the folder, so a file rewritten by an
 agent, a `git checkout` or another editor is noticed without polling. A file with **no unsaved
