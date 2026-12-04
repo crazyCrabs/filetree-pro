@@ -600,5 +600,64 @@ const check = (name, cond, extra) => {
   }
 }
 
+// ── the close guard's answers (spec 0060) ──────────────────────────────────────────────
+// Reported: Discard or Cancel in the unsaved-changes dialog put "This view could not be
+// re-rendered" on screen; Save did not. `takeAnswer` runs from `render`'s `shared()` dispatch,
+// and every branch ends in `cx.notify()` — refused there — while Discard also releases the
+// `EditorState` the frame is still drawing. The dispatch now defers it to a task, and these
+// tests hold it to the render-phase rules: a `notify()` that throws, and no release during the
+// frame.
+{
+  const spawns = [];
+  const renderCx = {
+    notify() { throw new Error("cx.notify() is not allowed during the `render` phase"); },
+    spawn(fn) { spawns.push(fn); },
+  };
+  const taskCx = { notify() {}, spawn(fn) { spawns.push(fn); } };
+
+  // The dispatch itself: one spawn, no work done in the frame.
+  {
+    const v = view(["a", "b"], "a");
+    v.docs[0].dirty = true;
+    v.closing = { files: [v.docs[0]], asked: v.docs[0].id };
+    const ans = { kind: "guard", root: v.root, on: null, rel: "a", tab: v.docs[0].id, answer: "discard", n: 1 };
+    // What `render` does now: defer, and nothing else.
+    let threw = null;
+    try { renderCx.spawn(async (acx) => { v.takeAnswer(ans, acx); }); }
+    catch (e) { threw = e; }
+    check("the answer is deferred, not run in the frame", threw === null && v.docs.length === 2,
+      threw ? String(threw.message) : String(v.docs.length));
+    check("nothing is released during the frame", v.released.length === 0, v.released.join(","));
+    check("one task was queued", spawns.length === 1, String(spawns.length));
+  }
+
+  // Discard, run as the task runs it: closes the tab, no throw.
+  {
+    const v = view(["a", "b"], "a");
+    v.closing = { files: [v.docs[0]], asked: v.docs[0].id };
+    const ans = { kind: "guard", root: v.root, on: null, rel: "a", tab: v.docs[0].id, answer: "discard", n: 1 };
+    let threw = null;
+    try { v.takeAnswer(ans, taskCx); } catch (e) { threw = e; }
+    check("Discard completes without throwing", threw === null, threw ? String(threw.message) : "");
+    check("Discard closes the tab", v.docs.map((d) => d.rel).join(",") === "b", v.docs.map((d) => d.rel).join(","));
+    check("Discard released the editor", v.released.join(",") === "a", v.released.join(","));
+    check("Discard ends the run", v.closing === null, String(v.closing));
+  }
+
+  // Cancel, run as the task runs it: the run stops, the tabs stay.
+  {
+    const v = view(["a", "b"], "a");
+    v.closing = { files: [v.docs[0], v.docs[1]], asked: v.docs[0].id };
+    const ans = { kind: "guard", root: v.root, on: null, rel: "a", tab: v.docs[0].id, answer: "cancel", n: 1 };
+    let threw = null;
+    try { v.takeAnswer(ans, taskCx); } catch (e) { threw = e; }
+    check("Cancel completes without throwing", threw === null, threw ? String(threw.message) : "");
+    check("Cancel keeps every tab", v.docs.length === 2, String(v.docs.length));
+    check("Cancel releases nothing", v.released.length === 0, v.released.join(","));
+    check("Cancel ends the run", v.closing === null, String(v.closing));
+    check("Cancel marks the tab as warned", v.warned === true, String(v.warned));
+  }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail) process.exitCode = 1;

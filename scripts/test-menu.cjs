@@ -33,7 +33,7 @@ const ids = (m) => view().menuRows({ ...base, ...m }).map((r) => r.id);
 {
   const got = ids({});
   check("a local file gets the full menu", got.join(",") ===
-    "m-newfile,m-newdir,m-preview,m-open,m-reveal,m-rel,m-abs,m-cut,m-copy,m-rename,m-paste,m-addfiles,m-send,m-delete", got.join(","));
+    "m-newfile,m-newdir,m-preview,m-open,m-reveal,m-rel,m-abs,m-cut,m-copy,m-rename,m-duplicate,m-paste,m-addfiles,m-send,m-delete", got.join(","));
 }
 {
   // A folder is not previewed and not opened in an app: the row already toggles it open.
@@ -108,7 +108,7 @@ const ids = (m) => view().menuRows({ ...base, ...m }).map((r) => r.id);
 // cannot disagree: 28 px per row plus the 10 px padding is the only arithmetic left.
 {
   const count = view().menuRows(base).length;
-  check("the popup's height is rows × 28 + 10", count * 28 + 10 === 14 * 28 + 10, String(count));
+  check("the popup's height is rows × 28 + 10", count * 28 + 10 === 15 * 28 + 10, String(count));
 }
 
 // ── external launchers (spec 0057) ────────────────────────────────────────────────────

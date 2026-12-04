@@ -17,6 +17,9 @@ const NAME = "filetree"; // shared keys and localStorage stay "filetree", so oth
 const MOD = "filetree-pro"; // this mod's own folder, overlays and config
 const ICON = (name) => `mods/${MOD}/${name}.svg`;
 const ROW = 26;
+// How far the pointer has to move before a press becomes a drag (spec 0061). The same 2px
+// upstream uses: below it a shaky hand is still a click, and a click on a file still opens it.
+const DRAG_FROM = 2;
 // How long a change can be taken back (spec 0055 item 3). A Recycle Bin entry can be emptied
 // or restored by someone else, and a key that fails a minute later reads as broken.
 const UNDO_FOR = 5 * 60 * 1000;
@@ -90,6 +93,37 @@ function ancestors(rel) {
   const out = [];
   for (let d = dirOf(rel); d; d = dirOf(d)) out.push(d);
   return out;
+}
+
+// Which row is under the pointer (spec 0061). The list is a uniform `ROW` high — that is what
+// `v_virtual_list` is told — so this is arithmetic, and it is arithmetic because the gesture
+// cannot live on a row: the virtual list's renderer refuses handlers and retained state.
+//
+// `y` arrives in window px and the rows are written in layout px, so the zoom divides first.
+// `offset` is `scroll.offset().y`, documented to be in the same pixels as the rows. Past the
+// last row is `null` — the empty room, which is the root and not a row.
+function rowAt(y, offset, zoom, count) {
+  if (!(count > 0)) return null;
+  const at = Math.floor((y / (zoom || 1) + offset) / ROW);
+  return at < 0 || at >= count ? null : at;
+}
+
+// Where a release at row `at` would put `from` (spec 0061). A folder row is the target; a file
+// row means the folder that file is in, which is what the pointer's position says. `null` means
+// "nowhere" and the release does nothing, so the click underneath still happens.
+//
+// `at === null` is the empty room under the last row: the root, which is the one place a file
+// has to be draggable to. A folder cannot go into itself or its own subtree — dragging over
+// your own folder simply does not light up.
+function dropTarget(rows, at, from) {
+  const home = dirOf(from);
+  if (at === null) return home === "" ? null : "";
+  const r = rows[at];
+  if (!r || r.header || r.fold || r.commit) return null;
+  const into = r.e?.dir ? r.rel : dirOf(r.rel);
+  if (into === home) return null;
+  if (from && (into === from || into.startsWith(from + "/"))) return null;
+  return into;
 }
 function relTo(root, abs) {
   if (!root || !abs) return null;
@@ -267,6 +301,26 @@ const imageExt = (rel) => {
   return dot < 0 ? null : rel.slice(dot + 1).toLowerCase();
 };
 const isImage = (rel) => IMAGE_EXT.includes(imageExt(rel) ?? "");
+// One place for "does this file take Markdown editing rules" (spec 0060 item 3). The regex was
+// written out three times — the pair fallback, the Enter handler, and now the key handler —
+// and three copies is how one of them drifts.
+const isMarkdown = (rel) => /\.(md|markdown|mdx)$/i.test(rel ?? "");
+
+// How much to scale an image so it fits a box (spec 0060). `max_w_full`/`max_h_full` clamp the
+// element's box but not the texture drawn in it, so a large picture covered the tab strip and
+// its `×` with it. Explicit pixel sizes are the only thing that works — `file-editor` does the
+// same thing on this host — so the pane needs a scale, and this is the arithmetic.
+//
+// The cap at 1 is deliberate: a 16px favicon blown up to 600 is a blurry square, not "fitted",
+// and VS Code does not upscale either. 0 means "not known yet", and the pane then falls back
+// to the percentage constraints — the behaviour every image had before this fix.
+function fitScale(w, h, vw, vh, pad = 24) {
+  if (!(w > 0) || !(h > 0) || !(vw > 0) || !(vh > 0)) return 0;
+  // A viewport smaller than the padding would make the available box zero or negative. One
+  // pixel keeps the answer a usable scale instead of a division by zero.
+  const aw = Math.max(1, vw - pad), ah = Math.max(1, vh - pad);
+  return Math.min(aw / w, ah / h, 1);
+}
 
 // A cheap, stable name for a path. Not a security boundary — the folder is the mod's own —
 // so a simple hash is enough to keep two files with the same base name apart.
@@ -542,6 +596,19 @@ function pairTyped(before, after, cursor, markdown) {
   if (close === undefined) return null;
   const len = before.length - after.length + 1;
   if (len < 1) return null;
+  // **A deletion is not a replacement** (spec 0060). `len` cannot tell them apart: removing
+  // `n` characters also gives `len = n + 1`, which reads as "one character typed over an
+  // `n`-character selection". Deleting the `]` of a task box then saw the `[` before it,
+  // wrapped the whole thing, and every further delete wrapped again — the reported
+  // `[[[[[ ]]]]]`. A single keystroke that removed text leaves `after` equal to `before`
+  // with one contiguous span cut out, so that is the test, and it is exact.
+  {
+    let s = 0;
+    while (s < after.length && before[s] === after[s]) s++;
+    let tail = 0;
+    while (tail < after.length - s && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail++;
+    if (before.slice(0, s) + before.slice(before.length - tail) === after) return null;
+  }
   // The two texts have to agree everywhere except the replaced span. If they do not, this was
   // not a single keystroke over a selection and there is nothing safe to do.
   if (before.slice(0, at) !== after.slice(0, at)) return null;
@@ -884,6 +951,9 @@ function markSay(mark) {
 // The four bulk closes, in the order the menu shows them. The first is also what `Ctrl+W`
 // does, which is why it is a name rather than a special case at the call site.
 const TAB_ACTIONS = [
+  // Reveal first: it is the one action that does not end in a close, so it belongs above the
+  // destructive ones rather than between them (spec 0065).
+  ["reveal", "Reveal in tree"],
   ["close", "Close"],
   ["toggle-pin", "Pin"],
   ["close-others", "Close Others"],
@@ -1325,6 +1395,36 @@ function freeName(name, taken, dir, foldCase = false) {
     if (!has(candidate)) return candidate;
   }
   return `${stem} (${Date.now()})${ext}`;
+}
+
+// The name a **duplicate** gets (spec 0062): `a copy.txt`, then `a copy 2.txt`. Upstream's
+// rule, and better than `freeName` for this act — a paste says "another file of this name"
+// (`a (2).txt`), a duplicate says "this file, again" (`a copy.txt`). Two words, two acts.
+//
+// `copy` is stripped and re-counted so names do not grow: `a copy.txt` duplicates to
+// `a copy 2.txt`, never `a copy copy.txt`. `dot > 0` is what keeps a leading dot from being
+// an extension separator — `.gitignore` becomes `.gitignore copy`, not ` copy.gitignore` —
+// and a folder passes `dir` so a name with a dot in it stays whole.
+function copyName(name, dir) {
+  const dot = dir ? -1 : name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : "";
+  const again = /^(.+) copy(?: (\d+))?$/.exec(stem);
+  return again ? { stem: again[1], ext, n: Number(again[2] ?? 1) + 1 } : { stem, ext, n: 1 };
+}
+
+// The first name in that series that is free, walked upward against the **real** listing.
+// Without the walk three duplicates of one file are three attempts at `a copy.txt`, and only
+// the last one wins. `taken` holds plain names (not paths) so the caller decides how a folder
+// keys them; `foldCase` is on for Windows, where `A COPY.TXT` is the same name.
+function duplicateName(name, dir, taken, foldCase = false) {
+  const { stem, ext, n } = copyName(name, dir);
+  const has = (candidate) => taken.has(foldCase ? candidate.toLowerCase() : candidate);
+  for (let i = n; i < 1000; i++) {
+    const candidate = i === 1 ? `${stem} copy${ext}` : `${stem} copy ${i}${ext}`;
+    if (!has(candidate)) return candidate;
+  }
+  return `${stem} copy ${Date.now()}${ext}`;
 }
 
 // A batch of copies or moves, as **one** process (spec 0039).
@@ -2435,12 +2535,16 @@ export default class FileTree extends View {
     // the panes are read independently: scrolling the old side must not move the new one.
     // `paneDrag` is the bar being dragged, with the geometry the press measured.
     this.paneX = { left: 0, right: 0 }; this.paneDrag = null;
+    // The row being dragged onto a folder (spec 0061). `rowDrag` is the press, with the row's
+    // key and where the pointer went down; `rowAim` is the folder it would land in, or null.
+    // Both live on the panel and not on a row: `v_virtual_list`'s renderer refuses handlers.
+    this.rowDrag = null; this.rowAim = null;
     // The history's page size and its scope. `logScope.all` reads every branch and tag,
     // `remotes` adds the remote-tracking branches; both persist, because wanting all
     // branches is not a per-session mood.
     this.logLimit = LOG_PAGE; this.moreAsked = 0;
     this.logScope = { all: Boolean(prefs.logAll) };
-    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0; this.seenClip = shared(`${NAME}.clip`)?.n ?? 0; this.seenRename = shared(`${NAME}.rename`)?.n ?? 0; this.seenPaste = shared(`${NAME}.paste`)?.n ?? 0; this.seenAdd = shared(`${NAME}.addfiles`)?.n ?? 0; this.seenApp = shared(`${NAME}.app`)?.n ?? 0; this.seenRenamed = shared(`${NAME}.renamed`)?.n ?? 0; this.seenTabMenu = shared(`${NAME}.tabmenu`)?.n ?? 0; this.seenAnswer = shared(`${NAME}.answer`)?.n ?? 0;
+    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0; this.seenClip = shared(`${NAME}.clip`)?.n ?? 0; this.seenRename = shared(`${NAME}.rename`)?.n ?? 0; this.seenPaste = shared(`${NAME}.paste`)?.n ?? 0; this.seenDuplicate = shared(`${NAME}.duplicate`)?.n ?? 0; this.seenDiff = shared(`${NAME}.diff`)?.n ?? 0; this.seenAdd = shared(`${NAME}.addfiles`)?.n ?? 0; this.seenApp = shared(`${NAME}.app`)?.n ?? 0; this.seenRenamed = shared(`${NAME}.renamed`)?.n ?? 0; this.seenTabMenu = shared(`${NAME}.tabmenu`)?.n ?? 0; this.seenAnswer = shared(`${NAME}.answer`)?.n ?? 0;
     this.input = InputState.new({ placeholder: "Filter files" });
     this.input.on("change", (_e, cx) => this.search(this.input.value(), cx));
     this.input.on("submit", (_e, cx) => this.jump(cx));
@@ -2489,6 +2593,8 @@ export default class FileTree extends View {
         else if (c === "find-next") this.stepFind(1, cx);
         else if (c === "find-prev") this.stepFind(-1, cx);
         else if (c === "next-same") this.selectNextSame(cx);
+        // Reveal in tree (spec 0065): open the folders and put the cursor on the open file.
+        else if (c === "reveal") this.revealFile(null, cx);
         // Spec 0054. `focus` arrives when `pane.go` moves onto this panel, and it is the
         // other half of `"focusable": true` — without it the pane takes the keyboard and
         // hands it to nobody, so every keystroke is swallowed.
@@ -4095,7 +4201,7 @@ export default class FileTree extends View {
       // lost the selection by the time the mod hears about it.
       if (this.active === doc.id && !this.findOpen && typeof before === "string" && before !== text) {
         const pair = pairTyped(before, text, doc.code.selected_range().end,
-          /\.(md|markdown|mdx)$/i.test(doc.rel));
+          isMarkdown(doc.rel));
         if (pair && this.applyEdit(pair, cx)) return;
       }
       if (this.active === doc.id) this.queueDraft(cx);
@@ -4115,7 +4221,7 @@ export default class FileTree extends View {
       // a plain Enter, and `InputEvent` carries no field saying so — but nothing else submits
       // in a code editor, so the event itself is the signal.
       if (this.active !== doc.id || this.findOpen || doc.base === null) return;
-      if (!/\.(md|markdown|mdx)$/i.test(doc.rel)) return;
+      if (!isMarkdown(doc.rel)) return;
       const text = doc.code.value(), cursor = doc.code.selected_range().end;
       // `continuedItem` wants the text as it was before the Enter; the editor has already
       // inserted it, so the "before" is the current text with the newline taken out again.
@@ -4389,8 +4495,17 @@ export default class FileTree extends View {
   }
 
   openMenu(rel, dir, link) {
-    const abs = join(this.root, rel);
     const local = !this.on;
+    // Nothing was clicked — the header's title, or the room under the last row (spec 0064).
+    // There is no entry to act on, so the menu is the project's: new file, new folder, paste,
+    // add files. `join(this.root, null)` would be nonsense, which is why this comes first.
+    if (rel === null) {
+      const menu = { root: this.root, rel: null, abs: this.root, dir: true, local, on: this.on, items: [], many: 0, apps: [], project: true };
+      const rows = this.menuRows(menu).length;
+      openOverlay({ mod: MOD, kind: "popup", width: 210, height: rows * 28 + 10, props: { menu } });
+      return;
+    }
+    const abs = join(this.root, rel);
     // Right-clicking inside a multi-selection acts on the whole selection; outside it,
     // on the row under the pointer. That is what a file manager does, and it is the
     // only way to delete several from the menu.
@@ -4760,6 +4875,100 @@ export default class FileTree extends View {
     });
   }
 
+  // A copy of one entry, beside itself, named the way a file manager names it (spec 0062).
+  // The menu's press arrives as data because the popup is a second copy of this mod, so the
+  // work happens here on the panel.
+  duplicate(rel, dir, cx) {
+    if (this.on) {
+      notify({ title: "Not available on another machine", body: "A copy runs on this computer", level: "warning", timeout: 3500 });
+      return;
+    }
+    const ctx = this.ctx, root = this.root;
+    cx.spawn(async (cx) => {
+      const into = dirOf(rel);
+      const foldCase = windows(null);
+      // The listing is read from disk, not from `rows()`: the cached listing may be a tick
+      // behind, and the name has to be decided on what is actually there.
+      const taken = new Set();
+      try {
+        for (const e of (await listDir(join(root, into), null)).entries) taken.add(foldCase ? e.name.toLowerCase() : e.name);
+      } catch (e) {
+        notify({ title: "Cannot read that folder", body: `${into || "."}: ${String(e?.message ?? e)}`, level: "error", timeout: 4000 });
+        return;
+      }
+      const name = duplicateName(baseOf(rel), Boolean(dir), taken, foldCase);
+      const made = into ? `${into}/${name}` : name;
+      const failed = await copyPaths([{ abs: join(root, rel), dest: join(root, made), dir: Boolean(dir) }], null);
+      const error = failed.get(join(root, rel));
+      if (error !== undefined) {
+        notify({ title: "Could not duplicate", body: `${baseOf(rel)}: ${error}`, level: "error", timeout: 4000 });
+        return;
+      }
+      if (!this.current(ctx)) return;
+      // The cached listing for that folder is stale now, and patching it by hand is how a row
+      // and the disk drift apart. Same as `paste`.
+      this.entries.delete(into);
+      this.refresh(cx);
+      // Select and scroll to the copy, so the person can rename it at once — which is why
+      // they duplicated it. Silent otherwise: a success that needs no answer says nothing.
+      this.cursor = made;
+      this.scrollTo = made;
+      cx.notify();
+    });
+  }
+
+  // Does this path have a change the Changes view would draw a diff for (spec 0063)? The
+  // badge on the row comes from the nearest checkout, but the **diff** comes from the outer
+  // `git`, which is what `changeRows(this.git)` walks — so the condition is asked of the same
+  // object `openDiff` will read. Asking `marksFor` instead offered the row for a file inside a
+  // nested checkout and then said "no changes" after the click.
+  hasChange(rel) {
+    if (!rel || !this.git?.xy) return false;
+    return this.git.xy.has(rel);
+  }
+
+  // A file's diff, in the view that already draws diffs (spec 0063). Not a second renderer
+  // and not a pane: the Changes view has the two-column pairing, the character highlights and
+  // the ruler, and this only navigates into it with the right row already selected.
+  openDiff(rel, cx) {
+    const rows = changeRows(this.git).filter((r) => r.rel === rel);
+    if (!rows.length) {
+      notify({ title: "No changes to show", body: rel, level: "info", timeout: 2500 });
+      return;
+    }
+    // `MM` is two rows for one path. The working tree is the side a person is asking about
+    // ("what did I change"), so the row that is not `staged` wins.
+    const row = rows.find((r) => r.section !== "staged") ?? rows[0];
+    this.setView("changes", cx);
+    this.folded = { ...this.folded, work: false };
+    this.chg = { ...this.chg, commit: null };
+    this.cursor = row.key;
+    this.scrollTo = row.rel;
+    this.showDiff(row, cx);
+    cx.notify();
+  }
+
+  // Opens every folder on the way to the open file, puts the cursor on it and scrolls to it
+  // (spec 0065). The other direction of the same fact the left bar shows: the bar says where
+  // the editor's file is, this takes you there.
+  //
+  // A commit's version reveals nothing: `fileRev` means the text came from `git show`, the
+  // path may not exist on disk, and there is no row to land on. Moving the cursor to a file
+  // that is not there would be worse than doing nothing.
+  revealFile(rel, cx) {
+    const target = rel ?? this.file;
+    if (!target || (rel === undefined && this.fileRev)) return;
+    // Every folder on the way has to be open: a collapsed grandparent hides the row no matter
+    // what the parent is. `open()` already adds every ancestor and takes a callback for
+    // exactly this case — scroll once the folders are in.
+    const missing = ancestors(target).filter((d) => !this.folders.has(d));
+    this.setView("tree", cx);
+    this.cursor = target;
+    this.scrollTo = target;
+    if (missing.length) this.open([target], cx, () => { this.scrollTo = target; });
+    else cx.notify();
+  }
+
   // Paste reads the clipboard now, not when Cut was pressed: the clipboard belongs to the
   // desktop, so what is in it at this moment is the truth. A cut is consumed by pasting —
   // the list is rewritten as a copy — so a second paste does not move what is gone.
@@ -5109,6 +5318,25 @@ export default class FileTree extends View {
     if (this.commitTyping) return;
     // The editor has the keyboard: it types, we only watch for leaving it.
     if (this.file && this.editing) {
+      // A pair opener typed over a selection wraps it (spec 0060 item 3). This runs on
+      // `key_char` **before the editor inserts the character** — the same place `file-editor`
+      // does it, and it stops the event so the character is never typed twice. Without this
+      // the wrap was inferred after the fact from the two texts, which could not tell a
+      // deletion from a replacement and turned `- [ ]` into `[[[[[ ]]]]]`.
+      //
+      // The failure mode is safe: if the host has already collapsed the selection by the time
+      // this runs, `surroundPair` answers null and the keystroke falls through to the editor —
+      // exactly today's behaviour, minus the corruption.
+      if (!this.findOpen && this.code) {
+        const ch = e.key_char;
+        if (typeof ch === "string" && ch.length === 1 && !ctrl && !e.modifiers?.alt && !e.modifiers?.platform) {
+          const d = this.doc();
+          if (d?.code && this.applyEdit(surroundPair(d.code.value(), d.code.selected_range(), ch, isMarkdown(d.rel)), cx)) {
+            cx.stop_propagation();
+            return;
+          }
+        }
+      }
       if (k === "escape") { this.code?.blur(); cx.stop_propagation(); cx.notify(); }
       return;
     }
@@ -5773,8 +6001,22 @@ export default class FileTree extends View {
     // process per folder and was the only reason `mtime` existed at all.
     const meta = !this.showSize ? "" : e.dir ? (this.sizes.has(rel) ? formatSize(this.sizes.get(rel)) : "…") : formatSize(e.size);
     const selected = rel === this.cursor, marked = this.marks.has(rel);
+    // The row whose file the editor is showing (spec 0065). A left bar and not a background:
+    // the cursor already owns `t.selected` and a mark owns a tint, so a third background would
+    // be a third meaning for the same colour. A folder is marked only when it is **closed** —
+    // an open folder shows the file itself, and marking both would mark one file twice.
+    const showing = e.dir ? (this.file === rel || (this.file?.startsWith(rel + "/") && !open)) : this.file === rel;
+    // Where a dragged row would land (spec 0061): the aimed folder, and its whole subtree, so
+    // the person sees the extent of what they are about to move into before letting go.
+    // A root aim has no row to tint — the whole tree is its subtree — so nothing lights up.
+    const aim = this.rowAim;
+    const aimed = aim !== null && aim !== "" && (rel === aim || rel.startsWith(aim + "/"));
     const pulse = (el) => el.loop("opacity", { from: 0.35, to: 1, period: 900 });
     return h_flex().id(`ft-${rel}`).h(ROW).flex_none().pl(6 + depth * 14).pr(10).gap(6).items_center().rounded(R).cursor_pointer()
+      // The 2px bar on the left edge says "the editor is showing this file" (spec 0065). It
+      // composes with the cursor's background and a mark's tint because it is a different
+      // channel, not a third colour for the same one.
+      .when(showing, (el) => el.border_l(2).border_color(t.accent))
       // Herdr's own drag: dropping this row on a terminal types its path there. The host
       // owns the gesture, so it costs one line and no state — which is why it survives
       // inside `v_virtual_list`'s renderer while an internal move cannot (spec 0056).
@@ -5782,8 +6024,11 @@ export default class FileTree extends View {
       .drag_paths([join(this.root, rel)], { on: this.on ?? null })
       // A marked row keeps a tint even when the cursor is elsewhere, so a multi-selection
       // is visible as a set rather than as one row plus a count in the footer.
-      .when(marked && !selected, (el) => el.bg(alpha(t.accent, 0.18)))
-      .when(selected, (el) => el.bg(t.selected)).when(!selected && !marked, (el) => el.hover((s) => s.bg(t.hover)))
+      .when(aimed, (el) => el.bg(alpha(t.accent, 0.26)))
+      // The row being dragged fades to half, which is the only sign the gesture started.
+      .when(this.rowDrag?.rel === rel, (el) => el.opacity(0.5))
+      .when(marked && !selected && !aimed, (el) => el.bg(alpha(t.accent, 0.18)))
+      .when(selected && !aimed, (el) => el.bg(t.selected)).when(!selected && !marked && !aimed, (el) => el.hover((s) => s.bg(t.hover)))
       .when(Boolean(fl?.bright), (el) => el.bg(alpha(lit, 0.13)))
       .child(e.dir ? svg(ICON(`chevron-${open ? "down" : "right"}`)).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
       .child(image(fileIcon(rel, e.dir, open, settings().dark !== false)).size(16).flex_none().when(Boolean(fl?.bright), pulse))
@@ -6232,22 +6477,39 @@ export default class FileTree extends View {
   async stageImage(abs, rel, ctx) {
     if (ctx.on) throw new Error("Images from another machine cannot be shown here");
     const win = windows(ctx.on);
-    let bytes = null, mtime = Date.now();
+    let bytes = null, mtime = Date.now(), w = 0, h = 0;
     if (win) {
       // `cmd`'s `%~zI` needs `%I` to survive the shell, and it does not reliably through
       // `exec`'s argument form. PowerShell's one-liner is a process either way and answers
       // both numbers without a quoting trap.
+      //
+      // Width and height ride along in the **same** process (spec 0060): the pane has to scale
+      // the picture itself, because `max_w_full`/`max_h_full` clamp the box and not the texture,
+      // and a second PowerShell start would double the wait. Measured: 105 ms for `Get-Item`
+      // alone, 139 ms with `System.Drawing` opening the image — 34 ms for the two numbers.
+      //
+      // `System.Drawing` cannot decode WebP or AVIF and throws; the `try` answers `0 0` and the
+      // pane falls back to the old constraints. That is the same behaviour those formats have
+      // today, so nothing regresses.
       const r = await exec("powershell", ["-NoProfile", "-Command",
-        `& { param($p) $f = Get-Item -LiteralPath $p -Force; "$($f.Length) $($f.LastWriteTimeUtc.ToString('o'))" } ${psQuote(winPath(abs))}`],
+        `& { param($p) $f = Get-Item -LiteralPath $p -Force; $iw = 0; $ih = 0; try { Add-Type -AssemblyName System.Drawing; $im = [System.Drawing.Image]::FromFile($f.FullName); $iw = $im.Width; $ih = $im.Height; $im.Dispose() } catch {}; "$($f.Length) $($f.LastWriteTimeUtc.ToString('o')) $iw $ih" } ${psQuote(winPath(abs))}`],
         { cwd: home() });
-      const cut = (r.stdout ?? "").trim().lastIndexOf(" ");
-      bytes = Number((r.stdout ?? "").trim().slice(0, cut));
-      mtime = Date.parse((r.stdout ?? "").trim().slice(cut + 1)) || mtime;
+      const parts = (r.stdout ?? "").trim().split(" ");
+      // The timestamp has no spaces, so the last two fields are the size and the rest is
+      // length + time. Slicing from the end keeps the old parse working if a locale ever puts
+      // a space in the date.
+      bytes = Number(parts[0]);
+      mtime = Date.parse(parts[1]) || mtime;
+      w = Number(parts[parts.length - 2]) || 0;
+      h = Number(parts[parts.length - 1]) || 0;
     } else {
       const r = await exec("stat", ["-Lc", "%s %Y", "--", abs], { on: ctx.on });
       const [z, t] = (r.stdout ?? "").trim().split(/\s+/);
       bytes = Number(z);
       mtime = Number(t) * 1000 || mtime;
+      // POSIX has no equivalent one-liner here and `sips`/`identify` are not guaranteed, so
+      // the size is left unknown and the pane uses the fallback. PNG/JPEG fit is a Windows
+      // fix; a remote image is already a copy with its own constraints.
     }
     if (Number.isFinite(bytes) && bytes > IMAGE_MAX) {
       throw new Error(`Too large to show · ${Math.round(bytes / 1048576)} MB, the limit is 50 MB`);
@@ -6256,22 +6518,52 @@ export default class FileTree extends View {
     await mkdir(dir, { recursive: true }).catch(() => {});
     const name = `${pathHash(`${ctx.root}/${rel}`)}-${Math.floor(mtime / 1000)}.${imageExt(rel) ?? "png"}`;
     await copyPath(abs, `${dir}/${name}`, ctx.on, false);
-    return { src: `mods/${MOD}/data/preview/${name}`, bytes: Number.isFinite(bytes) ? bytes : null };
+    return { src: `mods/${MOD}/data/preview/${name}`, bytes: Number.isFinite(bytes) ? bytes : null, w, h };
   }
 
   // An image, centred and scaled to fit, on the panel's own background (spec 0030). Under
   // it one line: the size, the bytes, and the path — the numbers the panel actually knows,
   // and nothing guessed.
   //
-  // There is no `object_fit` on `NativeElement` (checked: not in `gpui-kit.d.ts`), so the
-  // image is given a box and `max_w_full`/`max_h_full` keep it inside it. A very tall image
-  // then shows at its natural height and the pane clips; that is the honest result of the
-  // API, not a choice.
+  // **Sized by hand** (spec 0060). There is no `object_fit` on `NativeElement` (checked: not
+  // in `gpui-kit.d.ts`), and `max_w_full`/`max_h_full` clamp the element's box without
+  // clamping the texture: measured on screen, the empty box was right, then the picture
+  // arrived larger than it and covered the tab strip, `×` included. `file-editor` measures the
+  // viewport and sets explicit pixel sizes; this does the same.
+  //
+  // Two numbers come from the host: the viewport, from `on_size_change` on the frame — which
+  // **needs a stable `id`** or it never fires (RECIPE) — and the image's own size, from
+  // `stageImage`. On the first frame the viewport is not known and the pane draws without a
+  // picture; the frame after has both.
   imagePane(img, t) {
     const kb = img.bytes === null ? null : img.bytes < 1024 ? `${img.bytes} B` : `${Math.round(img.bytes / 1024)} KB`;
-    return v_flex().id("ft-img").flex_1().min_h(0).bg(t.canvas ?? t.background)
-      .child(h_flex().flex_1().min_h(0).items_center().justify_center().p(12).overflow_hidden()
-        .child(image(img.src).max_w_full().max_h_full()))
+    const vw = this.imgBox?.w ?? 0, vh = this.imgBox?.h ?? 0;
+    const scale = fitScale(img.w ?? 0, img.h ?? 0, vw, vh);
+    return v_flex().id("ft-img").flex_1().min_h(0).min_w(0).self_stretch().bg(t.canvas ?? t.background)
+      .child(h_flex().id("ft-img-frame").flex_1().min_h(0).min_w(0).self_stretch().items_center().justify_center().p(12).overflow_hidden()
+        // The stable id is what makes `on_size_change` fire at all; `imgBox` keeps the last
+        // size so the next frame can draw the picture at the right scale.
+        //
+        // **`min_w(0)` above is what stops the shake** (spec 0060). The picture is drawn at
+        // `w * scale`, which used to widen this row; a wider row reported a wider viewport,
+        // which raised the scale, which widened the picture again — a visible feedback loop.
+        // With a zero minimum the row takes its width from the panel and never from the
+        // picture, so the loop has nothing to run on. The 2px dead zone stays: it keeps
+        // sub-pixel jitter from repainting.
+        .on_size_change((size, cx) => {
+          const z = settings().zoom ?? 1;
+          const w = size.width / z, h = size.height / z;
+          if (Math.abs(w - (this.imgBox?.w ?? 0)) > 2 || Math.abs(h - (this.imgBox?.h ?? 0)) > 2) {
+            this.imgBox = { w, h };
+            // The first frame draws without a picture (no scale yet); this is what makes the
+            // next frame draw it, and what keeps it fitted after a window resize.
+            cx.notify();
+          }
+        })
+        .when(scale > 0, (el) => el.child(image(img.src).w(img.w * scale).h(img.h * scale)))
+        // Unknown size: the old percentage constraints, which is what every WebP/AVIF and every
+        // POSIX image gets. No worse than before this fix.
+        .when(scale === 0, (el) => el.child(image(img.src).max_w_full().max_h_full())))
       .child(h_flex().flex_none().h(24).px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(11).text_color(t.dim)
         .child(div().flex_none().child(this.file ?? ""))
         .when(kb !== null, (el) => el.child(div().flex_none().child(kb))));
@@ -6598,7 +6890,7 @@ export default class FileTree extends View {
     if (this.findOpen) return false;
     const text = d.code.value();
     const sel = d.code.selected_range();
-    const markdown = /\.(md|markdown|mdx)$/i.test(d.rel);
+    const markdown = isMarkdown(d.rel);
     let edit = null;
     if (name === "comment") edit = commentLines(text, sel, commentOf(d.rel));
     else if (name === "duplicate") edit = duplicateLines(text, sel);
@@ -6948,7 +7240,7 @@ export default class FileTree extends View {
   openTabMenu(d) {
     const enabled = TAB_ACTIONS
       .map(([id]) => id)
-      .filter((id) => id === "toggle-pin" || closeTargets(this.docs, d, id).length > 0);
+      .filter((id) => id === "toggle-pin" || id === "reveal" || closeTargets(this.docs, d, id).length > 0);
     openOverlay({
       mod: MOD, kind: "popup", width: 200, height: TAB_ACTIONS.length * 28 + 10,
       props: { tabmenu: { root: this.root, on: this.on, tab: d.id, rel: d.rel, pinned: Boolean(d.pinned), enabled } },
@@ -6960,6 +7252,14 @@ export default class FileTree extends View {
   tabAction(req, cx) {
     const d = this.docs.find((x) => x.id === req.tab);
     if (!d) return;
+    // Reveal in tree (spec 0065). `rel` comes from the menu's own snapshot, so a tab closed
+    // between opening the menu and choosing does nothing — which is the right answer.
+    if (req.action === "reveal") {
+      // Deferred like the closes below, and for the same reason: this runs during `render`,
+      // and `revealFile` notifies.
+      cx.spawn(async (acx) => { this.revealFile(req.rel, acx); });
+      return;
+    }
     if (req.action === "toggle-pin") {
       d.pinned = !d.pinned;
       // Pinning is working on a tab, so a preview stops being a preview (spec 0028).
@@ -7079,6 +7379,17 @@ export default class FileTree extends View {
   menuRows(m) {
     const rows = [];
     const add = (id, label, run) => rows.push({ id, label, run, on: true });
+    // The project menu (spec 0064): nothing was clicked, so there is no entry to act on —
+    // only the folder on screen. `m.rel` is null here, which is why the new-file rows name
+    // the root explicitly instead of going through `dirOf(rel)`.
+    if (m.project) {
+      add("m-newfile", "New file here", () => openOverlay({ mod: MOD, kind: "dialog", width: 380, height: 200, props: { dialog: { kind: "file", root: m.root, on: m.on, dir: "" } } }));
+      add("m-newdir", "New folder here", () => openOverlay({ mod: MOD, kind: "dialog", width: 380, height: 200, props: { dialog: { kind: "folder", root: m.root, on: m.on, dir: "" } } }));
+      add("m-paste", "Paste", () => setShared(`${NAME}.paste`, { root: m.root, into: "", n: Date.now() }));
+      // The picker lists this machine's files, so a remote project cannot take them.
+      if (m.local) add("m-addfiles", "Add files…", () => setShared(`${NAME}.addfiles`, { root: m.root, into: "", n: Date.now() }));
+      return rows;
+    }
     add("m-newfile", "New file here", () => openOverlay({ mod: MOD, kind: "dialog", width: 380, height: 200, props: { dialog: { kind: "file", root: m.root, on: m.on, dir: m.dir ? m.rel : dirOf(m.rel) } } }));
     add("m-newdir", "New folder here", () => openOverlay({ mod: MOD, kind: "dialog", width: 380, height: 200, props: { dialog: { kind: "folder", root: m.root, on: m.on, dir: m.dir ? m.rel : dirOf(m.rel) } } }));
     if (!m.dir) add("m-preview", "Preview", () => setShared(`${NAME}.preview`, { root: m.root, rel: m.rel, n: Date.now() }));
@@ -7109,6 +7420,16 @@ export default class FileTree extends View {
     // Rename needs exactly one thing: "rename these three" has no single new name to ask for.
     if (targets.length === 1) {
       add("m-rename", "Rename…", () => setShared(`${NAME}.rename`, { root: m.root, rel: m.rel, dir: Boolean(m.dir), n: Date.now() }));
+      // One step instead of Copy → Paste, and the copy lands *beside* the original (spec 0062).
+      // Local only: `copyPaths` runs a process on this machine. The Changes view never gets
+      // here — `openGitMenu` builds its own rows.
+      if (m.local) add("m-duplicate", "Duplicate", () => setShared(`${NAME}.duplicate`, { root: m.root, rel: m.rel, dir: Boolean(m.dir), n: Date.now() }));
+      // Open Diff (spec 0063): the file's working-tree diff, in the view that already draws
+      // diffs. Offered only for a file that has a change and only on this machine — the diff
+      // is a `git` process here, and the row is conditional so it never fails after a click.
+      if (!m.dir && m.local && this.hasChange(m.rel)) {
+        add("m-diff", "Open Diff", () => setShared(`${NAME}.diff`, { root: m.root, rel: m.rel, n: Date.now() }));
+      }
     }
     add("m-paste", "Paste", () => setShared(`${NAME}.paste`, { root: m.root, into: m.dir ? m.rel : dirOf(m.rel), n: Date.now() }));
     // Next to Paste because it is the same act with a different source: Paste reads the
@@ -7206,7 +7527,11 @@ export default class FileTree extends View {
     const ans = shared(`${NAME}.answer`);
     if (ans && ans.n !== this.seenAnswer) {
       this.seenAnswer = ans.n;
-      if (ans.root === this.root) this.takeAnswer(ans, cx);
+      // Deferred to a task (spec 0060). `takeAnswer` notifies and releases editors, and both
+      // are refused while `render` is drawing — Discard and Cancel showed "This view could not
+      // be re-rendered" while Save did not, because Save already answered through a spawn.
+      // `cx.spawn` inside a frame is what 0049's `beginClose` relies on.
+      if (ans.root === this.root) cx.spawn(async (acx) => { this.takeAnswer(ans, acx); });
     }
     // A confirm copy deleted something: drop the path (and a folder's subtree) from
     // the tree at once, then re-read so git counts and the summary follow.
@@ -7240,6 +7565,18 @@ export default class FileTree extends View {
     if (paste && paste.n !== this.seenPaste) {
       this.seenPaste = paste.n;
       if (paste.root === this.root) this.paste(paste.into, cx);
+    }
+    // Duplicate (spec 0062): the popup names the entry, the panel makes the copy.
+    const dup = shared(`${NAME}.duplicate`);
+    if (dup && dup.n !== this.seenDuplicate) {
+      this.seenDuplicate = dup.n;
+      if (dup.root === this.root) this.duplicate(dup.rel, dup.dir, cx);
+    }
+    // Open Diff (spec 0063): switch to the Changes view with that file already selected.
+    const diffAsk = shared(`${NAME}.diff`);
+    if (diffAsk && diffAsk.n !== this.seenDiff) {
+      this.seenDiff = diffAsk.n;
+      if (diffAsk.root === this.root) this.openDiff(diffAsk.rel, cx);
     }
     // `Add files…`: the menu's press arrives as data, and the picker opens on the panel
     // rather than in the popup, which closed to let the system dialog take focus.
@@ -7295,7 +7632,12 @@ export default class FileTree extends View {
     const header = h_flex().h(look.header).flex_none().px(8).gap(4).items_center().bg(t.chrome).border_b(1).border_color(t.border).text_size(12)
       .when(Boolean(this.file), (el) => el.child(btn("ft-back", svg(ICON("chevron-left")).size(12), "Back to the tree (Esc)", false, (cx) => { this.handle.focus(); cx.notify(); })))
       .when(Boolean(this.file), (el) => el.child(image(fileIcon(this.file, false, false, settings().dark !== false)).size(14).flex_none()))
-      .child(div().flex_1().min_w(0).truncate().font_medium().text_color(this.file ? t.foreground : t.muted).child(title))
+      .child(div().flex_1().min_w(0).truncate().font_medium().text_color(this.file ? t.foreground : t.muted)
+        // The project menu from the title too (spec 0064): the title names the project, so a
+        // right-click on it is the same question the empty room under the list answers.
+        .when(!this.file && Boolean(this.root), (el) => el
+          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.primeApps(cx, () => this.openMenu(null, true, false)); cx.notify(); }))
+        .child(title))
       .when(Boolean(this.file), (el) => el
         .child(btn("ft-newfile", "+", "New file (n) · Shift+n for a folder", false, (cx) => this.newThing("file", cx)))
         .when(this.md !== null, (el) => el.child(btn("ft-source", "Source", "Edit this Markdown as text (e)", false, (cx) => this.edit(cx))))
@@ -7371,10 +7713,10 @@ export default class FileTree extends View {
       // its own element is hovered, so a bar-mounted handler stops the moment the pointer
       // reaches the diff below it. The root hears every move in the panel.
       .on_mouse_move((e, cx) => { this.moveDiffDrag(e, cx); this.movePaneDrag(e, cx); this.moveTreeDrag(e, cx); this.moveTabDrag(e, cx); })
-      .on_mouse_up("left", (_e, cx) => { this.endDiffDrag(cx); this.endPaneDrag(cx); this.endTreeDrag(cx); this.endTabDrag(cx); })
+      .on_mouse_up("left", (_e, cx) => { this.endDiffDrag(cx); this.endPaneDrag(cx); this.endTreeDrag(cx); this.endTabDrag(cx); this.endRowDrag(cx); })
       // A pointer that leaves the panel mid-drag ends it, so the height does not keep
       // following once the button is released outside.
-      .on_hover((hovered, cx) => { if (!hovered) { this.endDiffDrag(cx); this.endPaneDrag(cx); this.endTreeDrag(cx); this.endTabDrag(cx); } })
+      .on_hover((hovered, cx) => { if (!hovered) { this.endDiffDrag(cx); this.endPaneDrag(cx); this.endTreeDrag(cx); this.endTabDrag(cx); if (this.rowDrag) { this.rowDrag = null; this.rowAim = null; cx.notify(); } } })
       // Layout sizes are window px; `height` is compared against the heights `h()` takes,
       // so it is divided by the zoom. Width stays as reported — spec 0031 divides it by the
       // zoom where it compares it to `SPLIT_MIN`, because a threshold chosen as logical px
@@ -7537,6 +7879,20 @@ export default class FileTree extends View {
         .child(div().flex_none().text_color(t.dim).child("Esc"))))
       .when(Boolean(this.chg.commit?.meta), (el) => el.child(this.commitMeta(t) ?? div().h(0).flex_none()))
       .child(div().flex_1().min_h(0).relative().px(4)
+        // The room under the last row (spec 0064). `v_virtual_list` is `size_full`, so the
+        // empty space belongs to the list and a right-click there bubbles to this wrapper.
+        // `rowAt` says whether it really was empty: a press on a row is left to the row's own
+        // secondary-click handler, which knows which entry it was.
+        //
+        // Not in the Changes view, where the rows are git statuses and the empty room means
+        // nothing.
+        .when(!chg, (el) => el.on_mouse_down("right", (e, cx) => {
+          const at = rowAt(e.local_position?.y ?? 0, this.scroll.offset().y, settings().zoom ?? 1, this.rows().length);
+          if (at !== null) return;
+          cx.stop_propagation();
+          this.primeApps(cx, () => this.openMenu(null, true, false));
+          cx.notify();
+        }))
         // on_item_click reports only (key, cx), and on_mouse_down is not wired on a
         // virtual list, so the modifiers are taken on the wrapper: a press always
         // precedes the click on the same row.
@@ -7545,7 +7901,11 @@ export default class FileTree extends View {
         // modifiers forever, so one Ctrl+click turned every later plain click into a
         // Ctrl+click — the selection accumulated when the gesture said replace. This is
         // the only reader, so the reset belongs here.
-        .on_mouse_down("left", (e, _cx) => { this.pressMods = e.modifiers ?? {}; })
+        .on_mouse_down("left", (e, cx) => { this.pressMods = e.modifiers ?? {}; this.pressRow(e, this.rows()); })
+        // The other half of the row drag (spec 0061). On the wrapper and not on a row, because
+        // `v_virtual_list`'s renderer refuses handlers — the row under the pointer is
+        // arithmetic from `ROW` and the scroll offset, and that is `rowAt`.
+        .on_mouse_move((e, cx) => this.moveRowDrag(e, this.rows(), cx))
         // Files dropped from Explorer land in the folder shown, through the same copier
         // `Add Files…` uses (spec 0058 item 1). On the container and not on a row: a row
         // would promise a move it cannot perform, and a drop is a release the row's click
@@ -7621,6 +7981,76 @@ export default class FileTree extends View {
   endTreeDrag(cx) {
     if (!this.treeDrag) return;
     this.treeDrag = null; cx.notify();
+  }
+
+  // ── dragging a row onto a folder (spec 0061) ─────────────────────────────────────────
+  // A press records where it landed and what it landed on. Nothing repaints: a click that
+  // opens a file has to look like a click, and most presses are clicks.
+  pressRow(e, rows) {
+    // Not in the Changes view: its rows are git statuses and a commit's `rel` is a sha.
+    if (this.view !== "tree") return;
+    const at = rowAt(e.local_position?.y ?? 0, this.scroll.offset().y, settings().zoom ?? 1, rows.length);
+    if (at === null) { this.rowDrag = null; return; }
+    const r = rows[at];
+    if (!r || r.header || r.fold || r.commit || r.section || r.commitFile || r.more || r.folder) { this.rowDrag = null; return; }
+    this.rowDrag = { key: keyOf(r), rel: r.rel, dir: Boolean(r.e?.dir), x: e.position.x, y: e.position.y };
+    this.rowAim = null;
+  }
+
+  // The first move past `DRAG_FROM` turns it into a drag. Until then this does nothing at
+  // all, which is what keeps a shaky hand a click.
+  moveRowDrag(e, rows, cx) {
+    const d = this.rowDrag;
+    if (!d) return;
+    if (e.pressed_button === undefined) { this.rowDrag = null; if (this.rowAim !== null) { this.rowAim = null; cx.notify(); } return; }
+    if (!this.rowAim && Math.hypot(e.position.x - d.x, e.position.y - d.y) < DRAG_FROM) return;
+    const at = rowAt(e.local_position?.y ?? 0, this.scroll.offset().y, settings().zoom ?? 1, rows.length);
+    const aim = dropTarget(rows, at, d.rel);
+    // An aim inside the dragged folder is not an error, it is simply not a place: dragging
+    // over your own subtree leaves nothing lit.
+    if (aim !== this.rowAim) { this.rowAim = aim; cx.notify(); }
+  }
+
+  // The release. `cx` is the panel's, and the move runs in a task because `movePaths` is a
+  // process. A release with no aim does nothing, so the click underneath still opens the row.
+  endRowDrag(cx) {
+    const d = this.rowDrag, into = this.rowAim;
+    this.rowDrag = null; this.rowAim = null;
+    if (!d || into === null) { if (d) cx.notify(); return; }
+    cx.notify();
+    if (this.on) {
+      notify({ title: "Not available on another machine", body: "Moving a file runs on this computer", level: "warning", timeout: 3500 });
+      return;
+    }
+    const root = this.root, from = d.rel, ctx = this.ctx;
+    const name = baseOf(from);
+    const to = into ? `${into}/${name}` : name;
+    if (to === from) return;
+    cx.spawn(async (cx) => {
+      // A move is not a copy: overwriting is the one outcome nobody expects from a drag, and
+      // `freeName` would silently make `a (2).txt` — a new file nobody asked for.
+      const there = await readTextFile(join(root, to), { on: null }).catch(() => null);
+      if (there !== null) {
+        notify({ title: "Already there", body: `${to} exists · nothing was moved`, level: "warning", timeout: 4000 });
+        return;
+      }
+      const failed = await movePaths([{ abs: join(root, from), dest: join(root, to) }], null);
+      const error = failed.get(join(root, from));
+      if (error !== undefined) {
+        notify({ title: "Could not move", body: `${name}: ${error}`, level: "error", timeout: 4000 });
+        return;
+      }
+      if (!this.current(ctx)) return;
+      this.rekey(from, to, cx);
+      // A rename's undo shape, because a drag-move *is* a rename with a destination chosen by
+      // the pointer (spec 0055 item 3).
+      this.setUndo({ kind: "move", root, on: null, at: Date.now(), items: [{ rel: to, now: join(root, to), was: join(root, from) }] });
+      this.cursor = to;
+      this.scrollTo = to;
+      this.entries.delete(dirOf(from));
+      this.entries.delete(into);
+      this.refresh(cx);
+    });
   }
 
   // Dragging a tab to a new slot (spec 0048). There is no `transform` on an element, so the

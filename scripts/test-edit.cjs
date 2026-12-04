@@ -12,11 +12,11 @@ const vm = require("node:vm");
 const source = fs.readFileSync("mods/filetree-pro/main.js", "utf8")
   .replace(/^import .*$/gm, "")
   .replace("export default class FileTree", "class FileTree")
-  + "\nglobalThis.__editTests = { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem, nextSame, position, linkAt, list, urlAt, chordLabel, hint, FileTree };\n";
+  + "\nglobalThis.__editTests = { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem, nextSame, position, linkAt, list, urlAt, chordLabel, hint, fitScale, FileTree };\n";
 
 const sandbox = { View: class View {} };
 vm.runInNewContext(source, sandbox, { filename: "main.js" });
-const { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem, nextSame, position, linkAt, list, urlAt, chordLabel, hint, FileTree } =
+const { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem, nextSame, position, linkAt, list, urlAt, chordLabel, hint, fitScale, FileTree } =
   sandbox.__editTests;
 
 let pass = 0, fail = 0;
@@ -136,6 +136,28 @@ check("the extension match is case-insensitive", commentOf("A.TS") === "//");
   check("* over a selection in Markdown wraps", edit(pairTyped("xfoo y", "x* y", 2, true)) === '1-2|"*foo*"|2-5');
   // The two texts disagreeing outside the span means this was not one keystroke.
   check("an unrelated change does nothing", pairTyped("xfoo y", "z( y", 2, false) === null);
+}
+
+// ── pairTyped: a deletion is not a replacement (spec 0060) ──────────────────────────────
+// Measured on the shipped function: deleting the `]` of a task box saw the `[` before it,
+// wrapped the whole thing, and every further delete wrapped again — the reported
+// `[[[[[ ]]]]]`. Each of these is a real deletion, and every one must answer null.
+{
+  const cases = [
+    ["- [ ] a", "- [ a", 3],   // the `]` of a task box
+    ["- [ ]", "- []", 3],      // the space after it
+    ["[ ]", "[]", 1],          // the box alone
+    ["`x`", "`", 1],           // one backtick of an inline code span
+    ["[a](b)", "[a](", 4],     // the `b` of a link's target
+    ["a [b] c", "a [ c", 3],   // a bracket mid-line
+  ];
+  for (const [before, after, cursor] of cases) {
+    const got = pairTyped(before, after, cursor, true);
+    check(`deleting in ${JSON.stringify(before)} does nothing`, got === null, JSON.stringify(got));
+  }
+  // A replacement is still a replacement: these are the shapes the command exists for.
+  check("a typed ( over a selection still wraps", pairTyped("xfoo y", "x( y", 2, false) !== null);
+  check("a typed * over a selection still wraps in Markdown", pairTyped("xfoo y", "x* y", 2, true) !== null);
 }
 
 // ── commentLines: the toggle ────────────────────────────────────────────────────────────
@@ -514,6 +536,34 @@ check("hint names a chord this file binds itself", hint("Next change", "next-cha
 check("hint names a Markdown chord", hint("Bold", "bold") === "Bold (Ctrl+B)");
 check("hint names Ctrl+Shift+7 for bullets", hint("Bulleted list", "bullets") === "Bulleted list (Ctrl+Shift+7)");
 check("a command with no chord gets no suffix", hint("Something", "nothing-here") === "Something");
+
+
+// ── fitScale: how big an image is drawn (spec 0060) ─────────────────────────────────────
+// The bug: an image opened larger than its pane and covered the tab strip, `×` included.
+// The rule is a fit, never an upscale, and never zero — a zero scale is the fallback path,
+// which is the one that overflowed.
+{
+  // A 1600x1000 picture in a 600x400 viewport: width is the binding axis.
+  const s = fitScale(1600, 1000, 600, 400);
+  check("a wide image is scaled to the width", Math.abs(s - 576 / 1600) < 1e-9, String(s));
+  check("the drawn width fits the viewport", 1600 * s <= 600, String(1600 * s));
+  check("the drawn height fits the viewport", 1000 * s <= 400, String(1000 * s));
+  // A tall image binds on the height.
+  const tall = fitScale(400, 2000, 600, 400);
+  check("a tall image is scaled to the height", Math.abs(tall - 376 / 2000) < 1e-9, String(tall));
+  check("a tall image still fits the width", 400 * tall <= 600, String(400 * tall));
+  // A small image is never blown up.
+  check("a small image is not upscaled", fitScale(16, 16, 600, 400) === 1, String(fitScale(16, 16, 600, 400)));
+  // Exactly-fitting is 1, not more.
+  check("an exact fit is 1", fitScale(576, 376, 600, 400) === 1, String(fitScale(576, 376, 600, 400)));
+  // Unknown anything answers 0, which the pane reads as "use the fallback".
+  check("no viewport yet is 0", fitScale(1600, 1000, 0, 0) === 0, String(fitScale(1600, 1000, 0, 0)));
+  check("an unreadable image is 0", fitScale(0, 0, 600, 400) === 0, String(fitScale(0, 0, 600, 400)));
+  check("a negative size is 0", fitScale(-1, 100, 600, 400) === 0, String(fitScale(-1, 100, 600, 400)));
+  // A viewport smaller than the padding must not divide by zero or go negative.
+  const tiny = fitScale(100, 100, 10, 10);
+  check("a viewport under the padding still answers a usable scale", tiny > 0 && tiny < 1, String(tiny));
+}
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

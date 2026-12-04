@@ -661,6 +661,20 @@ its own `config.json`. No network.
 - **`on_size_change` never fires on a strip with an `id` either**, even one that looks stable
   (`ft-ruler`). The root's handler is the only one that runs; a probe on the strip logged
   nothing while the strip was plainly on screen. Do not build a layout that waits for it.
+  The one exception is a **row you give `id` *and* a `self_stretch` box** — the image frame
+  (spec 0060) does fire, but only after both, and only because the row it sits in is the
+  panel's own `flex_1` area. Treat it as a last resort, not a pattern.
+- **A child of an `h_flex` row does not fill the row's height.** `imagePane` is laid out in
+  `textRow`, and its `flex_1().min_h(0)` bought a height of 24.67px — the padding — because a
+  child's `flex_1` in a row means *width*. `self_stretch()` is what makes it fill. Without
+  it `on_size_change` reports the wrong `vh` and a fitted image computes a scale near zero:
+  the pane looks empty while the footer still says `229 KB`.
+- **A picture that sizes itself can shake the panel.** Drawing at `w * scale` widened the row,
+  the wider row reported a wider viewport, the wider viewport raised the scale, and the
+  picture grew again — a feedback loop, visible as the image shaking. `min_w(0)` on the pane
+  and the frame is the fix: the row takes its width from the panel and never from its
+  content, so the loop has nothing to run on. Any element whose size is derived from a
+  measured size needs this.
 - **`this.width` is window px; a threshold chosen as logical px needs `/ zoom`.** The
   layout reports the panel scaled by the zoom, so `this.width >= 560` at zoom 1.54 splits
   at 363 logical px — two 181 px columns, which is what the number was picked to avoid.
