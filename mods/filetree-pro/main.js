@@ -65,7 +65,7 @@ const FLASH_MS = 2700, TINT_MS = 45000, RUNNING_MS = 600000, CHIP_MS = 45000;
 const READ_REVEAL = 12, SEARCH_REVEAL = 60;
 const PRUNE = [".git", "node_modules", "target", ".venv", "__pycache__", "dist", ".next"];
 const HOME_PRUNE = ["Library", "AppData", ".Trash"];
-const DEFAULTS = { activity: "reads and writes", follow: true, column: "date", open: "preview", externalApps: [] };
+const DEFAULTS = { activity: "reads and writes", follow: true, column: "date", open: "preview" };
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie): the folder
 // watch would see it, and every refresh would start the next one.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
@@ -1668,7 +1668,9 @@ function parseStatus(stdout, git) {
     const change = xy === "??" || (xy.includes("A") && !xy.includes("D")) ? 0 : xy.includes("D") && !xy.includes("U") ? 2 : 1;
     if (xy === "??" && raw.endsWith("/")) git.untracked.add(rel);
     else git.files.set(rel, change);
-    up(rel, (d) => { const c = git.counts.get(d) ?? [0, 0, 0]; c[change]++; git.counts.set(d, c); });
+    // No per-folder tally (spec 0067): a folder row no longer draws `?:n M:n`, so counting
+    // the subtree on every status read is work nobody reads. The row's own status letter and
+    // the branch summary's totals still come from `status`/`xy`/`diff` below.
     const letter = xy === "??" ? "?" : /U/.test(xy) || xy === "AA" || xy === "DD" ? "U" : ["D", "M", "R", "C", "A", "T"].find((c) => xy.includes(c)) ?? "";
     if (!letter) continue;
     git.xy.set(rel, xy);
@@ -2119,6 +2121,22 @@ function changeRows(git) {
   return out;
 }
 
+// How many paths are new, modified and deleted, as `[new, modified, deleted]` (spec 0067).
+//
+// The branch row draws `n modified · n new · n deleted`, and it used to read this off
+// `git.counts.get("")` — the root of a per-folder tally that every status read filled for
+// rows that no longer draw it. The same numbers come from `files` alone: each entry is the
+// `change` class `parseStatus` assigned, `0` new, `1` modified, `2` deleted.
+//
+// A pure function rather than a loop in `summary()` because the ordering is the whole
+// contract: swap two and the branch row says "2 new" for two deleted files, which looks
+// like a git problem rather than a counting one.
+function statusTally(git) {
+  const out = [0, 0, 0];
+  for (const kind of git?.files?.values() ?? []) if (kind >= 0 && kind <= 2) out[kind]++;
+  return out;
+}
+
 // The working tree as a tree, the way Git Graph's commit details draws its files.
 //
 // A flat list of paths splits a folder's files apart — `docs/a.md`, `docs/b.md` and a file
@@ -2182,9 +2200,13 @@ function workTree(files, closed) {
 // Rewrites a nested checkout's marks from its own paths (`in.txt`) to tree paths
 // (`inner/in.txt`), because that is what a row asks for (spec 0059).
 //
-// Every map is re-keyed, not just `status`: `counts`, `diff` and `xy` are read per row too, and
+// Every map is re-keyed, not just `status`: `diff` and `xy` are read per row too, and
 // `ignored`/`untracked` are read by the ancestor walk — a half-re-keyed object would show a
 // badge but no line counts, which is the kind of inconsistency that reads as a rendering bug.
+//
+// `counts` has no reader since spec 0067 and is re-keyed anyway: this function's contract is
+// "every map a row reads", and dropping one entry is how the next reader gets a map keyed in
+// the other coordinate system.
 function rekeyMarks(g, base) {
   const move = (map) => {
     const out = new Map();
@@ -2211,111 +2233,6 @@ async function openExternal(abs) {
 }
 
 // ── external apps (spec 0057) ─────────────────────────────────────────────────────────
-// A launcher is offered only when a probe says it is installed, because a menu item that
-// always fails is worse than one that is absent. Four shapes, from upstream's
-// `external-apps.js`, with the Windows half written from scratch — upstream's probes are all
-// macOS-shaped (`osascript`, `NSWorkspace`, `/Applications`).
-//
-// Every probe is a process, and a PowerShell start is ~264 ms here (measured). So a probe
-// runs **once**, when the menu opens, and its answer is kept for `PROBE_FOR`. Four launchers
-// asking on every frame would be a stutter on the one gesture a menu is meant to answer.
-const PROBE_FOR = 30_000;
-const probeCache = new Map();
-
-// The Windows paths an installer uses. `Get-Command` alone is not enough: VS Code's installer
-// adds `code` to PATH only when the person ticked the box, and it installs to
-// `%LOCALAPPDATA%\Programs` by default but to `Program Files` for a system-wide install.
-// Upstream's trap, kept: claim VS Code is missing on a machine that has it, and nobody trusts
-// the menu again.
-const WIN_APPS = {
-  code: [
-    "%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe",
-    "%PROGRAMFILES%\\Microsoft VS Code\\Code.exe",
-    "%PROGRAMFILES(X86)%\\Microsoft VS Code\\Code.exe",
-  ],
-  cursor: [
-    "%LOCALAPPDATA%\\Programs\\cursor\\Cursor.exe",
-    "%PROGRAMFILES%\\Cursor\\Cursor.exe",
-  ],
-};
-
-// Answers "is this launcher here", by name. `kind` decides how:
-//   command  — on PATH, or at one of the installer's known paths
-//   protocol — a scheme registered in HKCU/HKCR (a hint, not proof: the key outlives an
-//              uninstall, which is why the tooltip does not promise)
-//   default  — always, because the OS always has one
-async function probeApp(app) {
-  const key = `${app.kind}:${app.command ?? app.scheme ?? app.label}`;
-  const hit = probeCache.get(key);
-  if (hit && Date.now() - hit.at < PROBE_FOR) return hit.ok;
-  let ok = false;
-  try {
-    if (app.kind === "default") ok = true;
-    else if (app.kind === "command") {
-      if (windows(null)) {
-        // One process answers both questions: `Get-Command` for PATH and `Test-Path` for the
-        // installer's folders. The paths keep their `%VAR%` spelling and PowerShell expands
-        // them — `process` is not a thing in this runtime, so doing it in JS is not an option.
-        const known = (WIN_APPS[app.command] ?? []).map((p) => `[Environment]::ExpandEnvironmentVariables(${psQuote(p)})`);
-        const r = await exec("powershell", ["-NoProfile", "-Command",
-          `& { $c = Get-Command ${psQuote(app.command)} -CommandType Application -ErrorAction SilentlyContinue; ` +
-          `if ($c) { 'YES'; exit 0 }; ` +
-          `foreach ($p in @(${known.join(",")})) { if ($p -and (Test-Path -LiteralPath $p)) { 'YES'; exit 0 } }; ` +
-          `'NO' }`]);
-        ok = String(r.stdout ?? "").trim() === "YES";
-      } else {
-        const r = await exec("sh", ["-c", `command -v ${JSON.stringify(app.command)} >/dev/null 2>&1 && echo YES || echo NO`]);
-        ok = String(r.stdout ?? "").trim() === "YES";
-      }
-    } else if (app.kind === "protocol") {
-      if (windows(null)) {
-        const r = await exec("powershell", ["-NoProfile", "-Command",
-          `& { if ((Test-Path ('Registry::HKEY_CLASSES_ROOT\\${app.scheme}\\shell\\open\\command')) -or ` +
-          `(Test-Path ('Registry::HKEY_CURRENT_USER\\Software\\Classes\\${app.scheme}\\shell\\open\\command'))) { 'YES' } else { 'NO' } }`]);
-        ok = String(r.stdout ?? "").trim() === "YES";
-      } else {
-        const r = await exec("sh", ["-c", `xdg-mime query default x-scheme-handler/${app.scheme} 2>/dev/null | grep -q . && echo YES || echo NO`]);
-        ok = String(r.stdout ?? "").trim() === "YES";
-      }
-    }
-  } catch { ok = false; }
-  probeCache.set(key, { ok, at: Date.now() });
-  return ok;
-}
-
-// How a launcher is started, once it has been probed. A `command` app takes the path as its
-// argument; a `protocol` app gets a `scheme://` URL; `default` is `openExternal`.
-//
-// **A launcher must not be waited on.** `code` is not the editor: it is a CLI wrapper that
-// starts the real one and then blocks until it exits. Measured: `exec("code", [path])` never
-// returned while VS Code was open. So a `command` launcher goes through `Start-Process`, which
-// returns as soon as the process is started — and the shell's own quoting is not involved
-// because the argument list is built here.
-async function launchApp(app, abs) {
-  if (app.kind === "default") return openExternal(abs);
-  if (app.kind === "protocol") {
-    const url = `${app.scheme}://${app.scheme === "vscode" ? "file" : "open"}${abs.replace(/\\/g, "/")}`;
-    const r = window()?.platform === "macos" ? await exec("open", [url])
-      : windows(null) ? await exec("powershell", ["-NoProfile", "-Command", `Start-Process ${psQuote(url)}`])
-      : await exec("xdg-open", [url]);
-    if (r.code !== 0) throw new Error(r.stderr.trim() || "That app did not open");
-    return;
-  }
-  if (windows(null)) {
-    // `-FilePath` and `-ArgumentList` separately: a single command line would need hand
-    // quoting, which is what broke paths with a space in spec 0036.
-    const r = await exec("powershell", ["-NoProfile", "-Command",
-      `& { param($exe,$arg) Start-Process -FilePath $exe -ArgumentList $arg -ErrorAction Stop } ${psQuote(app.command)} ${psQuote(abs)}`]);
-    if (r.code !== 0) throw new Error(r.stderr.trim() || `Cannot start ${app.command}`);
-    return;
-  }
-  // On the other branches the command usually *is* the app, so waiting is harmless — and
-  // `open`/`xdg-open` return at once anyway.
-  const r = window()?.platform === "macos" ? await exec("open", ["-a", app.command, abs])
-    : await exec(app.command, [abs], { cwd: home() });
-  if (r.code !== 0) throw new Error(r.stderr.trim() || `Cannot start ${app.command}`);
-}
-
 // Opens the containing folder with the file selected. On Windows this cannot go through
 // `exec`'s array form (spec 0036): that quotes each argument as a whole, so
 // `/select,C:\a b\c.txt` becomes `"/select,C:\a b\c.txt"` — one token Explorer does not parse
@@ -2544,7 +2461,7 @@ export default class FileTree extends View {
     // branches is not a per-session mood.
     this.logLimit = LOG_PAGE; this.moreAsked = 0;
     this.logScope = { all: Boolean(prefs.logAll) };
-    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0; this.seenClip = shared(`${NAME}.clip`)?.n ?? 0; this.seenRename = shared(`${NAME}.rename`)?.n ?? 0; this.seenPaste = shared(`${NAME}.paste`)?.n ?? 0; this.seenDuplicate = shared(`${NAME}.duplicate`)?.n ?? 0; this.seenDiff = shared(`${NAME}.diff`)?.n ?? 0; this.seenAdd = shared(`${NAME}.addfiles`)?.n ?? 0; this.seenApp = shared(`${NAME}.app`)?.n ?? 0; this.seenRenamed = shared(`${NAME}.renamed`)?.n ?? 0; this.seenTabMenu = shared(`${NAME}.tabmenu`)?.n ?? 0; this.seenAnswer = shared(`${NAME}.answer`)?.n ?? 0;
+    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0; this.seenClip = shared(`${NAME}.clip`)?.n ?? 0; this.seenRename = shared(`${NAME}.rename`)?.n ?? 0; this.seenPaste = shared(`${NAME}.paste`)?.n ?? 0; this.seenDuplicate = shared(`${NAME}.duplicate`)?.n ?? 0; this.seenDiff = shared(`${NAME}.diff`)?.n ?? 0; this.seenAdd = shared(`${NAME}.addfiles`)?.n ?? 0; this.seenRenamed = shared(`${NAME}.renamed`)?.n ?? 0; this.seenTabMenu = shared(`${NAME}.tabmenu`)?.n ?? 0; this.seenAnswer = shared(`${NAME}.answer`)?.n ?? 0;
     this.input = InputState.new({ placeholder: "Filter files" });
     this.input.on("change", (_e, cx) => this.search(this.input.value(), cx));
     this.input.on("submit", (_e, cx) => this.jump(cx));
@@ -4514,50 +4431,14 @@ export default class FileTree extends View {
     const items = inMarks
       ? [...this.marks].map((p) => ({ rel: p, dir: Boolean(byRel.get(p)?.e?.dir), link: Boolean(byRel.get(p)?.e?.link) }))
       : [{ rel, dir: Boolean(dir), link: Boolean(link) }];
-    // External apps (spec 0057): only the ones a probe said are installed, and only for a
-    // local single file — a folder has no "open in VS Code", and a remote path is not
-    // runnable here. The answers come from the cache `primeApps` filled before the popup
-    // opened; a missing one is treated as absent rather than probed on the spot, because a
-    // process per launcher on the frame the menu opens is a stutter.
-    const apps = local && !dir && items.length === 1 ? this.availableApps() : [];
     // Cut, Copy, Paste are always there; Rename only for a single target. The height has
     // to be exact or the popup clips its last row, so it is counted from the same list the
     // renderer draws rather than guessed in a second place (spec 0055 item 4).
-    const menu = { root: this.root, rel, abs, dir, link: Boolean(link), local, on: this.on, items, many: inMarks ? items.length : 0, manyItems: inMarks, apps };
+    const menu = { root: this.root, rel, abs, dir, link: Boolean(link), local, on: this.on, items, many: inMarks ? items.length : 0, manyItems: inMarks };
     const rows = this.menuRows(menu).length;
     openOverlay({
       mod: MOD, kind: "popup", width: 210, height: rows * 28 + 10,
       props: { menu },
-    });
-  }
-
-  // The launchers whose probe said yes, in config order. `default` is always there when the
-  // platform has one, so it needs no cache entry; the rest are only present once
-  // `primeApps` has asked.
-  availableApps() {
-    const apps = Array.isArray(this.config?.externalApps) ? this.config.externalApps : [];
-    return apps.filter((a) => {
-      if (!a || typeof a !== "object" || !a.label) return false;
-      if (a.kind === "default") return true;
-      return probeCache.get(`${a.kind}:${a.command ?? a.scheme ?? a.label}`)?.ok === true;
-    });
-  }
-
-  // Asks every configured launcher whether it is here, once per `PROBE_FOR`, then calls
-  // `after`. The popup is a second copy of the mod and cannot probe, so the answers have to
-  // be in the cache before it opens — and opening first with a cold cache showed the menu
-  // **without** the launcher, which reads as "not installed" rather than "not asked yet".
-  primeApps(cx, after) {
-    const apps = (Array.isArray(this.config?.externalApps) ? this.config.externalApps : []).filter((a) => a?.label);
-    if (!apps.length) { after?.(); return; }
-    // Warm cache: open at once, without a spawn and without a frame of delay.
-    const warm = apps.every((a) => a.kind === "default" || probeCache.get(`${a.kind}:${a.command ?? a.scheme ?? a.label}`));
-    if (warm) { after?.(); return; }
-    cx.spawn(async () => {
-      // One at a time: each is a PowerShell start, and four at once would only queue for the
-      // same CPU (the measurement in spec 0039 said the same about copies).
-      for (const a of apps) await probeApp(a);
-      after?.();
     });
   }
 
@@ -4969,6 +4850,33 @@ export default class FileTree extends View {
     else cx.notify();
   }
 
+  // ── what a dialog copy reports (spec 0066) ───────────────────────────────────────────
+  // A rename and a delete both run in a **second copy** of this mod — `openOverlay({ mod: MOD,
+  // kind: "dialog" })` — so their `setUndo` filled that copy's `globalThis` and this panel's
+  // slot stayed null. `Ctrl+Z` then answered "Nothing to undo" every time, for both acts.
+  //
+  // The record therefore travels on the message that already reports the change, and these
+  // two install it here, in the copy that owns the key. Kept as methods rather than inline in
+  // `render` so the cross-copy shape can be tested: the panel's `globalThis` is not the one
+  // that made the record, and that difference is the whole bug.
+
+  // A rename finished: install its undo, then re-key the path everywhere it is held so the
+  // tree, the marks and an open editor all follow it.
+  tookRenamed(re, cx) {
+    if (re.undo) this.setUndo(re.undo);
+    this.rekey(re.from, re.to, cx);
+  }
+
+  // A delete finished: install its undo, then drop the path (and a folder's subtree) from the
+  // tree at once. An **undo-only** message carries `rels: []` — deletions are published per
+  // entry so rows leave as the batch reports back, and the record is only known at the end —
+  // and `forget([])` would walk every cached folder to remove nothing.
+  tookDeleted(gone, cx) {
+    if (gone.undo) this.setUndo(gone.undo);
+    const rels = gone.rels ?? gone.rel;
+    if (rels && (!Array.isArray(rels) || rels.length)) this.forget(rels, cx);
+  }
+
   // Paste reads the clipboard now, not when Cut was pressed: the clipboard belongs to the
   // desktop, so what is in it at this moment is the truth. A cut is consumed by pasting —
   // the list is rewritten as a copy — so a second paste does not move what is gone.
@@ -4998,16 +4906,6 @@ export default class FileTree extends View {
       }
       // A name already in the folder gets a free one instead of an overwrite — the same
       // rule a paste follows. A file picked from the folder it is already in is skipped:
-      // copying it onto itself would either fail or leave `a (2).txt` beside `a.txt`.
-      const jobs = [];
-      for (const abs of paths) {
-        const name = baseOf(abs);
-        if (relTo(root, abs) === (into ? `${into}/${name}` : name)) continue;
-        const free = freeName(name, taken, "", foldCase);
-        taken.add(foldCase ? free.toLowerCase() : free);
-        const rel = into ? `${into}/${free}` : free;
-        jobs.push({ abs, rel, dest: join(root, rel) });
-      }
       if (!jobs.length) return;
       const failedFor = await copyPaths(jobs.map((job) => ({ abs: job.abs, dest: job.dest })), null);
       const failed = [], made = [];
@@ -5021,22 +4919,6 @@ export default class FileTree extends View {
       this.refresh(cx);
       if (failed.length) notify({ title: "Some could not be added", body: failed.slice(0, 3).join(" · "), level: "error", timeout: 5000 });
     });
-  }
-
-  // Starts the launcher at `index` in `config.externalApps` for `rel`. The index is what the
-  // popup sends, so the config is read here — the popup's copy of `this.config` is a snapshot
-  // from the panel's last render, and a person editing `config.json` should not have to
-  // restart to have a menu row work.
-  runApp(rel, index) {
-    const apps = Array.isArray(this.config?.externalApps) ? this.config.externalApps : [];
-    const app = apps[index];
-    if (!app?.label) return;
-    if (this.on) {
-      notify({ title: "Not available on another machine", body: "That app runs on this computer", level: "warning", timeout: 3500 });
-      return;
-    }
-    launchApp(app, join(this.root, rel))
-      .catch((e) => notify({ title: `Could not open in ${app.label}`, body: String(e?.message ?? e), level: "error", timeout: 4000 }));
   }
 
   // `Add Files…`: the system picker, then the same copier. A dialog that closed could not
@@ -5991,11 +5873,15 @@ export default class FileTree extends View {
     const nameColor = lit ?? (ignored ? t.dim : gc ?? (hidden ? t.muted : t.foreground));
     // For the badge: the nested repository's own marks, even when the outer one ignores the
     // folder. Without this the whole subtree drew `⊘` and said nothing about its own state.
+    //
+    // `counts` is gone (spec 0067), so the fallback is the row's own status. A folder inside a
+    // nested checkout that has changes below it but none on itself shows no letter — which is
+    // the same thing the outer row does now.
     const ownMarks = isRepo ? this.nested.get(rel) ?? null : null;
-    const ownStatus = ownMarks ? (ownMarks.status.get(rel) ?? (ownMarks.counts.get(rel) ? "M" : null)) : null;
+    const ownStatus = ownMarks ? ownMarks.status.get(rel) ?? null : null;
     const badge = isRepo && ownStatus ? ownStatus : status;
     const badgeColor = isRepo && ownStatus ? gitColor(t, ownStatus) : gc;
-    const loc = !e.dir ? g.diff.get(rel) : null, counts = e.dir ? g.counts.get(rel) : null;
+    const loc = !e.dir ? g.diff.get(rel) : null;
     // Sizes only, and only when asked: the native listing gives no size, so a row shows
     // one once the size pass has filled it in. The date column is gone — it cost a second
     // process per folder and was the only reason `mtime` existed at all.
@@ -6037,17 +5923,11 @@ export default class FileTree extends View {
       .when(Boolean(meta), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(meta)))
       .when(Boolean(loc?.[0]), (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi2).child(`+${loc[0]}`)))
       .when(Boolean(loc?.[1]), (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${loc[1]}`)))
-      .when(Boolean(counts), (el) => el.children(this.countChips(counts, t)))
-      .when(!counts && Boolean(badge), (el) => el.child(div().flex_none().w(10).text_size(11).font_semibold().text_color(badgeColor).child(badge)))
-      .when(!counts && !badge && ignored, (el) => el.child(div().flex_none().w(10).text_size(11).text_color(t.dim).child("⊘")));
-  }
-
-  countChips(c, t) {
-    const out = [];
-    if (c[0]) out.push(div().flex_none().text_size(11).text_color(t.ansi2).child(`?:${c[0]}`));
-    if (c[1]) out.push(div().flex_none().text_size(11).text_color(t.ansi11 ?? t.ansi3).child(`M:${c[1]}`));
-    if (c[2]) out.push(div().flex_none().text_size(11).text_color(t.ansi1).child(`D:${c[2]}`));
-    return out;
+      // No `?:n M:n` on a folder (spec 0067). The subtree totals are what a git panel is for,
+      // and they were the widest thing on a 320px row. A **file** keeps its one status letter:
+      // that is the row's own state, and it is what says "modified" before you open it.
+      .when(Boolean(badge), (el) => el.child(div().flex_none().w(10).text_size(11).font_semibold().text_color(badgeColor).child(badge)))
+      .when(!badge && ignored, (el) => el.child(div().flex_none().w(10).text_size(11).text_color(t.dim).child("⊘")));
   }
 
   // Branch, totals, a bar of modified / new / deleted, and its legend.
@@ -6056,7 +5936,10 @@ export default class FileTree extends View {
     if (!g.top) return h_flex().h(28).flex_none().px(10).gap(6).items_center().text_size(11.5).text_color(t.dim).border_b(1).border_color(t.border)
       .child(div().truncate().child(this.root ? "± no git repo · git status starts after git init" : ""));
     const lit = this.branchFlash ? tone[this.branchFlash.tone] : null, totals = g.diff.get("") ?? [0, 0];
-    const c = g.counts.get("") ?? [0, 0, 0], total = c[0] + c[1] + c[2];
+    // Counted from `files`, not from a per-folder tally (spec 0067). `counts` is no longer
+    // filled — a folder row does not draw subtree totals — but the branch row's own
+    // `n modified · n new · n deleted` is the panel's summary and has to keep working.
+    const c = statusTally(g), total = c[0] + c[1] + c[2];
     const parts = [[c[1], tone.yellow, "modified"], [c[0], tone.green, "new"], [c[2], tone.red, "deleted"]].filter(([n]) => n > 0);
     const room = Math.max(40, this.width - 20 - 2 * (parts.length - 1));
     return v_flex().flex_none().px(10).pt(9).pb(8).gap(6).border_b(1).border_color(t.border)
@@ -6195,8 +6078,14 @@ export default class FileTree extends View {
         // `now` is where the file sits after the change and `was` where it came from; the undo
         // moves `now` back to `was`. Spelling them in this order is what keeps a rename from
         // being undone onto itself, which is a silent no-op.
-        this.setUndo({ kind: "move", root, on, at: Date.now(), items: [{ rel: to, now: join(root, to), was: join(root, from) }] });
-        setShared(`${NAME}.renamed`, { root, from, to, n: Date.now() });
+        //
+        // **This copy cannot set it** (spec 0066). The dialog is a second copy of this mod, and
+        // `setUndo` writes `this.undo` plus *its own* `globalThis.__filetreeUndo` — the panel's
+        // is a different object, so the panel never saw the slot and `Ctrl+Z` after a rename
+        // said "Nothing to undo". The record therefore travels with the message and the panel
+        // sets it in its `renamed` branch.
+        const undo = { kind: "move", root, on, at: Date.now(), items: [{ rel: to, now: join(root, to), was: join(root, from) }] };
+        setShared(`${NAME}.renamed`, { root, from, to, n: Date.now(), undo });
       } catch (e) {
         this.dlgBusy = false;
         const msg = String(e?.message ?? e);
@@ -6312,10 +6201,21 @@ export default class FileTree extends View {
         // the path inside the bin. Only entries whose bin path was found go in — a restore
         // cannot be attempted without one, and offering an undo that is certain to fail is
         // worse than not offering it (spec 0055 item 3).
+        //
+        // **The panel has to install it** (spec 0066). This copy is the confirm dialog, and
+        // `setUndo` writes `this.undo` plus *its own* `globalThis.__filetreeUndo`; the panel's
+        // is a different object, so a delete recorded its undo nowhere and `Ctrl+Z` said
+        // "Nothing to undo". The record rides out with the message and the panel sets it in
+        // its `deleted` branch.
         const undone = d.items
           .map((it) => ({ rel: it.rel, abs: join(d.root, it.rel), bin: binned.get(join(d.root, it.rel)) }))
           .filter((it) => it.bin && !bad.has(it.rel));
-        if (undone.length) this.setUndo({ kind: "trash", root: d.root, on: d.on, at: Date.now(), items: undone });
+        if (undone.length) {
+          setShared(`${NAME}.deleted`, {
+            root: d.root, rels: [], n: Date.now(),
+            undo: { kind: "trash", root: d.root, on: d.on, at: Date.now(), items: undone },
+          });
+        }
       }
       // Closed here, after the work: closing it earlier would have cancelled this task.
       closeOverlay(props().overlay);
@@ -7393,16 +7293,8 @@ export default class FileTree extends View {
     add("m-newfile", "New file here", () => openOverlay({ mod: MOD, kind: "dialog", width: 380, height: 200, props: { dialog: { kind: "file", root: m.root, on: m.on, dir: m.dir ? m.rel : dirOf(m.rel) } } }));
     add("m-newdir", "New folder here", () => openOverlay({ mod: MOD, kind: "dialog", width: 380, height: 200, props: { dialog: { kind: "folder", root: m.root, on: m.on, dir: m.dir ? m.rel : dirOf(m.rel) } } }));
     if (!m.dir) add("m-preview", "Preview", () => setShared(`${NAME}.preview`, { root: m.root, rel: m.rel, n: Date.now() }));
-    // The external launchers, above the standard actions the way upstream puts them, because
-    // "open this in VS Code" is what a person with VS Code is reaching for. Only the ones
-    // whose probe answered yes — a row that always fails is worse than an absent one.
-    //
-    // A `default` launcher is skipped: the "Open in default app" row below already *is* that,
-    // and listing both drew the same label twice (measured on the first build).
-    for (const [i, app] of (m.apps ?? []).entries()) {
-      if (app.kind === "default") continue;
-      add(`m-app-${i}`, app.label, () => setShared(`${NAME}.app`, { root: m.root, rel: m.rel, index: i, n: Date.now() }));
-    }
+    // No launcher rows (spec 0067). "Open in default app" is the row people reach for, and it
+    // needs no probe, no cache and no config. The `externalApps` mechanism is gone with them.
     if (!m.dir && m.local) add("m-open", "Open in default app", () => openExternal(m.abs).catch((e) => notify({ title: "Could not open the file", body: String(e?.message ?? e), level: "error" })));
     if (m.local) add("m-reveal", window()?.platform === "macos" ? "Reveal in Finder" : "Show in folder", () => revealExternal(m.abs).catch(() => {}));
     add("m-rel", "Copy relative path", (cx) => copy(cx, m.rel));
@@ -7535,10 +7427,15 @@ export default class FileTree extends View {
     }
     // A confirm copy deleted something: drop the path (and a folder's subtree) from
     // the tree at once, then re-read so git counts and the summary follow.
+    //
+    // The undo slot arrives the same way (spec 0066): the confirm dialog is a second copy of
+    // this mod, so its `setUndo` wrote that copy's `globalThis` and this one never saw it —
+    // `Ctrl+Z` after a delete answered "Nothing to undo". One message carries the paths to
+    // drop and, once, the record to install.
     const gone = shared(`${NAME}.deleted`);
     if (gone && gone.n !== this.seenDeleted) {
       this.seenDeleted = gone.n;
-      if (gone.root === this.root) this.forget(gone.rels ?? gone.rel, cx);
+      if (gone.root === this.root) this.tookDeleted(gone, cx);
     }
     // A discard changed the working tree: the Changes view's own read has to follow.
     const dropped = shared(`${NAME}.discarded`);
@@ -7585,19 +7482,17 @@ export default class FileTree extends View {
       this.seenAdd = add.n;
       if (add.root === this.root) this.addFiles(add.into, cx);
     }
-    // An external launcher was picked. The popup cannot run a process, so the index arrives
-    // as data and the panel starts it (spec 0057).
-    const app = shared(`${NAME}.app`);
-    if (app && app.n !== this.seenApp) {
-      this.seenApp = app.n;
-      if (app.root === this.root) this.runApp(app.rel, app.index);
-    }
     // A rename finished: re-key the path everywhere it is held, so the tree, the marks and
     // an open editor all follow it instead of showing a path that no longer exists.
+    //
+    // The undo slot comes with it (spec 0066). The dialog is a second copy of this mod and
+    // `setUndo` writes *that copy's* `globalThis`, which this one cannot read — so a rename
+    // recorded its undo nowhere and `Ctrl+Z` answered "Nothing to undo". The record is made
+    // where the move happens and installed here, in the copy that owns the key.
     const re = shared(`${NAME}.renamed`);
     if (re && re.n !== this.seenRenamed) {
       this.seenRenamed = re.n;
-      if (re.root === this.root) this.rekey(re.from, re.to, cx);
+      if (re.root === this.root) this.tookRenamed(re, cx);
     }
     // The git menu is a second copy of this mod, so its press arrives as data. This is the
     // only place the panel learns which item was chosen.
@@ -7636,7 +7531,7 @@ export default class FileTree extends View {
         // The project menu from the title too (spec 0064): the title names the project, so a
         // right-click on it is the same question the empty room under the list answers.
         .when(!this.file && Boolean(this.root), (el) => el
-          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.primeApps(cx, () => this.openMenu(null, true, false)); cx.notify(); }))
+          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openMenu(null, true, false); cx.notify(); }))
         .child(title))
       .when(Boolean(this.file), (el) => el
         .child(btn("ft-newfile", "+", "New file (n) · Shift+n for a folder", false, (cx) => this.newThing("file", cx)))
@@ -7890,7 +7785,7 @@ export default class FileTree extends View {
           const at = rowAt(e.local_position?.y ?? 0, this.scroll.offset().y, settings().zoom ?? 1, this.rows().length);
           if (at !== null) return;
           cx.stop_propagation();
-          this.primeApps(cx, () => this.openMenu(null, true, false));
+          this.openMenu(null, true, false);
           cx.notify();
         }))
         // on_item_click reports only (key, cx), and on_mouse_down is not wired on a
@@ -7928,15 +7823,11 @@ export default class FileTree extends View {
             this.cursor = key;
             // Two views, two menus. The Files menu is about the filesystem; in Changes a
             // commit row's `rel` is a sha, and "New file here" on it would be nonsense.
+            //
+            // Opens on the same frame as the click (spec 0067). It used to wait for the
+            // launcher probes, so the first right-click after every reload sat on a process.
             if (this.view === "changes") this.openGitMenu(r);
-            else {
-              // The launchers are asked *before* the popup opens, and the menu waits for the
-              // answers. Opening on the same frame and reading a cold cache showed the menu
-              // **without** "Open in VS Code" the first time after every reload (measured) —
-              // which reads as "the launcher is not installed", the exact wrong impression.
-              // The cost is one PowerShell start per launcher, once per `PROBE_FOR`.
-              this.primeApps(cx, () => this.openMenu(r.rel, r.e.dir, r.e.link));
-            }
+            else this.openMenu(r.rel, r.e.dir, r.e.link);
             cx.notify();
           }))
         .child(Scrollbar.vertical("ft-rows").viewport_from_layout().absolute().inset_0())

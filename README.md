@@ -582,35 +582,9 @@ creates both directories and the file in one step.
 | `follow` | `true`: open folders and scroll to Claude's activity | `true` |
 | `column` | `size` shows sizes at start; anything else hides them (the date column is gone) | `date` |
 | `open` | `preview`, `""` (default app), or a command with `{path}` / `{dir}` | `preview` |
-| `externalApps` | launchers for the file menu — see below | `[{ "label": "Open in VS Code", "kind": "command", "command": "code" }]` |
 
 `open: "preview"` now means "open in the built-in editor". Set `""` to send
 double-click to the system's default app instead.
-
-### `externalApps`
-
-Each entry is one row in a file's right-click menu, placed above the standard actions. A
-launcher appears **only when a probe finds it installed**, because a row that always fails is
-worse than an absent one. Three shapes:
-
-```json
-"externalApps": [
-  { "label": "Open in VS Code",   "kind": "command",  "command": "code" },
-  { "label": "Open in Obsidian",  "kind": "protocol", "scheme": "obsidian" },
-  { "label": "Open in default app", "kind": "default" }
-]
-```
-
-| `kind` | Probed by | Notes |
-|---|---|---|
-| `command` | `Get-Command` on `PATH`, then the installer's usual folders | VS Code installs to `%LOCALAPPDATA%\Programs` by default, `Program Files` system-wide, and adds `code` to `PATH` only if you ticked that box — all three are tried |
-| `protocol` | the `scheme`'s registry key | a hint, not proof: an uninstall can leave the key behind |
-| `default` | nothing — always there | **draws no row**: the built-in "Open in default app" already is that one |
-
-Probes run **once**, on the right-click that opens the menu, and are cached for 30 s. That is
-one PowerShell start per launcher (~264 ms) the first time; after that the menu opens at once.
-A `command` launcher is started with `Start-Process`, never waited on — `code` is a wrapper
-that blocks until the editor exits, and waiting on it froze the panel.
 
 ## Claude Code activity (optional)
 

@@ -2,8 +2,5 @@
   "activity": "reads and writes",
   "follow": true,
   "column": "date",
-  "open": "preview",
-  "externalApps": [
-    { "label": "Open in VS Code", "kind": "command", "command": "code" }
-  ]
+  "open": "preview"
 }

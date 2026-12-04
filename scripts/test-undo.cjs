@@ -147,3 +147,67 @@ function run(cx) {
   console.log(`\n${pass} passed, ${fail} failed`);
   if (fail) process.exitCode = 1;
 })();
+
+// ── the slot crosses from a dialog copy to the panel (spec 0066) ───────────────────────
+// Reported: rename `dist/122.py`, press `Ctrl+Z`, get "Nothing to undo". A rename runs in the
+// rename dialog — a **second copy** of this mod, with its own `globalThis` — so its `setUndo`
+// filled a slot nobody reads. Same for delete, which runs in the confirm dialog.
+//
+// These tests are the shape that was missing: the panel's `globalThis` is **not** the object
+// that made the record, so the record has to arrive on the message and be installed here.
+{
+  // A rename's message, as the dialog sends it.
+  const v = view();
+  v.rekey = (from, to) => { v.rekeyed = `${from}→${to}`; };
+  sandbox.__notes.length = 0;
+  const msg = {
+    root: "C:/x", from: "dist/1.md", to: "dist/122.py", n: 1,
+    undo: { kind: "move", root: "C:/x", on: null, at: Date.now(),
+      items: [{ rel: "dist/122.py", now: "C:/x/dist/122.py", was: "C:/x/dist/1.md" }] },
+  };
+  v.tookRenamed(msg, {});
+  check("a rename's undo is installed by the panel", v.undo?.kind === "move", String(v.undo?.kind));
+  check("it remembers the old name", v.undo?.items[0].was === "C:/x/dist/1.md", String(v.undo?.items[0].was));
+  check("it remembers the new one", v.undo?.items[0].now === "C:/x/dist/122.py", String(v.undo?.items[0].now));
+  check("the path is re-keyed too", v.rekeyed === "dist/1.md→dist/122.py", String(v.rekeyed));
+  // And `undoLast` now finds it instead of saying "Nothing to undo".
+  sandbox.__notes.length = 0;
+  v.undoLast({ spawn: (fn) => sandbox.__spawns.push(fn) });
+  check("Ctrl+Z after a rename is no longer refused",
+    sandbox.__notes[0]?.title !== "Nothing to undo", String(sandbox.__notes[0]?.title));
+  sandbox.__spawns.length = 0;
+}
+{
+  // A delete's undo-only message: the record, and **no paths** — the per-entry messages already
+  // dropped the rows, so `forget([])` would walk every cached folder to remove nothing.
+  const v = view();
+  let forgot = null;
+  v.forget = (rels) => { forgot = rels; };
+  const msg = { root: "C:/x", rels: [], n: 2,
+    undo: { kind: "trash", root: "C:/x", on: null, at: Date.now(),
+      items: [{ rel: "a.txt", abs: "C:/x/a.txt", bin: "C:/$Recycle.Bin/S/$R1.txt" }] } };
+  v.tookDeleted(msg, {});
+  check("a delete's undo is installed by the panel", v.undo?.kind === "trash", String(v.undo?.kind));
+  check("it remembers the bin path", v.undo?.items[0].bin === "C:/$Recycle.Bin/S/$R1.txt", String(v.undo?.items[0].bin));
+  check("an undo-only message forgets nothing", forgot === null, String(forgot));
+}
+{
+  // The per-entry message still drops its row, and carries no undo.
+  const v = view();
+  let forgot = null;
+  v.forget = (rels) => { forgot = rels; };
+  v.setUndo(null);
+  v.tookDeleted({ root: "C:/x", rels: ["a.txt"], n: 3 }, {});
+  check("a per-entry message drops its path", Array.isArray(forgot) && forgot.join(",") === "a.txt", String(forgot));
+  check("a per-entry message leaves the slot alone", v.undo === null, String(v.undo));
+}
+{
+  // A message with no `undo` must not **clear** a slot that is already there — a later
+  // per-entry message arriving after the record would otherwise wipe it.
+  const v = view();
+  v.forget = () => {};
+  v.setUndo({ kind: "trash", root: "C:/x", on: null, at: Date.now(), items: [] });
+  v.tookDeleted({ root: "C:/x", rels: ["b.txt"], n: 4 }, {});
+  check("a pathless update does not clear a set slot", v.undo?.kind === "trash", String(v.undo));
+}
+
