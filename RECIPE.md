@@ -898,13 +898,23 @@ its own `config.json`. No network.
   `robocopy /MOVE` was measured to leave a folder's source behind while reporting success.
   Copying first and removing only after the copy reported OK cannot lose a file: a failed copy
   leaves the source exactly where it was.
-- **`git push` fails with `Connection was reset` / `unexpected eof` while `curl` reaches
-  github.com.** Not the network and not a proxy: git negotiates HTTP/2 with GitHub and this
-  network drops those streams mid-handshake. Forcing HTTP/1.1 fixes it in one flag:
-  `git -c http.version=HTTP/1.1 push`. Earlier notes called this "GitHub is intermittently
-  unreachable" and retried five times; it was never intermittent, and retrying never helped.
-  Check `curl -s -o /dev/null -w "%{http_code}" https://github.com` first — a `200` there
-  with a failing `git push` means the problem is git's protocol, not the link.
+- **`git push` hangs and times out while `curl` reaches github.com: git is not using the
+  proxy.** Measured here: FlClash listens on `127.0.0.1:7890`, the system proxy routes
+  browsers and `curl` through it, and git — which does not read the system proxy — goes direct
+  and hits a poisoned DNS answer for `github.com` (`20.6.7.17` from the router, `57.155.223.240`
+  from 8.8.8.8; the real one is `140.82.113.4`). The symptom is `Failed to connect to
+  github.com:443 after 21000 ms`, which reads like the network is down; `api.github.com`
+  answering `200` at the same moment is the tell, because it resolves correctly.
+  Fix it once per clone, not per push:
+  ```bash
+  git config --local http.proxy  http://127.0.0.1:7890
+  git config --local https.proxy http://127.0.0.1:7890
+  ```
+  Diagnosis order: `curl -s -o /dev/null -w "%{http_code}" --max-time 10 https://github.com`
+  (a `000` means the connection never opened), then `nslookup github.com` (a wrong address is
+  the cause), then check whether git has a proxy configured. Do not retry the push in a loop —
+  five attempts were spent on this, and none of them could have worked. `http.version=HTTP/1.1`
+  is not the fix; it was a coincidence that the one push which succeeded had it set.
 - **`herdr-app shot` writes a 2560×1528 PNG; `SetCursorPos` speaks 1706×1066.** The app is a
   DPI-scaled window, so a screenshot coordinate has to be divided by about 1.5 before it is a
   click coordinate — and `SetCursorPos` **silently clamps** to the smaller space rather than
