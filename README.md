@@ -100,6 +100,27 @@ Or open it beside a terminal:
 herdr-app do pane.split --direction right --mod filetree-pro
 ```
 
+### The keys it needs
+
+`Ctrl+S` and the four chords in the table under [Keys](#keys) go through `keys.json`, not
+through the panel's own key handler — that is what makes them work while the editor has the
+keyboard. Merge these into `mod:filetree-pro` in `~/.config/herdr-app/keys.json`:
+
+```json
+"mod:filetree-pro": {
+  "ctrl-s": "filetree-pro.save",
+  "ctrl-shift-e": "filetree-pro.edit",
+  "alt-f3": "filetree-pro.next-change",
+  "alt-shift-f3": "filetree-pro.prev-change",
+  "ctrl-g": "filetree-pro.find-next",
+  "ctrl-shift-g": "filetree-pro.find-prev"
+}
+```
+
+`install.ps1` does **not** write this file: it is yours, and an existing `keys.json` with your
+own chords in it must not be replaced. A chord added while Herdr is running is not picked up —
+`herdr-app do app.restart` applies it.
+
 ### The icons it needs
 
 The tree draws its file and folder icons from the **`file-icons`** mod
@@ -168,6 +189,8 @@ While a file is open:
 | `e` / `✎` | take the keyboard (Markdown opens as source first) |
 | `Ctrl+S` | save |
 | `Ctrl+F` | find in this file; `Ctrl+Alt+F` also replaces |
+| `Ctrl+G` / `Ctrl+Shift+G` | next / previous find match, from the keyboard |
+| `Alt+F3` / `Alt+Shift+F3` | next / previous change against `HEAD`, from the keyboard |
 | `‹` `›` (under the editor) | step to the previous / next change against `HEAD` |
 | `Ctrl+W` | close this tab; a dirty one asks Save / Discard / Cancel |
 | `Ctrl+/` | comment or uncomment the selected lines |

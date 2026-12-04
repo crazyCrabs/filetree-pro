@@ -2085,10 +2085,12 @@ export default class FileTree extends View {
       cx.notify();
     });
     this.watchActivity(cx);
-    // keys.json can reach this copy: "filetree-pro.save", ".edit", ".reload", ".close".
-    // There is no "next"/"prev" here: `Ctrl+Tab` is bound globally to `tab.next`, so a
-    // private chord would have to be a different key, and the strip already steps by
-    // clicking its own arrows. A binding nobody asked for is worse than a button.
+    // keys.json can reach this copy: "save", "edit", "reload", "close", and the four chords
+    // spec 0051 added — "next-change"/"prev-change" (Alt+F3 / Alt+Shift+F3) and
+    // "find-next"/"find-prev" (Ctrl+G / Ctrl+Shift+G). Those four arrive here rather than at
+    // `key()` on purpose: the route does not depend on the focus path at all, so a chord works
+    // whether or not the editor has the keyboard. Measured before the binding was written:
+    // `ctrl-g` and `alt-f3` both reached this loop.
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
@@ -2096,6 +2098,10 @@ export default class FileTree extends View {
         else if (c === "edit") this.edit(cx);
         else if (c === "reload") { if (this.file) this.show(this.file, cx, false, false, this.fileRev); }
         else if (c === "close") this.requestClose(cx);
+        else if (c === "next-change") this.stepMark(1, cx);
+        else if (c === "prev-change") this.stepMark(-1, cx);
+        else if (c === "find-next") this.stepFind(1, cx);
+        else if (c === "find-prev") this.stepFind(-1, cx);
         cx.notify();
       }
     });
@@ -5635,6 +5641,25 @@ export default class FileTree extends View {
     if (!f.matches.length) return;
     f.at = (f.at + dir + f.matches.length) % f.matches.length;
     this.selectMatch(cx);
+  }
+
+  // `Ctrl+G` / `Ctrl+Shift+G` (spec 0051): step the find matches from the keyboard, through
+  // `keys.json` → `nextCommand`, so it works whether or not the find bar has the keyboard.
+  //
+  // Two cases, because they are different questions:
+  //
+  // - **The bar is open.** `step` is exactly what its arrows do: move `at` by one, wrapping.
+  // - **The bar is closed.** `openFind` re-searches (the text may have changed since the query
+  //   was typed) and selects the first match at or after the cursor — which *is* "the next
+  //   match", so nothing more is done going forward. Going back steps once from there, because
+  //   the match `search` picked is the first one ahead and the one before it is the first one
+  //   behind. Stepping unconditionally would skip a match going forward, which is what a first
+  //   attempt at this did.
+  stepFind(dir, cx) {
+    if (!this.find.query) return;
+    if (this.findOpen) { this.step(dir, cx); return; }
+    this.openFind(cx);
+    if (dir < 0) this.step(-1, cx);
   }
 
   // Replaces the current match and moves to the next, one undo step. `replace` is the editor's

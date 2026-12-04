@@ -12,11 +12,11 @@ const vm = require("node:vm");
 const source = fs.readFileSync("mods/filetree-pro/main.js", "utf8")
   .replace(/^import .*$/gm, "")
   .replace("export default class FileTree", "class FileTree")
-  + "\nglobalThis.__editTests = { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem };\n";
+  + "\nglobalThis.__editTests = { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem, FileTree };\n";
 
 const sandbox = { View: class View {} };
 vm.runInNewContext(source, sandbox, { filename: "main.js" });
-const { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem } =
+const { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem, FileTree } =
   sandbox.__editTests;
 
 let pass = 0, fail = 0;
@@ -311,6 +311,90 @@ const applied = ({ text, edit: e }) => {
     // The edit applied by slicing is exactly what the command describes.
     const next = text.slice(0, e.range.start) + e.insert + text.slice(e.range.end);
     check(`${name} applies to a string without throwing`, typeof next === "string" && next.length > 0);
+  }
+}
+
+// ── stepFind: Ctrl+G from the keyboard (spec 0051) ──────────────────────────────────────
+{
+  // A fake view with just what `stepFind`/`openFind`/`search`/`step`/`selectMatch` touch.
+  // The find state is the real shape from `init`, so the fields are the ones the code reads.
+  const make = (text, opts = {}) => {
+    const picked = [];
+    const doc = { id: 1, code: {
+      value: () => text,
+      selected_range: () => opts.sel ?? { start: 0, end: 0 },
+      set_selected_range: (s) => picked.push(s),
+    } };
+    const view = {
+      docs: [doc], active: 1, code: doc.code, doc: () => doc,
+      findOpen: false, findReplace: false, findTyping: false, findInput: null,
+      find: { query: opts.query ?? "", to: "", cs: false, word: false, regex: false,
+        matches: [], at: -1, error: null, count: 0 },
+      opened: 0, notified: 0,
+      search(cx, keep = true) { FileTree.prototype.search.call(this, cx, keep); },
+      openFind(cx, replace = false) { this.findOpen = true; this.opened++; this.search(cx, false); },
+      step(dir, cx) { FileTree.prototype.step.call(this, dir, cx); },
+      selectMatch(cx, notify = true) { FileTree.prototype.selectMatch.call(this, cx, notify); },
+      ensureFindInputs() {},
+    };
+    return { view, picked, doc };
+  };
+  const cx = { notify() {} };
+
+  {
+    // No query: nothing happens, and the bar does not open.
+    const t = make("alpha beta alpha");
+    FileTree.prototype.stepFind.call(t.view, 1, cx);
+    check("stepFind with no query does nothing", t.view.opened === 0 && t.picked.length === 0);
+  }
+  {
+    // A query with the bar closed: the bar opens, and `openFind` itself lands on the next
+    // match — so one press selects one match, not two steps' worth.
+    const t = make("alpha beta alpha", { query: "alpha" });
+    FileTree.prototype.stepFind.call(t.view, 1, cx);
+    check("stepFind opens the bar when it is closed", t.view.findOpen && t.view.opened === 1);
+    check("stepFind searched and found both matches", t.view.find.matches.length === 2,
+      String(t.view.find.matches.length));
+    check("stepFind selected one of them", t.picked.length === 1);
+    check("stepFind lands on the first match ahead", t.view.find.at === 0, String(t.view.find.at));
+  }
+  {
+    // Going back with the bar closed: `openFind` picks the first match ahead, so one more
+    // step back is the first match behind. Without that step it would move forward.
+    const t = make("alpha beta alpha", { query: "alpha", sel: { start: 16, end: 16 } });
+    FileTree.prototype.stepFind.call(t.view, -1, cx);
+    check("stepFind going back from the end lands on the last match",
+      t.view.find.at === t.view.find.matches.length - 1, String(t.view.find.at));
+  }
+  {
+    // Stepping with the bar open does not re-open it: the count is already there, and
+    // rebuilding the list would reset `at` to the cursor's match instead of moving off it.
+    const t = make("alpha beta alpha", { query: "alpha" });
+    t.view.findOpen = true;
+    FileTree.prototype.search.call(t.view, cx, false);
+    const first = t.view.find.at;
+    FileTree.prototype.stepFind.call(t.view, 1, cx);
+    check("stepFind with the bar open does not re-open it", t.view.opened === 0);
+    check("stepFind with the bar open steps off the current match", t.view.find.at !== first,
+      `${first} -> ${t.view.find.at}`);
+  }
+  {
+    // Backwards wraps rather than stopping.
+    const t = make("x y x y x", { query: "x" });
+    t.view.findOpen = true;
+    FileTree.prototype.search.call(t.view, cx, false);
+    t.view.find.at = 0;
+    FileTree.prototype.stepFind.call(t.view, -1, cx);
+    check("stepFind going back from the first wraps to the last",
+      t.view.find.at === t.view.find.matches.length - 1, String(t.view.find.at));
+  }
+  {
+    // A query that matches nothing: the bar still opens (the count says 0), and no selection
+    // is made.
+    const t = make("alpha", { query: "zzz" });
+    FileTree.prototype.stepFind.call(t.view, 1, cx);
+    check("stepFind with no matches opens the bar and selects nothing",
+      t.view.findOpen && t.picked.length === 0);
   }
 }
 

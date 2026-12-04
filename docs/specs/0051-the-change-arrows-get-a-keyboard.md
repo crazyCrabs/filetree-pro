@@ -106,9 +106,12 @@ has the keyboard.
     applies it. `ctrl-s`, which was already there, worked throughout.
 - A real-panel pass, with `Alt+F3` injected: on a file with three changes the caret lands on
   the first, then the second, then the third, then wraps — and the editor is scrolled to each.
-  `Alt+Shift+F3` walks back.
+  `Alt+Shift+F3` walks back. **Measured** on `jumpdemo/big.txt` (200 lines, changes at 10, 100,
+  195): `Alt+F3` from line 1 → 195, then `Alt+Shift+F3` → 100 → 10. Each landing had the change
+  on screen with lines of context above and below.
 - `Ctrl+G` with the find bar closed and a query remembered: the next match is selected and the
-  bar opens on it. `Ctrl+Shift+G` goes back.
+  bar opens on it. `Ctrl+Shift+G` goes back. **Measured** with `line 1` (111 matches):
+  `Ctrl+G` took `1/111` → `2/111` → `3/111`, and `Ctrl+Shift+G` took `3/111` → `2/111`.
 - A real-panel pass on a file with **no** changes: `Alt+F3` does nothing and `herdr-app status`
   reports `errors: []`.
 - `node --check`; `install.ps1` reports `check passed`; both copies byte-identical; no
