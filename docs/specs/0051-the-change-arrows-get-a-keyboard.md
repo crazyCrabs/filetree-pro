@@ -91,11 +91,19 @@ has the keyboard.
 
 - `keys.json` read before and after: the four chords are absent everywhere before, present
   under `mod:filetree-pro` after, and nothing else in the file changed.
-- **The chord arrives, measured before the binding is written.** This is the step that decides
-  whether the spec is buildable at all, so it comes first and it is done by hand:
-  add one temporary `mod:filetree-pro` entry (`ctrl-g` → `filetree-pro.test-g`), press it with
-  the editor focused, and confirm the `nextCommand` loop sees it. If a chord does not arrive
-  through `keys.json`, the four bindings are not written and this spec is withdrawn.
+- **The chords arrive, measured before the binding was written.** This was the step that
+  decided whether the spec is buildable at all, and it was done first and by hand:
+  two temporary `mod:filetree-pro` entries (`ctrl-g` → `filetree-pro.test-g`,
+  `alt-f3` → `filetree-pro.test-f3`) were pressed with the panel focused, and the
+  `nextCommand` loop logged `CMD "test-g"` and `CMD "test-f3"`. Both arrive. The route does
+  not depend on the focus path, exactly as this spec claimed.
+  - The measurement needed a working key injector, and that was the hard part: `keybd_event`
+    and a `SendInput` with only `wVk` produced nothing at all, and a `SendInput` whose `INPUT`
+    struct was the wrong size (`Marshal.SizeOf` without `Size = 40`) produced nothing either.
+    What works is `SendInput` with a 40-byte `INPUT`, a real `wScan` from `MapVirtualKey`, and
+    `AttachThreadInput` before `SetForegroundWindow` — see RECIPE.
+  - A chord added to `keys.json` while the app is running is **not** picked up; `app.restart`
+    applies it. `ctrl-s`, which was already there, worked throughout.
 - A real-panel pass, with `Alt+F3` injected: on a file with three changes the caret lands on
   the first, then the second, then the third, then wraps — and the editor is scrolled to each.
   `Alt+Shift+F3` walks back.

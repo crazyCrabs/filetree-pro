@@ -33,6 +33,11 @@ const BAR = 8;
 // are worked out again, and how often the baseline is re-read at most. A commit landing under
 // an open tab is rare; a `git show` per keystroke would be a process per keystroke.
 const MARK_AFTER = 200, HEAD_EVERY = 2000;
+// Going to a change (spec 0050): how many lines around it are brought into sight with it, and
+// how long the editor is given to scroll between two moves of the caret. `set_selected_range`
+// scrolls only as far as the selection needs, so one move from above leaves the change on the
+// pane's last row; the walk overshoots both ways before it lands.
+const AROUND = 3, MOVE_AFTER = 40;
 // Its height, and the two arrow buttons' width.
 const CHANGE_H = 20, CHANGE_ARROW = 16;
 // The space between tabs, matching the strip row's `gap(2)` (spec 0048). `tabSlot` needs it
@@ -640,17 +645,26 @@ function diffMarks(before, after) {
   return { marks, lines };
 }
 
+// The offset of a line's first character, clamped to the text. Line 0 is offset 0, a line past
+// the end answers `text.length`, and CRLF answers the position after the `\n` rather than
+// between the two bytes. Shared by `markRange` and the two overshoots of a jump (spec 0050) so
+// "where a line starts" has one definition.
+function markLineStart(text, line) {
+  let at = 0;
+  for (let i = 0; i < line; i++) {
+    const br = text.indexOf("\n", at);
+    if (br < 0) return text.length;
+    at = br + 1;
+  }
+  return at;
+}
+
 // Where a mark's lines are in the text, as `{start, end}` UTF-16 offsets: from the first one's
 // start to the last one's end, without its line break. A `deleted` mark has no line of its
 // own in the new text, so it answers a collapsed caret at the line it was removed before —
 // which is where a person looking for it would put the cursor.
 function markRange(text, mark) {
-  let start = 0;
-  for (let i = 0; i < mark.line; i++) {
-    const br = text.indexOf("\n", start);
-    if (br < 0) return { start: text.length, end: text.length };
-    start = br + 1;
-  }
+  const start = markLineStart(text, mark.line);
   let end = start;
   for (let i = 0; i < mark.count; i++) {
     const br = text.indexOf("\n", end + (i ? 1 : 0));
@@ -5769,8 +5783,12 @@ export default class FileTree extends View {
     const line = d.markLine ?? 0;
     const m = nextMark(marks, line, by);
     if (!m) return;
-    const range = markRange(text, m);
-    d.code.set_selected_range(range);
+    // Three moves, not one (spec 0050): `set_selected_range` scrolls only as far as the
+    // selection needs, so a single jump from above leaves the change on the pane's last row —
+    // caret on the change, change off screen. Overshooting below and then above puts context
+    // on both sides before the third move lands on the mark itself.
+    const at = (n) => { const o = markLineStart(text, Math.max(0, Math.min(d.marks.lines - 1, n))); return { start: o, end: o }; };
+    this.travel(d, [at(m.line + Math.max(1, m.count) + AROUND), at(m.line - AROUND), markRange(text, m)], cx);
     // The line the caret is on, so a second press steps past this mark rather than to it.
     d.markLine = m.line;
     d.markAt = marks.indexOf(m);
@@ -5778,6 +5796,24 @@ export default class FileTree extends View {
     // stop the next `Ctrl+W` from closing the tab — a mouse control must not steal the
     // keyboard. Moving the selection is enough to make the editor scroll to it.
     cx.notify();
+  }
+
+  // The caret goes through `moves` — selections of the text as it is now — a frame or two
+  // apart. `cx.timer.after` cannot be cancelled, so `turn` is the cancellation: each jump
+  // bumps it, and a move whose turn no longer matches returns without touching the caret.
+  // Without that, two quick arrow clicks leave two chains racing for the selection.
+  travel(d, moves, cx) {
+    const text = d.code.value();
+    const turn = this.turn = (this.turn ?? 0) + 1;
+    const move = (i, cx) => {
+      // Not when another jump began meanwhile, or the document is gone, or the text is no
+      // longer the one the offsets were computed from — a keystroke in the 40ms window would
+      // make every later move land in the wrong place.
+      if (turn !== this.turn || this.doc() !== d || !d.code || d.code.value() !== text) return;
+      d.code.set_selected_range(moves[i]);
+      if (i + 1 < moves.length) cx.timer.after(MOVE_AFTER, (cx) => move(i + 1, cx));
+    };
+    move(0, cx);
   }
 
   // Every match in one edit, so one `Ctrl+Z` undoes the lot. Rebuilt as a string and applied

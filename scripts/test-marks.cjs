@@ -12,11 +12,11 @@ const vm = require("node:vm");
 const source = fs.readFileSync("mods/filetree-pro/main.js", "utf8")
   .replace(/^import .*$/gm, "")
   .replace("export default class FileTree", "class FileTree")
-  + "\nglobalThis.__markTests = { diffMarks, markRange, nextMark, markSay };\n";
+  + "\nglobalThis.__markTests = { diffMarks, markRange, nextMark, markSay, markLineStart, FileTree };\n";
 
 const sandbox = { View: class View {} };
 vm.runInNewContext(source, sandbox, { filename: "main.js" });
-const { diffMarks, markRange, nextMark, markSay } = sandbox.__markTests;
+const { diffMarks, markRange, nextMark, markSay, markLineStart, FileTree } = sandbox.__markTests;
 
 let pass = 0, fail = 0;
 const check = (name, cond, extra) => {
@@ -150,6 +150,86 @@ check("one deleted line is singular", markSay({ kind: "deleted", line: 0, count:
   check("the added count sums the marks", plus === 3, String(plus));
   check("the removed count sums the marks", minus === 1, String(minus));
   check("the change count is the number of marks", r.marks.length === 2, String(r.marks.length));
+}
+
+// ── markLineStart: where a line begins (spec 0050) ──────────────────────────────────────
+{
+  const text = "one\ntwo\nthree";
+  check("line 0 starts at offset 0", markLineStart(text, 0) === 0);
+  check("a middle line starts after its newline", markLineStart(text, 1) === 4);
+  check("the last line starts after the second newline", markLineStart(text, 2) === 8);
+  check("a line past the end clamps to the text length", markLineStart(text, 9) === text.length);
+  // CRLF: the answer is after the whole break, never between `\r` and `\n`.
+  const crlf = "a\r\nb";
+  check("CRLF answers after the newline", markLineStart(crlf, 1) === 3, String(markLineStart(crlf, 1)));
+  check("CRLF line 0 is still 0", markLineStart(crlf, 0) === 0);
+  // markRange now shares it, so the two agree by construction rather than by coincidence.
+  const r = markRange(text, { kind: "changed", line: 1, count: 1, gone: 1 });
+  check("markRange starts where markLineStart says", r.start === markLineStart(text, 1));
+}
+
+// ── travel: three moves, a frame apart (spec 0050) ──────────────────────────────────────
+{
+  // A fake editor and a fake timer, so the walk is driven by hand rather than by 40ms of wall
+  // clock. `after` records the callback; `run` fires them in order.
+  const make = (text) => {
+    const picked = [];
+    const doc = { id: 1, code: { value: () => text, set_selected_range: (s) => picked.push(s) } };
+    const timers = [];
+    const cx = { timer: { after: (ms, fn) => timers.push({ ms, fn }) } };
+    const view = { docs: [doc], active: 1, doc: () => doc, turn: undefined };
+    return { doc, picked, timers, cx, view };
+  };
+  const run = (t, until = 10) => { let n = 0; while (t.timers.length && n++ < until) t.timers.shift().fn(t.cx); };
+
+  {
+    const text = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj";
+    const t = make(text);
+    const moves = [
+      { start: markLineStart(text, 6), end: markLineStart(text, 6) },
+      { start: markLineStart(text, 1), end: markLineStart(text, 1) },
+      { start: markLineStart(text, 3), end: markLineStart(text, 3) },
+    ];
+    FileTree.prototype.travel.call(t.view, t.doc, moves, t.cx);
+    check("the first move happens at once", t.picked.length === 1);
+    check("it is the first move's range", t.picked[0] === moves[0]);
+    check("the next two are queued, not applied", t.timers.length === 1);
+    run(t);
+    check("three moves arrive in order", t.picked.length === 3 &&
+      t.picked[0] === moves[0] && t.picked[1] === moves[1] && t.picked[2] === moves[2]);
+    check("each move waits MOVE_AFTER", t.timers.length === 0);
+  }
+  {
+    // A second jump takes over: the first one's queued move must not fire after it.
+    const text = "a\nb\nc\nd\ne";
+    const t = make(text);
+    const first = [{ start: 0, end: 0 }, { start: 2, end: 2 }];
+    const second = [{ start: 4, end: 4 }, { start: 6, end: 6 }];
+    FileTree.prototype.travel.call(t.view, t.doc, first, t.cx);
+    FileTree.prototype.travel.call(t.view, t.doc, second, t.cx);
+    run(t);
+    check("only the second jump's moves are applied", t.picked.length === 3 &&
+      t.picked[1] === second[0] && t.picked[2] === second[1], JSON.stringify(t.picked));
+  }
+  {
+    // The text changed under the jump: every later move stops rather than landing at a stale
+    // offset.
+    const t = make("a\nb");
+    const moves = [{ start: 0, end: 0 }, { start: 2, end: 2 }];
+    FileTree.prototype.travel.call(t.view, t.doc, moves, t.cx);
+    t.doc.code.value = () => "a\nb\nc";
+    run(t);
+    check("a move after the text changed does nothing", t.picked.length === 1, String(t.picked.length));
+  }
+  {
+    // The document was closed between moves.
+    const t = make("a\nb");
+    const moves = [{ start: 0, end: 0 }, { start: 2, end: 2 }];
+    FileTree.prototype.travel.call(t.view, t.doc, moves, t.cx);
+    t.view.doc = () => null;
+    run(t);
+    check("a move after the document closed does nothing", t.picked.length === 1);
+  }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

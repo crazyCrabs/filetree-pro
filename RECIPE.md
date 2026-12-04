@@ -915,12 +915,30 @@ its own `config.json`. No network.
   the cause), then check whether git has a proxy configured. Do not retry the push in a loop —
   five attempts were spent on this, and none of them could have worked. `http.version=HTTP/1.1`
   is not the fix; it was a coincidence that the one push which succeeded had it set.
-- **`herdr-app shot` writes a 2560×1528 PNG; `SetCursorPos` speaks 1706×1066.** The app is a
-  DPI-scaled window, so a screenshot coordinate has to be divided by about 1.5 before it is a
-  click coordinate — and `SetCursorPos` **silently clamps** to the smaller space rather than
-  failing, so a click at x=2100 lands at x=1706 and does nothing, with no error anywhere. This
-  cost three wrong clicks during spec 0048. Measure the space once
-  (`SetCursorPos(x, y)` then `GetCursorPos`) instead of assuming the screenshot is the screen.
+- **The screenshot is already in `SetCursorPos` coordinates.** Measured twice, in specs 0048
+  and 0051: `herdr-app shot` writes a 2560×1528 PNG, `SetCursorPos` speaks 1706×1018, and a
+  click at the PNG's own (1373, 387) lands on the row drawn at (1373, 387). Do **not** divide
+  by 1.5 — an earlier note here said to, and the divisions put every click somewhere else.
+  The two numbers differ because the PNG is upscaled, not because the space is scaled.
+  `SetCursorPos` still **silently clamps** past the real space, so verify with
+  `SetCursorPos(x, y)` then `GetCursorPos` when a click does nothing.
+- **Injected keys reach the app only through a correctly shaped `SendInput`.** Three shapes
+  were measured, two of them silently doing nothing:
+  - `keybd_event` — **no `KeyEvent` at all**. Not just unreliable; nothing arrives.
+  - `SendInput` with an `INPUT` whose `Marshal.SizeOf` is 32 (no `Size = 40` on the struct) —
+    **nothing arrives**; `SendInput` returns 0 and no error is raised anywhere.
+  - `SendInput` with `[StructLayout(LayoutKind.Explicit, Size = 40)]` on `INPUT`, a real
+    `wScan` from `MapVirtualKey(vk, 0)`, and `AttachThreadInput(fgThread, myThread, true)`
+    before `SetForegroundWindow` — **works**, `ctrl-s`, `ctrl-g` and `alt-f3` all arrived.
+  `SetForegroundWindow` on its own is refused when the calling process does not own the
+  foreground, and the refusal is silent; `AttachThreadInput` is what makes it legal. The ALT
+  tap this file used to recommend is a weaker workaround for the same refusal.
+  Also: `ShowWindow(h, 3)` (maximise), not `9`/`5`/`SW_RESTORE` — those un-maximise the window
+  (1706×1018 at 0,0 became 1280×820 at 241,105), moving every coordinate.
+- **A chord added to `keys.json` while the app is running does not take effect.** It is read
+  at start-up: `ctrl-s` (already in the file) worked throughout, while a freshly added
+  `ctrl-g` produced nothing until `herdr-app do app.restart`. This cost most of a session —
+  the probe looked broken while the binding was simply not loaded.
 - **A `TEMP-TEST` probe that compares against a snapshot stops logging when the file is
   deleted.** `writeTextFile(path, body, last)` skips a write whose text is unchanged, so a
   probe whose body has not changed writes nothing — and one whose file was removed by hand
