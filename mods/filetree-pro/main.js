@@ -62,7 +62,7 @@ const FLASH_MS = 2700, TINT_MS = 45000, RUNNING_MS = 600000, CHIP_MS = 45000;
 const READ_REVEAL = 12, SEARCH_REVEAL = 60;
 const PRUNE = [".git", "node_modules", "target", ".venv", "__pycache__", "dist", ".next"];
 const HOME_PRUNE = ["Library", "AppData", ".Trash"];
-const DEFAULTS = { activity: "reads and writes", follow: true, column: "date", open: "preview" };
+const DEFAULTS = { activity: "reads and writes", follow: true, column: "date", open: "preview", externalApps: [] };
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie): the folder
 // watch would see it, and every refresh would start the next one.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
@@ -2069,6 +2069,113 @@ async function openExternal(abs) {
     : await exec("xdg-open", [abs]);
   if (r.code !== 0) throw new Error(r.stderr.trim() || "No app opens this file");
 }
+
+// ── external apps (spec 0057) ─────────────────────────────────────────────────────────
+// A launcher is offered only when a probe says it is installed, because a menu item that
+// always fails is worse than one that is absent. Four shapes, from upstream's
+// `external-apps.js`, with the Windows half written from scratch — upstream's probes are all
+// macOS-shaped (`osascript`, `NSWorkspace`, `/Applications`).
+//
+// Every probe is a process, and a PowerShell start is ~264 ms here (measured). So a probe
+// runs **once**, when the menu opens, and its answer is kept for `PROBE_FOR`. Four launchers
+// asking on every frame would be a stutter on the one gesture a menu is meant to answer.
+const PROBE_FOR = 30_000;
+const probeCache = new Map();
+
+// The Windows paths an installer uses. `Get-Command` alone is not enough: VS Code's installer
+// adds `code` to PATH only when the person ticked the box, and it installs to
+// `%LOCALAPPDATA%\Programs` by default but to `Program Files` for a system-wide install.
+// Upstream's trap, kept: claim VS Code is missing on a machine that has it, and nobody trusts
+// the menu again.
+const WIN_APPS = {
+  code: [
+    "%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe",
+    "%PROGRAMFILES%\\Microsoft VS Code\\Code.exe",
+    "%PROGRAMFILES(X86)%\\Microsoft VS Code\\Code.exe",
+  ],
+  cursor: [
+    "%LOCALAPPDATA%\\Programs\\cursor\\Cursor.exe",
+    "%PROGRAMFILES%\\Cursor\\Cursor.exe",
+  ],
+};
+
+// Answers "is this launcher here", by name. `kind` decides how:
+//   command  — on PATH, or at one of the installer's known paths
+//   protocol — a scheme registered in HKCU/HKCR (a hint, not proof: the key outlives an
+//              uninstall, which is why the tooltip does not promise)
+//   default  — always, because the OS always has one
+async function probeApp(app) {
+  const key = `${app.kind}:${app.command ?? app.scheme ?? app.label}`;
+  const hit = probeCache.get(key);
+  if (hit && Date.now() - hit.at < PROBE_FOR) return hit.ok;
+  let ok = false;
+  try {
+    if (app.kind === "default") ok = true;
+    else if (app.kind === "command") {
+      if (windows(null)) {
+        // One process answers both questions: `Get-Command` for PATH and `Test-Path` for the
+        // installer's folders. The paths keep their `%VAR%` spelling and PowerShell expands
+        // them — `process` is not a thing in this runtime, so doing it in JS is not an option.
+        const known = (WIN_APPS[app.command] ?? []).map((p) => `[Environment]::ExpandEnvironmentVariables(${psQuote(p)})`);
+        const r = await exec("powershell", ["-NoProfile", "-Command",
+          `& { $c = Get-Command ${psQuote(app.command)} -CommandType Application -ErrorAction SilentlyContinue; ` +
+          `if ($c) { 'YES'; exit 0 }; ` +
+          `foreach ($p in @(${known.join(",")})) { if ($p -and (Test-Path -LiteralPath $p)) { 'YES'; exit 0 } }; ` +
+          `'NO' }`]);
+        ok = String(r.stdout ?? "").trim() === "YES";
+      } else {
+        const r = await exec("sh", ["-c", `command -v ${JSON.stringify(app.command)} >/dev/null 2>&1 && echo YES || echo NO`]);
+        ok = String(r.stdout ?? "").trim() === "YES";
+      }
+    } else if (app.kind === "protocol") {
+      if (windows(null)) {
+        const r = await exec("powershell", ["-NoProfile", "-Command",
+          `& { if ((Test-Path ('Registry::HKEY_CLASSES_ROOT\\${app.scheme}\\shell\\open\\command')) -or ` +
+          `(Test-Path ('Registry::HKEY_CURRENT_USER\\Software\\Classes\\${app.scheme}\\shell\\open\\command'))) { 'YES' } else { 'NO' } }`]);
+        ok = String(r.stdout ?? "").trim() === "YES";
+      } else {
+        const r = await exec("sh", ["-c", `xdg-mime query default x-scheme-handler/${app.scheme} 2>/dev/null | grep -q . && echo YES || echo NO`]);
+        ok = String(r.stdout ?? "").trim() === "YES";
+      }
+    }
+  } catch { ok = false; }
+  probeCache.set(key, { ok, at: Date.now() });
+  return ok;
+}
+
+// How a launcher is started, once it has been probed. A `command` app takes the path as its
+// argument; a `protocol` app gets a `scheme://` URL; `default` is `openExternal`.
+//
+// **A launcher must not be waited on.** `code` is not the editor: it is a CLI wrapper that
+// starts the real one and then blocks until it exits. Measured: `exec("code", [path])` never
+// returned while VS Code was open. So a `command` launcher goes through `Start-Process`, which
+// returns as soon as the process is started — and the shell's own quoting is not involved
+// because the argument list is built here.
+async function launchApp(app, abs) {
+  if (app.kind === "default") return openExternal(abs);
+  if (app.kind === "protocol") {
+    const url = `${app.scheme}://${app.scheme === "vscode" ? "file" : "open"}${abs.replace(/\\/g, "/")}`;
+    const r = window()?.platform === "macos" ? await exec("open", [url])
+      : windows(null) ? await exec("powershell", ["-NoProfile", "-Command", `Start-Process ${psQuote(url)}`])
+      : await exec("xdg-open", [url]);
+    if (r.code !== 0) throw new Error(r.stderr.trim() || "That app did not open");
+    return;
+  }
+  if (windows(null)) {
+    // `-FilePath` and `-ArgumentList` separately: a single command line would need hand
+    // quoting, which is what broke paths with a space in spec 0036.
+    const r = await exec("powershell", ["-NoProfile", "-Command",
+      `& { param($exe,$arg) Start-Process -FilePath $exe -ArgumentList $arg -ErrorAction Stop } ${psQuote(app.command)} ${psQuote(abs)}`]);
+    if (r.code !== 0) throw new Error(r.stderr.trim() || `Cannot start ${app.command}`);
+    return;
+  }
+  // On the other branches the command usually *is* the app, so waiting is harmless — and
+  // `open`/`xdg-open` return at once anyway.
+  const r = window()?.platform === "macos" ? await exec("open", ["-a", app.command, abs])
+    : await exec(app.command, [abs], { cwd: home() });
+  if (r.code !== 0) throw new Error(r.stderr.trim() || `Cannot start ${app.command}`);
+}
+
 // Opens the containing folder with the file selected. On Windows this cannot go through
 // `exec`'s array form (spec 0036): that quotes each argument as a whole, so
 // `/select,C:\a b\c.txt` becomes `"/select,C:\a b\c.txt"` — one token Explorer does not parse
@@ -2293,7 +2400,7 @@ export default class FileTree extends View {
     // branches is not a per-session mood.
     this.logLimit = LOG_PAGE; this.moreAsked = 0;
     this.logScope = { all: Boolean(prefs.logAll) };
-    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0; this.seenClip = shared(`${NAME}.clip`)?.n ?? 0; this.seenRename = shared(`${NAME}.rename`)?.n ?? 0; this.seenPaste = shared(`${NAME}.paste`)?.n ?? 0; this.seenAdd = shared(`${NAME}.addfiles`)?.n ?? 0; this.seenRenamed = shared(`${NAME}.renamed`)?.n ?? 0; this.seenTabMenu = shared(`${NAME}.tabmenu`)?.n ?? 0; this.seenAnswer = shared(`${NAME}.answer`)?.n ?? 0;
+    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0; this.seenClip = shared(`${NAME}.clip`)?.n ?? 0; this.seenRename = shared(`${NAME}.rename`)?.n ?? 0; this.seenPaste = shared(`${NAME}.paste`)?.n ?? 0; this.seenAdd = shared(`${NAME}.addfiles`)?.n ?? 0; this.seenApp = shared(`${NAME}.app`)?.n ?? 0; this.seenRenamed = shared(`${NAME}.renamed`)?.n ?? 0; this.seenTabMenu = shared(`${NAME}.tabmenu`)?.n ?? 0; this.seenAnswer = shared(`${NAME}.answer`)?.n ?? 0;
     this.input = InputState.new({ placeholder: "Filter files" });
     this.input.on("change", (_e, cx) => this.search(this.input.value(), cx));
     this.input.on("submit", (_e, cx) => this.jump(cx));
@@ -4156,13 +4263,50 @@ export default class FileTree extends View {
     const items = inMarks
       ? [...this.marks].map((p) => ({ rel: p, dir: Boolean(byRel.get(p)?.e?.dir), link: Boolean(byRel.get(p)?.e?.link) }))
       : [{ rel, dir: Boolean(dir), link: Boolean(link) }];
+    // External apps (spec 0057): only the ones a probe said are installed, and only for a
+    // local single file — a folder has no "open in VS Code", and a remote path is not
+    // runnable here. The answers come from the cache `primeApps` filled before the popup
+    // opened; a missing one is treated as absent rather than probed on the spot, because a
+    // process per launcher on the frame the menu opens is a stutter.
+    const apps = local && !dir && items.length === 1 ? this.availableApps() : [];
     // Cut, Copy, Paste are always there; Rename only for a single target. The height has
     // to be exact or the popup clips its last row, so it is counted from the same list the
     // renderer draws rather than guessed in a second place (spec 0055 item 4).
-    const rows = this.menuRows({ root: this.root, rel, abs, dir, link: Boolean(link), local, on: this.on, items, many: inMarks ? items.length : 0 }).length;
+    const menu = { root: this.root, rel, abs, dir, link: Boolean(link), local, on: this.on, items, many: inMarks ? items.length : 0, manyItems: inMarks, apps };
+    const rows = this.menuRows(menu).length;
     openOverlay({
       mod: MOD, kind: "popup", width: 210, height: rows * 28 + 10,
-      props: { menu: { root: this.root, rel, abs, dir, link: Boolean(link), local, on: this.on, items, many: inMarks ? items.length : 0, manyItems: inMarks } },
+      props: { menu },
+    });
+  }
+
+  // The launchers whose probe said yes, in config order. `default` is always there when the
+  // platform has one, so it needs no cache entry; the rest are only present once
+  // `primeApps` has asked.
+  availableApps() {
+    const apps = Array.isArray(this.config?.externalApps) ? this.config.externalApps : [];
+    return apps.filter((a) => {
+      if (!a || typeof a !== "object" || !a.label) return false;
+      if (a.kind === "default") return true;
+      return probeCache.get(`${a.kind}:${a.command ?? a.scheme ?? a.label}`)?.ok === true;
+    });
+  }
+
+  // Asks every configured launcher whether it is here, once per `PROBE_FOR`, then calls
+  // `after`. The popup is a second copy of the mod and cannot probe, so the answers have to
+  // be in the cache before it opens — and opening first with a cold cache showed the menu
+  // **without** the launcher, which reads as "not installed" rather than "not asked yet".
+  primeApps(cx, after) {
+    const apps = (Array.isArray(this.config?.externalApps) ? this.config.externalApps : []).filter((a) => a?.label);
+    if (!apps.length) { after?.(); return; }
+    // Warm cache: open at once, without a spawn and without a frame of delay.
+    const warm = apps.every((a) => a.kind === "default" || probeCache.get(`${a.kind}:${a.command ?? a.scheme ?? a.label}`));
+    if (warm) { after?.(); return; }
+    cx.spawn(async () => {
+      // One at a time: each is a PowerShell start, and four at once would only queue for the
+      // same CPU (the measurement in spec 0039 said the same about copies).
+      for (const a of apps) await probeApp(a);
+      after?.();
     });
   }
 
@@ -4532,6 +4676,22 @@ export default class FileTree extends View {
       this.refresh(cx);
       if (failed.length) notify({ title: "Some could not be added", body: failed.slice(0, 3).join(" · "), level: "error", timeout: 5000 });
     });
+  }
+
+  // Starts the launcher at `index` in `config.externalApps` for `rel`. The index is what the
+  // popup sends, so the config is read here — the popup's copy of `this.config` is a snapshot
+  // from the panel's last render, and a person editing `config.json` should not have to
+  // restart to have a menu row work.
+  runApp(rel, index) {
+    const apps = Array.isArray(this.config?.externalApps) ? this.config.externalApps : [];
+    const app = apps[index];
+    if (!app?.label) return;
+    if (this.on) {
+      notify({ title: "Not available on another machine", body: "That app runs on this computer", level: "warning", timeout: 3500 });
+      return;
+    }
+    launchApp(app, join(this.root, rel))
+      .catch((e) => notify({ title: `Could not open in ${app.label}`, body: String(e?.message ?? e), level: "error", timeout: 4000 }));
   }
 
   // `Add Files…`: the system picker, then the same copier. A dialog that closed could not
@@ -6769,6 +6929,16 @@ export default class FileTree extends View {
     add("m-newfile", "New file here", () => openOverlay({ mod: MOD, kind: "dialog", width: 380, height: 200, props: { dialog: { kind: "file", root: m.root, on: m.on, dir: m.dir ? m.rel : dirOf(m.rel) } } }));
     add("m-newdir", "New folder here", () => openOverlay({ mod: MOD, kind: "dialog", width: 380, height: 200, props: { dialog: { kind: "folder", root: m.root, on: m.on, dir: m.dir ? m.rel : dirOf(m.rel) } } }));
     if (!m.dir) add("m-preview", "Preview", () => setShared(`${NAME}.preview`, { root: m.root, rel: m.rel, n: Date.now() }));
+    // The external launchers, above the standard actions the way upstream puts them, because
+    // "open this in VS Code" is what a person with VS Code is reaching for. Only the ones
+    // whose probe answered yes — a row that always fails is worse than an absent one.
+    //
+    // A `default` launcher is skipped: the "Open in default app" row below already *is* that,
+    // and listing both drew the same label twice (measured on the first build).
+    for (const [i, app] of (m.apps ?? []).entries()) {
+      if (app.kind === "default") continue;
+      add(`m-app-${i}`, app.label, () => setShared(`${NAME}.app`, { root: m.root, rel: m.rel, index: i, n: Date.now() }));
+    }
     if (!m.dir && m.local) add("m-open", "Open in default app", () => openExternal(m.abs).catch((e) => notify({ title: "Could not open the file", body: String(e?.message ?? e), level: "error" })));
     if (m.local) add("m-reveal", window()?.platform === "macos" ? "Reveal in Finder" : "Show in folder", () => revealExternal(m.abs).catch(() => {}));
     add("m-rel", "Copy relative path", (cx) => copy(cx, m.rel));
@@ -6924,6 +7094,13 @@ export default class FileTree extends View {
     if (add && add.n !== this.seenAdd) {
       this.seenAdd = add.n;
       if (add.root === this.root) this.addFiles(add.into, cx);
+    }
+    // An external launcher was picked. The popup cannot run a process, so the index arrives
+    // as data and the panel starts it (spec 0057).
+    const app = shared(`${NAME}.app`);
+    if (app && app.n !== this.seenApp) {
+      this.seenApp = app.n;
+      if (app.root === this.root) this.runApp(app.rel, app.index);
     }
     // A rename finished: re-key the path everywhere it is held, so the tree, the marks and
     // an open editor all follow it instead of showing a path that no longer exists.
@@ -7239,7 +7416,14 @@ export default class FileTree extends View {
             // Two views, two menus. The Files menu is about the filesystem; in Changes a
             // commit row's `rel` is a sha, and "New file here" on it would be nonsense.
             if (this.view === "changes") this.openGitMenu(r);
-            else this.openMenu(r.rel, r.e.dir, r.e.link);
+            else {
+              // The launchers are asked *before* the popup opens, and the menu waits for the
+              // answers. Opening on the same frame and reading a cold cache showed the menu
+              // **without** "Open in VS Code" the first time after every reload (measured) —
+              // which reads as "the launcher is not installed", the exact wrong impression.
+              // The cost is one PowerShell start per launcher, once per `PROBE_FOR`.
+              this.primeApps(cx, () => this.openMenu(r.rel, r.e.dir, r.e.link));
+            }
             cx.notify();
           }))
         .child(Scrollbar.vertical("ft-rows").viewport_from_layout().absolute().inset_0())

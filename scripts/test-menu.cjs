@@ -13,11 +13,11 @@ const vm = require("node:vm");
 const source = fs.readFileSync("mods/filetree-pro/main.js", "utf8")
   .replace(/^import .*$/gm, "")
   .replace("export default class FileTree", "class FileTree")
-  + "\nglobalThis.__menuTests = { FileTree, join };\n";
+  + "\nglobalThis.__menuTests = { FileTree, join, probeCache };\n";
 
 const sandbox = { View: class View {}, window: () => ({ platform: "windows" }) };
 vm.runInNewContext(source, sandbox, { filename: "main.js" });
-const { FileTree, join } = sandbox.__menuTests;
+const { FileTree, join, probeCache } = sandbox.__menuTests;
 
 let pass = 0, fail = 0;
 const check = (name, cond, extra) => {
@@ -109,6 +109,75 @@ const ids = (m) => view().menuRows({ ...base, ...m }).map((r) => r.id);
 {
   const count = view().menuRows(base).length;
   check("the popup's height is rows × 28 + 10", count * 28 + 10 === 14 * 28 + 10, String(count));
+}
+
+// ── external launchers (spec 0057) ────────────────────────────────────────────────────
+// The rule is "only what a probe said yes to". A row that always fails is worse than an
+// absent one, so an unprobed or failed launcher must not appear.
+const v2 = () => { const v = Object.create(FileTree.prototype); v.config = {}; return v; };
+{
+  const v = v2();
+  v.config = { externalApps: [
+    { label: "Open in VS Code", kind: "command", command: "code" },
+    { label: "Open in Obsidian", kind: "protocol", scheme: "obsidian" },
+    { label: "Open in default app", kind: "default" },
+  ] };
+  const got = v.availableApps().map((a) => a.label);
+  check("an unprobed command launcher is absent", !got.includes("Open in VS Code"), got.join(","));
+  check("an unprobed protocol launcher is absent", !got.includes("Open in Obsidian"), got.join(","));
+  check("a default launcher needs no probe", got.includes("Open in default app"), got.join(","));
+}
+{
+  const v = v2();
+  v.config = { externalApps: [{ label: "Open in VS Code", kind: "command", command: "code" }] };
+  probeCache.set("command:code", { ok: true, at: Date.now() });
+  check("a probed launcher appears", v.availableApps().length === 1, String(v.availableApps().length));
+  probeCache.set("command:code", { ok: false, at: Date.now() });
+  check("a launcher the probe said no to stays absent", v.availableApps().length === 0,
+    String(v.availableApps().length));
+  probeCache.delete("command:code");
+}
+{
+  // The rows carry the launcher's index, not its label: the popup is a second copy of the
+  // mod and sends data back, so the panel reads its own config by index.
+  const got = view().menuRows({ ...base, apps: [{ label: "Open in VS Code", kind: "command", command: "code" }] });
+  check("a launcher becomes a row", got.some((r) => r.label === "Open in VS Code"), got.map((r) => r.label).join(","));
+  check("the launcher row has a run function", typeof got.find((r) => r.label === "Open in VS Code")?.run === "function");
+  check("launcher ids do not collide with the standard rows",
+    got.filter((r) => r.id.startsWith("m-app-")).length === 1, got.map((r) => r.id).join(","));
+}
+{
+  // No apps means no rows, and the height must follow: this is the same list the popup sizes
+  // itself from, so an off-by-one here clips the last row. A `default` launcher adds no row
+  // because the built-in "Open in default app" already is that one.
+  const without = view().menuRows(base).length;
+  const with1 = view().menuRows({ ...base, apps: [{ label: "A", kind: "command", command: "code" }] }).length;
+  const with2 = view().menuRows({ ...base, apps: [{ label: "A", kind: "command", command: "code" }, { label: "B", kind: "protocol", scheme: "obsidian" }] }).length;
+  const withDefault = view().menuRows({ ...base, apps: [{ label: "Open in default app", kind: "default" }] }).length;
+  check("each launcher adds exactly one row", with1 === without + 1 && with2 === without + 2,
+    `${without} -> ${with1} -> ${with2}`);
+  check("a default launcher adds no row", withDefault === without, `${without} vs ${withDefault}`);
+}
+{
+  // The bug this guards: the first build listed "Open in default app" twice, once from the
+  // config's `default` entry and once from the built-in row.
+  const got = view().menuRows({ ...base, apps: [{ label: "Open in default app", kind: "default" }] });
+  const labels = got.map((r) => r.label).filter((l) => l === "Open in default app");
+  check("Open in default app appears once", labels.length === 1, String(labels.length));
+}
+{
+  // Two launchers with the same label must still get distinct ids, or the keyboard's
+  // highlight jumps between them.
+  const got = view().menuRows({ ...base, apps: [{ label: "Same", kind: "command", command: "a" }, { label: "Same", kind: "command", command: "b" }] });
+  const appIds = got.filter((r) => r.id.startsWith("m-app-")).map((r) => r.id);
+  check("two launchers get distinct ids", appIds.length === 2 && new Set(appIds).size === 2, appIds.join(","));
+}
+{
+  // A malformed entry is skipped rather than rendered as a blank row.
+  const v = v2();
+  v.config = { externalApps: [{ kind: "default" }, null, "nope", { label: "Real", kind: "default" }] };
+  const got = v.availableApps().map((a) => a.label);
+  check("a launcher with no label is skipped", got.join(",") === "Real", got.join(","));
 }
 
 // ── drag paths ─────────────────────────────────────────────────────────────────────────

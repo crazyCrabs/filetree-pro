@@ -38,25 +38,47 @@ Because the Windows half has to be written from nothing. Upstream's probes are m
 `HKCU\Software\Classes\<scheme>\shell\open\command`, and `%LOCALAPPDATA%\Programs`. That is a
 spec's worth of probing and testing on its own, and none of it can be copied.
 
-### The shape it would take here
+### What was built, and what it cost
+
+Implemented as planned, with three corrections the panel taught:
+
+- **The menu has to wait for the probe.** Opening the popup on the same frame and reading a
+  cold cache showed the menu **without** "Open in VS Code" the first time after every reload —
+  which reads as "the launcher is not installed", the exact wrong impression. So `primeApps`
+  probes and then opens: one PowerShell start per launcher, once per 30 s.
+- **A `default` launcher draws no row.** The first build listed "Open in default app" **twice**,
+  once from the config entry and once from the built-in row. `default` stays a valid `kind`
+  because it needs no probe, but it is skipped in the menu.
+- **A launcher must not be waited on.** `code` is not the editor; it is a CLI wrapper that
+  starts the real one and then blocks until it exits. Measured: `exec("code", [path])` did not
+  return for as long as VS Code was open, and the panel's task hung with it. `Start-Process`
+  returns as soon as the process starts — the click then took 1.6 s including the screenshot.
+
+Measured on this machine, which is a good test of the probe: VS Code is at
+`D:\softwares\Microsoft VS Code` — **not** `PATH`'s first guess, **not**
+`%LOCALAPPDATA%\Programs`, and no `vscode` protocol key. `Get-Command` found it; the known-path
+fallbacks were not needed. A probe that only checked the installer's default folder would have
+called VS Code missing here.
+
+### The shape it took
 
 - A `config.json` key (`externalApps: [{ label, kind, … }]`), because this mod already owns a
   `config.json` (ADR 0003) and adding a second file beside `keys.json` would split the settings
   in two.
-- One probe per launcher, cached, run once when the menu opens — not per render.
-- The menu grows a section, above the standard actions, exactly where upstream puts it.
+- One probe per launcher, cached 30 s, run once when the menu is about to open — not per render.
+- The menu grows a section above the standard actions, exactly where upstream puts it.
 - **Local only**, like every other file action here: a launcher path on another machine is not
   a path this one can run.
 
-### Traps worth writing down before starting
+### Traps, now measured
 
-- **A probe is a process.** Four launchers × one probe each is four processes on the frame the
-  menu opens, unless the answers are cached. Upstream caches 30 s; this mod's `RECIPE.md` has
-  the number for a PowerShell start (~200 ms) and it is not a number to spend per menu.
+- **A probe is a process.** ~264 ms for a PowerShell start here. Four launchers on every menu
+  would be a visible stall; the 30 s cache is what makes it one start per session per launcher.
 - **`Get-Command` finds `code` only if it is on `PATH`.** VS Code's installer adds it only when
-  the person ticked the box. The registry and `%LOCALAPPDATA%\Programs\Microsoft VS Code\`
-  are the fallbacks, and the probe has to try all three or it will claim VS Code is missing on
-  machines that have it.
+  the person ticked the box. The known folders are the fallback — and this machine proved the
+  converse too: a `PATH` hit does not mean the installer's folder exists.
+- **A protocol key is not proof of installation.** An uninstall can leave it behind. Upstream
+  accepts this; so does this, and the row's label promises nothing.
 - **A protocol handler is not proof the app is installed.** The registry key can outlive an
   uninstall. Upstream accepts this; so should we, but the tooltip should not promise.
 
@@ -99,11 +121,11 @@ an ignored nested checkout is indistinguishable from the ten thousand files insi
 
 ## Order
 
-Neither is urgent. Between them:
+Between them:
 
-1. **`--ignored=matching`** first, as 0055 item 5 — it is one argument and it unblocks the rest.
-2. **External apps** next: self-contained, no change to the tree, and the payoff is visible the
-   first time someone opens the menu.
+1. **`--ignored=matching`** — **closed, not built**: 0055 item 5, where the premise was measured
+   wrong at the `-u normal` this mod passes.
+2. **External apps** — **done**, on this machine, with a click.
 3. **Nested repositories** last: it changes what every row means, so it wants the tree to be
    settled.
 
@@ -122,16 +144,24 @@ Neither is urgent. Between them:
 
 ## Verified by
 
-Nothing yet — this spec sizes two features and orders them. When external apps is implemented,
-it is done when:
+### External apps — done
 
-- the menu lists exactly the launchers whose probe succeeded, and none that are absent;
-- opening the menu twice within 30 s runs no probe the second time;
-- a launcher that is not installed is absent, not present-and-failing;
-- picking one opens the file in that app, on a local folder;
-- a remote folder's menu does not offer them at all.
+- `scripts/test-menu.cjs` (32): an unprobed launcher is absent; a probed one appears; a launcher
+  the probe said no to stays absent; a `default` launcher adds no row and does not duplicate
+  "Open in default app"; each launcher adds exactly one row (the popup's height reads the same
+  list); two launchers get distinct ids; a malformed entry is skipped.
+- **On the running panel, with a screenshot:** right-clicking a file shows **Open in VS Code**
+  above the standard actions, and clicking it opened `a.svg` in VS Code. The click returned in
+  1.6 s — no hang, which is what the first build did.
+- Measured twice: the first right-click after a reload probes and then opens, so the row is
+  there the **first** time; the second right-click inside 30 s opens without a probe.
+- Not exercised: a `protocol` launcher (none is installed here — `vscode`, `obsidian` and
+  `cursor` keys are all absent), and a remote folder's menu (the row is gated on `local`, and
+  that gate is the same one every other file action uses).
 
-When nested repositories is implemented, it is done when:
+### Nested repositories — not started
+
+It is done when:
 
 - a folder that is its own repository shows that repository's marks for its children, not the
   outer one's;
