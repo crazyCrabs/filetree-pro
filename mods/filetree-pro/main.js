@@ -11,12 +11,15 @@ import { v_flex, h_flex, Editor, EditorState, InputState, Input, Scrollbar, Scro
 // so sizes still need a process — see `pumpSizes`.
 import { readdir, mkdir } from "fs/promises";
 import ICONS from "./icons.js"; // copied from the file-icons mod (mods cannot import across folders)
-import { spaces, panes, agents, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, layout, home, appHome, props, run, notify, openOverlay, closeOverlay, shared, setShared, nextCommand, keys } from "herdr";
+import { spaces, panes, agents, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, layout, home, appHome, props, run, notify, openOverlay, closeOverlay, shared, setShared, nextCommand, keys, pickFiles } from "herdr";
 
 const NAME = "filetree"; // shared keys and localStorage stay "filetree", so other mods keep working
 const MOD = "filetree-pro"; // this mod's own folder, overlays and config
 const ICON = (name) => `mods/${MOD}/${name}.svg`;
 const ROW = 26;
+// How long a change can be taken back (spec 0055 item 3). A Recycle Bin entry can be emptied
+// or restored by someone else, and a key that fails a minute later reads as broken.
+const UNDO_FOR = 5 * 60 * 1000;
 // The Changes view's diff: its height before any drag, and the room above it that the
 // list and the diff share out — the panel's header, the branch summary, the filter row,
 // the commit box and the footer. Measured on a rendered panel, not estimated: at 932.7px
@@ -455,7 +458,7 @@ const OWN = {
   find: "ctrl-f", close: "ctrl-w", save: "ctrl-s", comment: "ctrl-/", duplicate: "ctrl-shift-d",
   bold: "ctrl-b", italic: "ctrl-i", code: "ctrl-`", strike: "ctrl-alt-x", link: "ctrl-k",
   bullets: "ctrl-shift-7", numbers: "ctrl-shift-8", tasks: "ctrl-shift-9", "open-link": "ctrl-alt-l",
-  "next-change": "alt-f3", "prev-change": "alt-shift-f3",
+  "next-change": "alt-f3", "prev-change": "alt-shift-f3", undo: "ctrl-z",
 };
 
 // A tooltip that names its chord, looked up rather than typed out (spec 0054). A hard-coded
@@ -1100,7 +1103,10 @@ function draftPrune() {
 // code, because the exit code is one number for the whole batch.
 async function removePaths(entries, on) {
   const failed = new Map();
-  if (!entries.length) return failed;
+  // Where each entry went, by absolute path. Only Windows has a bin to point at; the other
+  // branches leave this empty and an undo then refuses instead of guessing (spec 0055 item 3).
+  const binned = new Map();
+  if (!entries.length) return { failed, binned };
   if (!windows(on)) {
     // POSIX and remote folders: one `rm` per path, for the same per-path reporting. The
     // measured problem is Windows; this keeps the code one shape rather than two.
@@ -1108,16 +1114,27 @@ async function removePaths(entries, on) {
       try { await removePath(e.abs, on, e.dir, e.link); }
       catch (err) { failed.set(e.abs, String(err?.message ?? err)); }
     }
-    return failed;
+    return { failed, binned };
   }
   // `DeleteDirectory` and `DeleteFile` are different calls, so each entry carries `d` or `f`.
   // A symlink is unlinked, never followed — `DeleteFile` on a link removes the link.
+  //
+  // The bin path is answered per entry, because an undo needs it and `DeleteFile` does not
+  // return one. It cannot be derived from the call; it has to be looked up afterwards. So
+  // the entry is looked for by (original folder, name) **before and after** the delete, and
+  // the one path that is new is the one this call made. Comparing the two lists rather than
+  // taking the newest match is what makes a second `a.txt` land on the right entry.
   const spec = entries.map((e) => `@{p=${psQuote(e.abs)};d=${e.dir && !e.link ? "$true" : "$false"}}`).join(",");
   const script = `& { [Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference='Continue'; Add-Type -AssemblyName Microsoft.VisualBasic; ` +
+    `$shell = New-Object -ComObject Shell.Application; $bin = $shell.NameSpace(10); ` +
+    `function Binned($dir, $name) { $o = @(); foreach ($it in $bin.Items()) { if ($bin.GetDetailsOf($it,1) -eq $dir -and $it.Name -eq $name) { $o += $it.Path } }; return $o }; ` +
     `$spec=@(${spec}); foreach ($s in $spec) { try { ` +
+    `$parent = Split-Path -Parent $s.p; $leaf = Split-Path -Leaf $s.p; $before = Binned $parent $leaf; ` +
     `if ($s.d) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($s.p,'OnlyErrorDialogs','SendToRecycleBin') } ` +
     `else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($s.p,'OnlyErrorDialogs','SendToRecycleBin') }; ` +
-    `Write-Output ('OK' + [char]9 + $s.p) } ` +
+    `$new = @(Binned $parent $leaf | Where-Object { $before -notcontains $_ }); ` +
+    `$where = if ($new.Count -eq 1) { $new[0] } else { '' }; ` +
+    `Write-Output ('OK' + [char]9 + $s.p + [char]9 + $where) } ` +
     `catch { Write-Output ('FAIL' + [char]9 + $s.p + [char]9 + $_.Exception.Message) } } }`;
   const r = await exec("powershell", ["-NoProfile", "-Command", script]);
   // Every path the script did not report OK counts as failed, so a script that died before
@@ -1127,8 +1144,13 @@ async function removePaths(entries, on) {
     const at = line.indexOf("\t");
     if (at < 0) continue;
     const tag = line.slice(0, at), rest = line.slice(at + 1);
-    if (tag === "OK") ok.add(rest.trim());
-    else if (tag === "FAIL") {
+    if (tag === "OK") {
+      const tab = rest.indexOf("\t");
+      const p = (tab < 0 ? rest : rest.slice(0, tab)).trim();
+      ok.add(p);
+      const where = tab < 0 ? "" : rest.slice(tab + 1).trim();
+      if (where) binned.set(p, where);
+    } else if (tag === "FAIL") {
       const tab = rest.indexOf("\t");
       const p = tab < 0 ? rest : rest.slice(0, tab);
       failed.set(p.trim(), (tab < 0 ? "" : rest.slice(tab + 1)).trim() || "Cannot delete this");
@@ -1138,7 +1160,7 @@ async function removePaths(entries, on) {
     if (ok.has(e.abs)) { failed.delete(e.abs); continue; }
     if (!failed.has(e.abs)) failed.set(e.abs, r.code !== 0 ? (r.stderr.trim() || "Cannot delete this") : "Cannot delete this");
   }
-  return failed;
+  return { failed, binned };
 }
 
 // Deletes a file or a folder. Recoverable by default: on Windows it goes to the
@@ -1173,6 +1195,35 @@ async function removePath(abs, on, dir, link) {
   }
   const r = await exec("rm", [dir && !link ? "-rf" : "-f", "--", abs]);
   if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot delete this");
+}
+
+// Puts an entry back from the Recycle Bin. `bin` is the path inside the bin, from
+// `removePaths`; `abs` is where it came from and where it has to go back to.
+//
+// Two measured traps shape this (spec 0055 item 3):
+//
+//  - The verb's **name is localised** (`还原(&E)` on a Chinese Windows), so it is reached by
+//    index 0 and never by name. `InvokeVerb("ESTORE")` — the English spelling — silently
+//    does nothing.
+//  - Restoring onto a name that is **already taken fails silently**: the file stays in the
+//    bin, the existing file is untouched, and nothing reports an error. So the conflict is
+//    checked here, before the restore, and refused with a reason.
+//
+// The answer is the failure message, or null when the entry came back.
+async function restoreBinned(bin, abs, on) {
+  if (!windows(on)) return "Only the Recycle Bin can take this back";
+  const r = await exec("powershell", ["-NoProfile", "-Command",
+    `& { param($want,$target) [Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; ` +
+    `if (Test-Path -LiteralPath $target) { Write-Output 'TAKEN'; exit 0 }; ` +
+    `$shell = New-Object -ComObject Shell.Application; $ns = $shell.NameSpace(10); ` +
+    `foreach ($it in $ns.Items()) { if ($it.Path -eq $want) { $it.Verbs().Item(0).DoIt(); Write-Output 'DONE'; exit 0 } }; ` +
+    `Write-Output 'GONE' } ${psQuote(bin)} ${psQuote(abs)}`]);
+  const out = String(r.stdout ?? "").trim();
+  if (r.code !== 0) return r.stderr.trim() || "Cannot put this back";
+  if (out === "TAKEN") return "a file of that name is there again";
+  if (out === "GONE") return "it is no longer in the Recycle Bin";
+  if (out !== "DONE") return "Cannot put this back";
+  return null;
 }
 
 // `cmd` reads a forward slash as a switch, so `C:/a/b` is parsed as `C:` plus switches and
@@ -2114,7 +2165,7 @@ export default class FileTree extends View {
 
   init(_props, cx) {
     this.menu = props()?.menu ?? null;
-    if (this.menu) return;
+    if (this.menu) return this.initMenu(cx);
     this.tabmenu = props()?.tabmenu ?? null;
     if (this.tabmenu) return this.initTabMenu(cx);
     this.dialog = props()?.dialog ?? null;
@@ -2200,6 +2251,10 @@ export default class FileTree extends View {
     // The next mount reads these back. Assigned here rather than at each mutation so there is
     // one place that decides what survives a mount.
     globalThis.__filetreeDocs = this.docs;
+    // One undoable change, kept on `globalThis` because a mount is not a boundary for it —
+    // the request is about the folder, and remounting must not lose it (spec 0055 item 3).
+    // `null` means there is nothing to take back. Cleared when the folder shown changes.
+    this.undo = globalThis.__filetreeUndo ?? null;
     // Find in the open file (spec 0029). `findOpen` is whether the bar is drawn; `find` holds
     // the query, its options, the matches and which one is current.
     //
@@ -2238,7 +2293,7 @@ export default class FileTree extends View {
     // branches is not a per-session mood.
     this.logLimit = LOG_PAGE; this.moreAsked = 0;
     this.logScope = { all: Boolean(prefs.logAll) };
-    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0; this.seenClip = shared(`${NAME}.clip`)?.n ?? 0; this.seenRename = shared(`${NAME}.rename`)?.n ?? 0; this.seenPaste = shared(`${NAME}.paste`)?.n ?? 0; this.seenRenamed = shared(`${NAME}.renamed`)?.n ?? 0; this.seenTabMenu = shared(`${NAME}.tabmenu`)?.n ?? 0; this.seenAnswer = shared(`${NAME}.answer`)?.n ?? 0;
+    this.seenAt = Date.now() - 2000; this.seenPreview = shared(`${NAME}.preview`)?.n ?? 0; this.seenView = shared(`${NAME}.view`)?.n ?? 0; this.seenCreated = shared(`${NAME}.created`)?.n ?? 0; this.seenDeleted = shared(`${NAME}.deleted`)?.n ?? 0; this.seenDiscarded = shared(`${NAME}.discarded`)?.n ?? 0; this.seenGitMenu = shared(`${NAME}.gitmenu`)?.n ?? 0; this.seenClip = shared(`${NAME}.clip`)?.n ?? 0; this.seenRename = shared(`${NAME}.rename`)?.n ?? 0; this.seenPaste = shared(`${NAME}.paste`)?.n ?? 0; this.seenAdd = shared(`${NAME}.addfiles`)?.n ?? 0; this.seenRenamed = shared(`${NAME}.renamed`)?.n ?? 0; this.seenTabMenu = shared(`${NAME}.tabmenu`)?.n ?? 0; this.seenAnswer = shared(`${NAME}.answer`)?.n ?? 0;
     this.input = InputState.new({ placeholder: "Filter files" });
     this.input.on("change", (_e, cx) => this.search(this.input.value(), cx));
     this.input.on("submit", (_e, cx) => this.jump(cx));
@@ -2326,6 +2381,80 @@ export default class FileTree extends View {
   }
 
   // ── the folder shown ─────────────────────────────────────────────────────────────────
+  // One undoable change, or none (spec 0055 item 3). It lives on `globalThis` because the
+  // request belongs to the folder rather than to a mount: `sync` remounts the panel on a
+  // dozen triggers, and an undo that vanished on the next frame would be worse than none.
+  //
+  // A single slot, not a stack. An undo stack of file moves is a different feature, and the
+  // rule that makes one slot honest is the one upstream uses: after a second change, the
+  // first is no longer the last and nothing can take it back.
+  setUndo(entry) {
+    this.undo = entry;
+    globalThis.__filetreeUndo = entry;
+  }
+
+  // Takes back the last change in this folder: a `trash` restores from the Recycle Bin, a
+  // `move` moves back. `UNDO_FOR` bounds how long the offer stands — a bin entry can be
+  // emptied, and an undo that fails minutes later is worse than one that is not offered.
+  undoLast(cx) {
+    const u = this.undo;
+    if (!u || u.root !== this.root || u.on !== this.on) {
+      notify({ title: "Nothing to undo", body: "The last change in this folder is gone from the list", level: "info", timeout: 1800 });
+      return;
+    }
+    if (Date.now() - u.at > UNDO_FOR) {
+      this.setUndo(null);
+      notify({ title: "Too late to undo", body: "Undo only reaches back a few minutes", level: "info", timeout: 2200 });
+      return;
+    }
+    if (u.kind === "trash" && !windows(u.on)) {
+      // There is no bin to restore from on the other branches, and `removePath` deletes for
+      // good on a remote folder, so an undo request is refused rather than faked.
+      this.setUndo(null);
+      notify({ title: "Nothing to undo", body: "Only the Recycle Bin can take a delete back", level: "info", timeout: 2200 });
+      return;
+    }
+    const ctx = this.ctx;
+    // Spent before the work: one change, one undo, whether or not the restore then succeeds.
+    // Leaving it in place after a failure would offer the same request again, which reads as
+    // a broken key rather than as a refused one.
+    this.setUndo(null);
+    cx.spawn(async (cx) => {
+      const failed = [];
+      if (u.kind === "trash") {
+        for (const it of u.items) {
+          const why = await restoreBinned(it.bin, it.abs, u.on).catch((e) => String(e?.message ?? e));
+          if (why) failed.push(`${it.rel}: ${why}`);
+        }
+      } else {
+        // A move is undone by moving each path from where it is **now** back to where it
+        // **was**, in one process. `now`/`was` rather than from/to: the first version had the
+        // two swapped, so an undo of a rename renamed the file onto itself.
+        const back = u.items.map((it) => ({ abs: it.now, dest: it.was }));
+        const why = await movePaths(back, u.on).catch((e) => new Map([[u.items[0]?.now, String(e?.message ?? e)]]));
+        for (const it of u.items) {
+          const error = why.get(it.now);
+          if (error !== undefined) failed.push(`${it.rel}: ${error}`);
+        }
+      }
+      if (!this.current(ctx)) return;
+      // The tree is re-read from disk rather than patched: a restore puts a whole subtree
+      // back, and the listing that came with it is not something this side can invent.
+      this.entries.clear();
+      this.refresh(cx);
+      if (failed.length) {
+        notify({ title: "Could not undo", body: failed.slice(0, 3).join(" · "), level: "error", timeout: 5000 });
+        return;
+      }
+      const one = u.items[0];
+      notify({
+        title: u.items.length === 1 ? `Restored ${one.rel}` : `Restored ${u.items.length} items`,
+        body: u.items.length === 1 ? "" : u.items.slice(0, 3).map((it) => it.rel).join(", "),
+        level: "info", timeout: 1800,
+      });
+    });
+  }
+
   wanted() {
     const loc = location();
     if (!this.follow && this.pinned) return { root: this.pinned, on: this.pinnedOn };
@@ -2359,6 +2488,10 @@ export default class FileTree extends View {
     if (this.ctx?.root) this.saved.set(this.ctx.key, { folders: this.folders, cursor: this.cursor });
     const key = JSON.stringify([root, on]), s = this.saved.get(key);
     this.ctx = { key, root, on }; this.root = root; this.on = on;
+    // The undo belongs to the folder that was shown. A different folder's paths cannot be
+    // taken back from here, and `removePath` deletes for good on another machine anyway
+    // (ADR 0005), so the request goes with the folder.
+    if (this.undo && (this.undo.root !== root || this.undo.on !== on)) this.setUndo(null);
     this.entries = new Map(); this.folders = new Set(s?.folders); this.pending = new Set();
     this.cursor = s?.cursor ?? ""; this.marks = new Set(); this.anchor = this.cursor; this.pressMods = {}; this.git = emptyGit(); this.index = null; this.hits = null;
     this.chg = emptyChg(); this.log = null;
@@ -2372,7 +2505,6 @@ export default class FileTree extends View {
     if (!keepDocs) this.closePreview();
   }
   current(ctx) { return this.ctx === ctx; }
-
   // Which folder the panel shows, and when a change of folder throws the open documents away
   // (spec 0035).
   //
@@ -4025,8 +4157,9 @@ export default class FileTree extends View {
       ? [...this.marks].map((p) => ({ rel: p, dir: Boolean(byRel.get(p)?.e?.dir), link: Boolean(byRel.get(p)?.e?.link) }))
       : [{ rel, dir: Boolean(dir), link: Boolean(link) }];
     // Cut, Copy, Paste are always there; Rename only for a single target. The height has
-    // to be exact or the popup clips its last row, so it is counted rather than guessed.
-    const rows = (dir ? 3 : 5) + (local ? 1 : 0) + 3 + 3 + (items.length === 1 ? 1 : 0);
+    // to be exact or the popup clips its last row, so it is counted from the same list the
+    // renderer draws rather than guessed in a second place (spec 0055 item 4).
+    const rows = this.menuRows({ root: this.root, rel, abs, dir, link: Boolean(link), local, on: this.on, items, many: inMarks ? items.length : 0 }).length;
     openOverlay({
       mod: MOD, kind: "popup", width: 210, height: rows * 28 + 10,
       props: { menu: { root: this.root, rel, abs, dir, link: Boolean(link), local, on: this.on, items, many: inMarks ? items.length : 0, manyItems: inMarks } },
@@ -4350,6 +4483,75 @@ export default class FileTree extends View {
   // Paste reads the clipboard now, not when Cut was pressed: the clipboard belongs to the
   // desktop, so what is in it at this moment is the truth. A cut is consumed by pasting —
   // the list is rewritten as a copy — so a second paste does not move what is gone.
+  // Files brought in from outside: `Add Files…` (the system picker) and a drop from
+  // Explorer both land here, because they are the same act with a different source — one
+  // reads a dialog, the other reads a drag (spec 0055 item 2).
+  //
+  // Local only: the picker answers paths on *this* machine, and copying them to another one
+  // is a different feature. Upstream refuses it the same way.
+  bringIn(paths, into, cx) {
+    if (!paths?.length) return; // cancelled: say nothing
+    if (this.on) {
+      notify({ title: "Not available on another machine", body: "These files are on this computer", level: "warning", timeout: 3500 });
+      return;
+    }
+    const ctx = this.ctx, root = this.root;
+    cx.spawn(async (cx) => {
+      const foldCase = windows(null);
+      // The names already there, read from disk rather than from `rows()`: the cached
+      // listing does not yet know about a file a previous copy in this same batch wrote.
+      const taken = new Set();
+      try {
+        for (const e of (await listDir(join(root, into), null)).entries) taken.add(foldCase ? e.name.toLowerCase() : e.name);
+      } catch (e) {
+        notify({ title: "Cannot read that folder", body: `${into || "."}: ${String(e?.message ?? e)}`, level: "error", timeout: 4000 });
+        return;
+      }
+      // A name already in the folder gets a free one instead of an overwrite — the same
+      // rule a paste follows. A file picked from the folder it is already in is skipped:
+      // copying it onto itself would either fail or leave `a (2).txt` beside `a.txt`.
+      const jobs = [];
+      for (const abs of paths) {
+        const name = baseOf(abs);
+        if (relTo(root, abs) === (into ? `${into}/${name}` : name)) continue;
+        const free = freeName(name, taken, "", foldCase);
+        taken.add(foldCase ? free.toLowerCase() : free);
+        const rel = into ? `${into}/${free}` : free;
+        jobs.push({ abs, rel, dest: join(root, rel) });
+      }
+      if (!jobs.length) return;
+      const failedFor = await copyPaths(jobs.map((job) => ({ abs: job.abs, dest: job.dest })), null);
+      const failed = [], made = [];
+      for (const job of jobs) {
+        const error = failedFor.get(job.abs);
+        if (error !== undefined) failed.push(`${baseOf(job.abs)}: ${error}`);
+        else made.push(job.rel);
+      }
+      if (!this.current(ctx)) return;
+      for (const rel of made) this.entries.delete(dirOf(rel));
+      this.refresh(cx);
+      if (failed.length) notify({ title: "Some could not be added", body: failed.slice(0, 3).join(" · "), level: "error", timeout: 5000 });
+    });
+  }
+
+  // `Add Files…`: the system picker, then the same copier. A dialog that closed could not
+  // wait for a picker, so this runs from the menu's row on the panel.
+  addFiles(into, cx) {
+    if (this.on) {
+      notify({ title: "Not available on another machine", body: "The picker lists this computer's files", level: "warning", timeout: 3500 });
+      return;
+    }
+    const ctx = this.ctx;
+    cx.spawn(async (cx) => {
+      let got;
+      try { got = await pickFiles({ prompt: "Add", multiple: true }); }
+      catch (e) { notify({ title: "Could not open the picker", body: String(e?.message ?? e), level: "error" }); return; }
+      if (!got?.length) return;
+      if (!this.current(ctx)) return;
+      this.bringIn(got, into, cx);
+    });
+  }
+
   paste(into, cx) {
     if (this.on) {
       notify({ title: "Not available on another machine", body: "The system file clipboard holds local paths", level: "warning", timeout: 3500 });
@@ -4402,6 +4604,13 @@ export default class FileTree extends View {
         else (clip.cut ? moved : made).push(job.rel);
       }
       if (clip.cut && moved.length) {
+        // A cut is a move, so it can be taken back (spec 0055 item 3). Recorded per path so
+        // an undo moves each one back where it came from, in one process.
+        this.setUndo({
+          kind: "move", root, on: null, at: Date.now(),
+          items: jobs.filter((job) => !failedFor.has(job.abs))
+            .map((job) => ({ rel: job.rel, now: job.dest, was: job.abs })),
+        });
         // The cut is spent. Rewrite it as a copy of what now sits in the new place, so a
         // second paste duplicates instead of trying to move a path that is no longer there.
         await writeFileClipboard(moved.map((rel) => join(root, rel)), false).catch(() => {});
@@ -4533,6 +4742,15 @@ export default class FileTree extends View {
     }
     // Ctrl+S saves from the list or from the editor; the editor must not see it.
     if (ctrl && k === "s") { this.save(cx); cx.stop_propagation(); return; }
+    // `Ctrl+Z` takes back the last change (spec 0055 item 3) — but **only when the editor is
+    // not the one with the keyboard**: inside it, `Ctrl+Z` is the text undo, which is the
+    // host's and the more expected meaning. Checked here, above the `editing` bail, because
+    // the tree's own `Ctrl+Z` has to be reachable while a file is open beside it.
+    if (ctrl && k === "z" && !this.editing && !Boolean(e.modifiers?.shift)) {
+      this.undoLast(cx);
+      cx.stop_propagation();
+      return;
+    }
     // Editing commands (spec 0044). **Above the `editing` bail** — the editor has the keyboard
     // when these are pressed, and that branch returns before anything below it is reached.
     //
@@ -5244,6 +5462,11 @@ export default class FileTree extends View {
     const selected = rel === this.cursor, marked = this.marks.has(rel);
     const pulse = (el) => el.loop("opacity", { from: 0.35, to: 1, period: 900 });
     return h_flex().id(`ft-${rel}`).h(ROW).flex_none().pl(6 + depth * 14).pr(10).gap(6).items_center().rounded(R).cursor_pointer()
+      // Herdr's own drag: dropping this row on a terminal types its path there. The host
+      // owns the gesture, so it costs one line and no state — which is why it survives
+      // inside `v_virtual_list`'s renderer while an internal move cannot (spec 0056).
+      // A folder is draggable too: a terminal takes a directory path the same way.
+      .drag_paths([join(this.root, rel)], { on: this.on ?? null })
       // A marked row keeps a tint even when the cursor is elsewhere, so a multi-selection
       // is visible as a set rather than as one row plus a count in the footer.
       .when(marked && !selected, (el) => el.bg(alpha(t.accent, 0.18)))
@@ -5410,6 +5633,11 @@ export default class FileTree extends View {
         await movePath(join(root, from), join(root, to), on);
         closeOverlay(props().overlay);
         notify({ title: "Renamed", body: `${from} → ${to}`, level: "info", timeout: 1800 });
+        // A rename is undone by renaming back, so it is recorded like a move (spec 0055 item 3).
+        // `now` is where the file sits after the change and `was` where it came from; the undo
+        // moves `now` back to `was`. Spelling them in this order is what keeps a rename from
+        // being undone onto itself, which is a silent no-op.
+        this.setUndo({ kind: "move", root, on, at: Date.now(), items: [{ rel: to, now: join(root, to), was: join(root, from) }] });
         setShared(`${NAME}.renamed`, { root, from, to, n: Date.now() });
       } catch (e) {
         this.dlgBusy = false;
@@ -5515,13 +5743,21 @@ export default class FileTree extends View {
         // A delete is one PowerShell process for the whole batch (spec 0036): one process per
         // path meant ten files took ten start-ups of 202–220 ms each before any work. The
         // rows still leave the tree per entry as the batch reports back.
-        const why = await removePaths(
+        const { failed: why, binned } = await removePaths(
           d.items.map((it) => ({ abs: join(d.root, it.rel), dir: Boolean(it.dir), link: Boolean(it.link) })), d.on);
         for (const it of d.items) {
           const reason = why.get(join(d.root, it.rel));
           if (reason === undefined) drop(it.rel);
           else failed.push(`${it.rel}: ${reason}`);
         }
+        // What can be taken back, in the shape `undoLast` needs: the path it came from and
+        // the path inside the bin. Only entries whose bin path was found go in — a restore
+        // cannot be attempted without one, and offering an undo that is certain to fail is
+        // worse than not offering it (spec 0055 item 3).
+        const undone = d.items
+          .map((it) => ({ rel: it.rel, abs: join(d.root, it.rel), bin: binned.get(join(d.root, it.rel)) }))
+          .filter((it) => it.bin && !bad.has(it.rel));
+        if (undone.length) this.setUndo({ kind: "trash", root: d.root, on: d.on, at: Date.now(), items: undone });
       }
       // Closed here, after the work: closing it earlier would have cancelled this task.
       closeOverlay(props().overlay);
@@ -6497,41 +6733,82 @@ export default class FileTree extends View {
             closeOverlay(props().overlay);
           }).child(it.label)));
     }
-    const item = (id, label, act) => div().id(id).h(28).px(10).flex().items_center().rounded(R).cursor_pointer().text_size(12.5)
-      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { close(); act(cx); }).child(label);
-    const items = [];
-    items.push(item("m-newfile", "New file here", () => openOverlay({ mod: MOD, kind: "dialog", width: 380, height: 200, props: { dialog: { kind: "file", root: m.root, on: m.on, dir: m.dir ? m.rel : dirOf(m.rel) } } })));
-    items.push(item("m-newdir", "New folder here", () => openOverlay({ mod: MOD, kind: "dialog", width: 380, height: 200, props: { dialog: { kind: "folder", root: m.root, on: m.on, dir: m.dir ? m.rel : dirOf(m.rel) } } })));
-    if (!m.dir) items.push(item("m-preview", "Preview", () => setShared(`${NAME}.preview`, { root: m.root, rel: m.rel, n: Date.now() })));
-    if (!m.dir && m.local) items.push(item("m-open", "Open in default app", () => openExternal(m.abs).catch((e) => notify({ title: "Could not open the file", body: String(e?.message ?? e), level: "error" }))));
-    if (m.local) items.push(item("m-reveal", window()?.platform === "macos" ? "Reveal in Finder" : "Show in folder", () => revealExternal(m.abs).catch(() => {})));
-    items.push(item("m-rel", "Copy relative path", (cx) => copy(cx, m.rel)));
-    items.push(item("m-abs", "Copy absolute path", (cx) => copy(cx, m.abs)));
+    const rows = this.menuRows(m);
+    return v_flex().id("ft-menu").size_full().p(5).gap(0).bg(t.popover ?? t.surface).text_color(t.foreground)
+      .track_focus(this.menuHandle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") { close(); cx.stop_propagation(); return; }
+        if (e.key === "enter") { const r = rows[this.menuAt]; if (r) { close(); r.run(cx); } cx.stop_propagation(); return; }
+        if (e.key === "up" || e.key === "down") {
+          const by = e.key === "up" ? -1 : 1;
+          let at = this.menuAt;
+          // Skip a dim row rather than landing on one that does nothing — the same rule the
+          // tab menu follows (spec 0042), kept here so the two menus cannot diverge.
+          for (let n = 0; n < rows.length; n++) {
+            at = (at + by + rows.length) % rows.length;
+            if (rows[at].on) break;
+          }
+          this.menuAt = at;
+          cx.notify();
+          cx.stop_propagation();
+        }
+      })
+      .children(rows.map((r, i) => div().id(r.id).h(28).px(10).flex().items_center().rounded(R).text_size(12.5)
+        .text_color(r.on ? t.foreground : t.dim)
+        .when(i === this.menuAt, (el) => el.bg(t.hover))
+        .when(r.on, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
+        .on_click((_e, cx) => { close(); r.run(cx); }).child(r.label)));
+  }
+
+  // The Files menu's rows, in one place. Three readers need the same list: `openMenu` counts
+  // it for the popup's height, the keyboard walks it, and the renderer draws it — three
+  // copies would drift the first time a row is added (spec 0055 item 4).
+  menuRows(m) {
+    const rows = [];
+    const add = (id, label, run) => rows.push({ id, label, run, on: true });
+    add("m-newfile", "New file here", () => openOverlay({ mod: MOD, kind: "dialog", width: 380, height: 200, props: { dialog: { kind: "file", root: m.root, on: m.on, dir: m.dir ? m.rel : dirOf(m.rel) } } }));
+    add("m-newdir", "New folder here", () => openOverlay({ mod: MOD, kind: "dialog", width: 380, height: 200, props: { dialog: { kind: "folder", root: m.root, on: m.on, dir: m.dir ? m.rel : dirOf(m.rel) } } }));
+    if (!m.dir) add("m-preview", "Preview", () => setShared(`${NAME}.preview`, { root: m.root, rel: m.rel, n: Date.now() }));
+    if (!m.dir && m.local) add("m-open", "Open in default app", () => openExternal(m.abs).catch((e) => notify({ title: "Could not open the file", body: String(e?.message ?? e), level: "error" })));
+    if (m.local) add("m-reveal", window()?.platform === "macos" ? "Reveal in Finder" : "Show in folder", () => revealExternal(m.abs).catch(() => {}));
+    add("m-rel", "Copy relative path", (cx) => copy(cx, m.rel));
+    add("m-abs", "Copy absolute path", (cx) => copy(cx, m.abs));
     // Cut and copy act on the whole selection, like Delete does, and write the system file
     // clipboard (see `writeFileClipboard`). A remote folder gets no file list — the paths
     // would not exist on this machine — so the panel refuses it with a notice instead of
     // writing something Explorer cannot use.
     const targets = m.items ?? [{ rel: m.rel, dir: m.dir, link: m.link }];
     const clipLabel = (verb) => (targets.length > 1 ? `${verb} ${targets.length} items` : verb);
-    items.push(item("m-cut", clipLabel("Cut"),
-      () => setShared(`${NAME}.clip`, { root: m.root, rels: targets.map((it) => it.rel), dirs: targets.map((it) => Boolean(it.dir)), cut: true, n: Date.now() })));
-    items.push(item("m-copy", clipLabel("Copy"),
-      () => setShared(`${NAME}.clip`, { root: m.root, rels: targets.map((it) => it.rel), dirs: targets.map((it) => Boolean(it.dir)), cut: false, n: Date.now() })));
+    add("m-cut", clipLabel("Cut"),
+      () => setShared(`${NAME}.clip`, { root: m.root, rels: targets.map((it) => it.rel), dirs: targets.map((it) => Boolean(it.dir)), cut: true, n: Date.now() }));
+    add("m-copy", clipLabel("Copy"),
+      () => setShared(`${NAME}.clip`, { root: m.root, rels: targets.map((it) => it.rel), dirs: targets.map((it) => Boolean(it.dir)), cut: false, n: Date.now() }));
     // Rename needs exactly one thing: "rename these three" has no single new name to ask for.
     if (targets.length === 1) {
-      items.push(item("m-rename", "Rename…", () => setShared(`${NAME}.rename`, { root: m.root, rel: m.rel, dir: Boolean(m.dir), n: Date.now() })));
+      add("m-rename", "Rename…", () => setShared(`${NAME}.rename`, { root: m.root, rel: m.rel, dir: Boolean(m.dir), n: Date.now() }));
     }
-    items.push(item("m-paste", "Paste", () => setShared(`${NAME}.paste`, { root: m.root, into: m.dir ? m.rel : dirOf(m.rel), n: Date.now() })));
-    items.push(item("m-send", "Send to agent", (cx) => sendToAgent(cx, m.abs)));
-    items.push(item("m-delete", m.many ? `Delete ${m.many} items…` : "Delete…", () => openOverlay({ mod: MOD, kind: "dialog", width: m.many ? 420 : 400, height: m.many ? 260 : 200, props: { confirm: { root: m.root, on: m.on, items: m.items } } })));
-    return v_flex().id("ft-menu").size_full().p(5).gap(0).bg(t.popover ?? t.surface).text_color(t.foreground).children(items);
+    add("m-paste", "Paste", () => setShared(`${NAME}.paste`, { root: m.root, into: m.dir ? m.rel : dirOf(m.rel), n: Date.now() }));
+    // Next to Paste because it is the same act with a different source: Paste reads the
+    // clipboard, this reads a dialog (spec 0055 item 2). Local only — the picker lists this
+    // machine's files, and the row says so rather than failing after the dialog closes.
+    if (m.local) add("m-addfiles", "Add files…", () => setShared(`${NAME}.addfiles`, { root: m.root, into: m.dir ? m.rel : dirOf(m.rel), n: Date.now() }));
+    add("m-send", "Send to agent", (cx) => sendToAgent(cx, m.abs));
+    add("m-delete", m.many ? `Delete ${m.many} items…` : "Delete…", () => openOverlay({ mod: MOD, kind: "dialog", width: m.many ? 420 : 400, height: m.many ? 260 : 200, props: { confirm: { root: m.root, on: m.on, items: m.items } } }));
+    return rows;
+  }
+
+  // The Files menu gets the keyboard the tab menu already has (spec 0055 item 4). A popup is
+  // its own mount, so the handle and the highlighted row live here, not on the panel.
+  initMenu(cx) {
+    this.menuHandle = cx.focus_handle();
+    this.menuHandle.focus();
+    this.menuAt = 0;
   }
 
   // A popup copy of this mod, one row per tab action (spec 0042). It knows nothing about the
   // panel's documents — only which tab was right-clicked and which actions would do
   // something — so its answer goes out through `shared(NAME.tabmenu)`.
-  initTabMenu(cx) {
-    this.tabMenuHandle = cx.focus_handle();
+  initTabMenu(cx) {    this.tabMenuHandle = cx.focus_handle();
     this.tabMenuHandle.focus();
     this.tabMenuAt = 0;
   }
@@ -6640,6 +6917,13 @@ export default class FileTree extends View {
     if (paste && paste.n !== this.seenPaste) {
       this.seenPaste = paste.n;
       if (paste.root === this.root) this.paste(paste.into, cx);
+    }
+    // `Add files…`: the menu's press arrives as data, and the picker opens on the panel
+    // rather than in the popup, which closed to let the system dialog take focus.
+    const add = shared(`${NAME}.addfiles`);
+    if (add && add.n !== this.seenAdd) {
+      this.seenAdd = add.n;
+      if (add.root === this.root) this.addFiles(add.into, cx);
     }
     // A rename finished: re-key the path everywhere it is held, so the tree, the marks and
     // an open editor all follow it instead of showing a path that no longer exists.
@@ -6932,6 +7216,11 @@ export default class FileTree extends View {
         // Ctrl+click — the selection accumulated when the gesture said replace. This is
         // the only reader, so the reset belongs here.
         .on_mouse_down("left", (e, _cx) => { this.pressMods = e.modifiers ?? {}; })
+        // Files dropped from Explorer land in the folder shown, through the same copier
+        // `Add Files…` uses (spec 0058 item 1). On the container and not on a row: a row
+        // would promise a move it cannot perform, and a drop is a release the row's click
+        // would also see. Only in the Files view — a commit's `rel` is a sha.
+        .when(!chg, (el) => el.on_drop((e, cx) => { if (this.root) this.bringIn(e.paths, "", cx); }))
         .child(v_virtual_list("ft-rows", rows.length, ROW, (i) => keyOf(rows[i]) || String(i), (range) => {
           const shown = rows.slice(range.start, range.end);
           this.visible = shown.filter((r) => r.e?.dir).map((r) => r.rel);

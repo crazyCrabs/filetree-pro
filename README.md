@@ -59,6 +59,9 @@ open at once — they read the same folder and the same repository.
 | Tree while a file is open | the tree is replaced | **both on screen**: side by side when the panel is wide, tree above the file when it is narrow |
 | Delete | — | `d`, **to the Recycle Bin** |
 | Select several | — | `Ctrl`/`Shift`+click, `Ctrl+A` |
+| Take a change back | — | `Ctrl+Z`: the last delete (from the Recycle Bin), rename or move, for five minutes |
+| Bring files in | — | **Add files…** in the menu, or drag them from Explorer onto the tree |
+| Get a file's path into a terminal | — | **drag the row** — Herdr types the path where you drop it |
 | Git view | a status line | **Changes tab**: groups, per-file diff, stage / unstage / discard / commit, history |
 | What this file changed | — | **a line under the editor**: `+2 −1 · 2 changes`, with `‹` `›` to step to them |
 
@@ -124,9 +127,9 @@ own chords in it must not be replaced. A chord added while Herdr is running is n
 
 The Markdown chords (`Ctrl+B`, `Ctrl+I`, `` Ctrl+` ``, `Ctrl+/`, `Ctrl+Shift+D`, `Ctrl+K`,
 `Ctrl+Alt+X`, `Ctrl+Shift+7/8/9`, `Ctrl+Alt+L`) need **no** entry here: the panel's own key
-handler sees them while the editor has the keyboard. So do `Ctrl+F`, `Ctrl+W` and the tree's
-single-letter keys. The seven above are the ones that must work *from anywhere*, which is what
-`keys.json` buys.
+handler sees them while the editor has the keyboard. So do `Ctrl+F`, `Ctrl+W`, `Ctrl+Z` (take
+back the last change, when the tree has the keyboard) and the tree's single-letter keys. The
+seven above are the ones that must work *from anywhere*, which is what `keys.json` buys.
 
 ### The icons it needs
 
@@ -167,6 +170,15 @@ what is on screen is the order you are choosing. A drag stays inside its own gro
 are first and dragging one never unpins it, because pinning is a state the menu sets, not
 something a drag decides. A plain click still only opens the tab — the reorder is decided by
 where the pointer is, so a click that does not move crosses no midpoint and changes nothing.
+
+**A row can be dragged out, but not within.** Dragging a row onto a terminal types its path
+there — Herdr owns that gesture, and it works for a file and for a folder. Moving a file onto
+another folder in the tree is **Cut → Paste**, not a drag, and that asymmetry is a constraint
+rather than an oversight: the tree is a `v_virtual_list`, whose renderer may not register a
+pointer handler or keep state between frames, and a move needs a press, a move and a release
+tracked across rows. Upstream `file-explorer` can drag within its tree because it builds every
+row on every frame; this panel gives that up for a list that stays fast in a folder with
+thousands of entries. Spec `0056` has the three alternatives and why each was refused.
 
 **An open file follows the disk.** The panel watches the folder, so a file rewritten by an
 agent, a `git checkout` or another editor is noticed without polling. A file with **no unsaved
@@ -240,10 +252,12 @@ While the tree has the keyboard:
 | `p` | preview |
 | `y` / `Y` | copy relative / absolute path |
 | `a` | send `@path` to the agent in this tab |
+| `Ctrl`+`Z` | take back the last delete, rename or move (five minutes; the tree has the keyboard) |
 
 Right-click a row for the menu: New file here, New folder here, Preview, Open in
-default app, Show in folder, Copy path, **Cut**, **Copy**, **Rename…**, **Paste**, Send
-to agent, Delete. The **Changes** view has
+default app, Show in folder, Copy path, **Cut**, **Copy**, **Rename…**, **Paste**, **Add
+files…**, Send to agent, Delete. The menu answers `↑` `↓`, `Enter` and `Esc` as well as the
+mouse. The **Changes** view has
 its own menu, built the way Git Graph's is: a commit offers Add commit to chat and the
 two copy items; a file inside a commit offers Open file at this commit, Copy relative path
 and Add to chat; a changed file offers Stage or Unstage, Discard…, Open file, Copy

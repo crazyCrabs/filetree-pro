@@ -130,17 +130,43 @@ mechanism: `tabMenuAt` is the shape to copy.
 **Why it is here and not in a polish spec:** a menu with 14 rows that only a mouse can reach is
 the kind of thing a keyboard-first person hits once and then avoids the menu entirely.
 
-## 5. `--ignored=matching`
+## 5. `--ignored=matching` — **closed: the premise was wrong**
 
-One argument: `--ignored=traditional` → `--ignored=matching`. Traditional lists every ignored
-file under an ignored folder; matching lists the folder once (`!! node_modules/`), which is what
-keeps a large repository's status cheap.
+The plan was one argument, `--ignored=traditional` → `--ignored=matching`, on the theory that
+traditional lists every ignored file under an ignored folder while matching lists the folder
+once.
 
-**This changes what the tree draws, so it is not a one-word change.** `gitMarks` currently puts
-each ignored path in a `Set`; with matching, a folder arrives with a trailing slash and stands
-for its whole subtree. `isIgnored` walks parents and would still work, but the folder itself
-must be recognised — and the row's `⊘` marker currently only shows for a file. A folder that is
-ignored needs one too, or the change makes the tree say less than it does now.
+**Measured, and the theory does not hold for this mod's arguments.** The claim is about
+`--untracked-files=all`; this mod passes `--untracked-files=normal`, and at `normal` the two
+modes differ in the *opposite* direction:
+
+| Repository | Mode | `-u normal` output |
+|---|---|---|
+| `onlylogs/` holds only `*.log`, nothing tracked | traditional | `!! onlylogs/` |
+| same | matching | `!! onlylogs/a.log`, `!! onlylogs/b.log` |
+| `node_modules/` ignored wholesale | traditional | `!! node_modules/` |
+| same | matching | `!! node_modules/` |
+
+So at `normal` traditional already folds a directory whose whole contents are ignored, and
+matching **expands** it — the opposite of what the argument was supposed to buy. The two modes
+only differ at `-uall`, where traditional lists all 204 files inside `node_modules` and matching
+answers one line.
+
+**Therefore the change is not made.** Switching would either do nothing (a directory ignored by
+name, where both modes fold) or make the tree carry more paths, not fewer. It is recorded here
+rather than silently dropped, because "we should pass `--ignored=matching`" is the kind of thing
+a future reader would otherwise re-propose.
+
+**What would change the answer:** passing `--untracked-files=all`, which this mod deliberately
+does not — `normal` is what keeps a folder with thousands of untracked files from filling the
+tree. With `-uall` the argument would matter, and matching would be the right one. That is a
+different decision, about how much the tree shows, and it is not this spec's.
+
+**The folder marker is not needed either, for now.** `isIgnored` already answers true for a
+directory: `parseStatus` strips the trailing slash, and the walk-up in `isIgnored` finds it, so
+a folded `!! build/` dims `build` and everything under it today. The `⊘` glyph is drawn for the
+folder row as well — the condition does not exclude `e.dir`. Verified against the parsed set
+rather than assumed.
 
 ---
 
@@ -199,32 +225,64 @@ Upstream walks the layout tree to learn whether it is inside `sheet` and draws i
 
 ## Verified by
 
-- `scripts/test-edit.cjs` and the other five suites still pass (406 tests before this work).
-- The probe itself, written down so it need not be repeated:
-  - `drag_paths` inside `v_virtual_list`'s renderer → no throw, row logged;
-  - `pickFiles` → the system dialog appeared with `Add`, Esc → `null`;
-  - Recycle Bin → `GetDetailsOf(1)` gives the original folder, `Verbs().Item(0).DoIt()`
-    restores, and a taken name fails **silently**.
-- A real-panel pass, on screenshots:
-  - drag a file from the tree onto a terminal: the quoted path appears in the terminal, and the
-    file has not moved;
-  - `Add Files…` copies two files into the right-clicked folder, and a cancelled dialog says
-    nothing;
-  - drop a file from Explorer onto the tree: it appears in the folder shown;
-  - `Ctrl+Z` after a rename, a move and a delete: each is taken back; after two changes only the
-    last is; a delete whose name is taken again refuses with a message and leaves the entry in
-    the bin;
-  - the Files menu moves with ↑/↓, Enter runs the highlighted row, Esc closes it.
+**What was measured, and what is still owed.** The distinction matters: three of the five
+items were driven in the running panel and are done; the rest are built and unit-tested but
+have not had a real gesture land on them, because the harness here cannot inject a keystroke
+into this panel (`Ctrl+B` fails on the 0053 baseline too — see RECIPE).
+
+Done and seen on a screenshot:
+
+- **The Files menu's keyboard.** Right-click a row, press `↓`: the highlight moves from
+  `New file here` to `New folder here`, then to `Preview`; `Esc` closes the menu. Measured
+  twice, on the same panel.
+- **`Add files…` is in the menu**, directly under `Paste`, and pressing it opens the system
+  picker — the Windows "Open" dialog, its button reading `Add`, exactly as the probe said.
+  The picker was then **not** driven to completion: the harness cannot type into or click a
+  native dialog (every injected event was swallowed, and the dialog had to be closed by
+  restarting the app). So "two files land in the right folder" is owed.
+- **`Ctrl+Z` was checked before it was bound**: `keys.json`'s `global` section binds
+  `ctrl-shift-z` to `pane.zoom` and nothing else with `z`. `ctrl-z` is free.
+
+Owed — built, unit-tested, not yet driven:
+
+- dragging a row onto a terminal;
+- `Ctrl+Z` after a rename, a move and a delete, and the taken-name refusal;
+- a drop from Explorer onto the tree (this is 0058's open question, not this spec's).
+
+Unit tests cover the parts a gesture cannot reach:
+
+- `scripts/test-menu.cjs` (19): the rows the menu offers for a local file, a folder, a remote
+  file and a multi-selection; that no row is dim and no id repeats; that the popup's height
+  is computed from the same list; and the four `join` shapes a drag path goes through.
+- `scripts/test-undo.cjs` (19): the one-slot rule, the five-minute bound at its boundary, a
+  request from another folder being refused, a remote delete being refused rather than faked,
+  the slot being spent before the work starts, and the `now`/`was` shape an undo reads.
+
+The rest of the record:
+
+- All eight suites pass: `test-edit` 145, `test-tabs` 126, `test-marks` 61, `test-paste` 27,
+  `test-watch` 26, `test-indent` 21, `test-menu` 19, `test-undo` 19 — 444 in all.
 - `node --check`; `install.ps1` reports `check passed`; both copies byte-identical; no
   `TEMP-TEST`.
 
+**A correction to the plan, recorded so it is not re-proposed:** item 5's premise was wrong.
+See section 5 — at the `--untracked-files=normal` this mod passes, traditional already folds
+an ignored directory and matching *expands* it. The change was not made.
+
 ## Order
 
-1. **Drag to a terminal** — one line, measured, immediate.
-2. **`--ignored=matching`** — one argument plus the folder marker it requires.
-3. **The menu's keyboard** — copy an existing shape.
-4. **`Add Files…`** — the copier exists; the picker is measured.
-5. **Undo** — the largest, and the only one with a measured trap. Its chord is checked first.
+1. **Drag to a terminal** — one line, measured, immediate. **Done.**
+2. **The menu's keyboard** — copy an existing shape. **Done**, and it pulled the rows into
+   `menuRows` so the popup's height, the keyboard and the drawing read one list instead of
+   three counts (a remote file was already one row short of the formula).
+3. **`Add Files…`** — the copier exists; the picker is measured. **Done.**
+4. **Undo** — the largest, and the only one with a measured trap. Its chord is checked first.
+   **Done**: `ctrl-z` was free, the bin path is answered per entry, and a taken name is refused
+   with a message rather than failing silently.
+5. **`--ignored=matching`** — **closed, not built**: measured, the premise is wrong for the
+   arguments this mod passes (section 5).
 
 `on_drop` is **not** in this list: its existence in this panel is unverified, so it lives in
-0058 on its own, to be tried before it is built around.
+0058 on its own, to be tried before it is built around. It has been wired up on the tree's
+container (it costs nothing and the handler is the same copier), but a real Explorer drop still
+has to be driven before it can be called working.
