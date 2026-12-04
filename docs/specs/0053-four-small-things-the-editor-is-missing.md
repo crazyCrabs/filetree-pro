@@ -4,16 +4,18 @@ Four gaps against `file-editor`, each small on its own, grouped because they sha
 none of them needs a design decision. Anything larger — CSV tables, PDF pages, HTML snapshots —
 is deliberately out (see the end).
 
-## 1. `Ctrl+D` selects the next occurrence
+## What changes
+
+### 1. `Ctrl+D` selects the next occurrence
 
 `file-editor` binds `cmd-d` to `next-same`, and VS Code binds the same chord to the same
-command. This mod has no equivalent: selecting a word and replacing every use of it means
+command. This mod had no equivalent: selecting a word and replacing every use of it meant
 selecting each one by hand or opening find.
 
 `nextSame(text, sel)` is `file-editor`'s, ported as-is:
 
 ```js
-export function nextSame(text, sel) {
+function nextSame(text, sel) {
   if (sel.start === sel.end) { const word = wordAt(text, sel.start); return word ? { select: word } : null; }
   const needle = text.slice(sel.start, sel.end);
   let at = text.indexOf(needle, sel.end);
@@ -38,117 +40,113 @@ mod, so this spec does not pretend to add it.
 `Ctrl+D` is free in `keys.json`. It goes through `nextCommand` like 0051's four, for the same
 reason: the editor has the keyboard while you are editing, and `key()` would not see it.
 
-## 2. SVG is drawn, not shown as text
+### 2. SVG is drawn, not shown as text
 
-Spec 0030 draws images by extension, and **SVG is deliberately not in the list** — it was left
-out because an SVG is text and might be edited. That reasoning holds for editing and not for
-viewing: opening a `.svg` today shows a wall of markup, which is never what a person wanted.
+Spec 0030 draws images by extension, and **SVG was deliberately not in the list** — it was left
+out because an SVG is text and might be edited. That reasoning was about editing, and it does
+not survive the question "what happens when you open one": a wall of markup, which is never
+what a person wanted.
 
-`file-editor` renders SVG in full colour. It can, because it stages a raster; this mod's image
-path already stages a copy (`stageImage`), so the same route works.
+**The host decodes SVG.** This was the one thing the spec could not settle on paper, so it was
+measured first: a 120×80 SVG with a green rect and a yellow circle drew as exactly that picture,
+at the right size, with `a.svg 171 B` under it. So the whole feature is one word in a list:
 
-What changes:
-
-- `IMAGE_EXT` gains `svg`, and `imageExt` answers `svg` for it — but only for **display**.
-- An SVG opened in the tree still opens the **editor** (it is text, and the Source button
-  exists for the same reason Markdown has one). The image pane is what the *preview* draws,
-  reached the same way Markdown's rendered view is.
-- Sizing: `file-editor`'s `svgDimensions()` reads `width`/`height`, falling back to `viewBox`,
-  because a raster of an SVG with no intrinsic size comes out at the wrong scale. That function
-  is ported.
-
-**No rasterisation here.** GPUI's image element takes a path; whether it decodes SVG is the
-host's question, and the first thing the implementation does is open one and look. If it does
-not, the fallback is the honest one: show the markup as text and say so, rather than a blank
-pane.
-
-## 3. A link can be clicked
-
-Two places:
-
-- **In a rendered Markdown page**, clicking a link opens it. `TextView.markdown` gives selection
-  ranges, and `file-editor` maps them back to source offsets (`markdownLinks`). This mod's
-  rendered view is `TextView.markdown(...).selectable(true)` with no link handling, so a link
-  is currently selectable text and nothing more.
-- **In source**, `Ctrl`+click on a URL opens it. `file-editor`'s `urlAt(text, selection)` finds
-  the URL under the caret.
-
-Both end at `cx.open_url(url)`, which the host provides. The URL is opened in the **browser**,
-not fetched — a mod that fetched a URL from a file would be a surprise.
-
-Scope: `http`/`https` only. A `file://` link is a path, and opening arbitrary paths from file
-content is a different feature with a different risk.
-
-## 4. The change line says where the caret is
-
-The line under the editor (0047) already has the space and the shape:
-
-```
-+2 −1  2 changes                    ‹ ›
+```js
+const IMAGE_EXT = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "svg"];
 ```
 
-It gains a position at the right, before the arrows:
+`file-editor` needs `svgDimensions()` because it rasterises the SVG itself and a picture with no
+intrinsic size comes out at the wrong scale. This mod hands the path to the host's image
+element, which reads the file's own `width`/`height`/`viewBox`. **`svgDimensions` is therefore
+not ported** — it would be a function nothing calls.
+
+An SVG is still text on disk, and the image path never reads it as text: `stageImage` copies the
+bytes and the pane draws the copy.
+
+### 3. A link can be clicked
+
+In a rendered Markdown page, clicking a link opens it in the browser. **That is the host's
+default**, not something this mod adds: `TextViewElement.on_link_click` *overrides* the default
+opening and reports the URL instead, so the feature is not calling it. `raw_html(false)` stays,
+so an HTML tag in the source is visible rather than being a click target.
+
+**Source `Ctrl`+click is deliberately not done.** `file-editor` has `urlAt(text, selection)`
+because it owns its editor's mouse events; this mod does not — the `Editor` element handles its
+own clicks and a mod cannot see them. A spec item that cannot be built is not built.
+
+Scope of what opens: whatever the host hands to the browser. A `file://` link is a path, and
+this mod does not narrow that — it also does not add to it.
+
+### 4. The change line says where the caret is
+
+The line under the editor (0047) gains a position at the right, before the arrows:
 
 ```
 +2 −1  2 changes          12:5       ‹ ›
 ```
 
-`line:column`, 1-based, both from `selected_range().end` through the text. It updates on the
-same `change` event the marks already listen to, and it is computed from the text, not from an
-editor API — the host exposes no line/column.
+`line:column`, 1-based, both from `selected_range().end` through the text. The host exposes no
+line/column, so `position(text, at)` counts it, clamping `at` to the text length — a truncating
+read can leave a selection past the end, and `1:100` for a two-character file is a lie a person
+would notice.
 
-This is the one item that is not in `file-editor`: it has a footer with sizes and counts but not
-a cursor position. It is here because the line exists and a cursor position is the most-asked
-question of an editor that has no gutter.
+**It is recomputed in `render`, not cached.** `EditorState` reports no selection-change event, so
+there is nothing to hang an update on: it is right while typing (which fires `change`) and one
+move stale after a bare arrow key. That is stated rather than papered over; a cached value would
+be stale in exactly the same places and wrong in more.
 
 ## What stays
 
 - **Everything in 0050–0052.** This spec is additive.
 - **The image pane's extension list** for the other formats. SVG joins it; nothing leaves it.
-- **The editor for SVG.** It stays text-editable; only the preview draws it.
 - **The find bar.** `Ctrl+F` still opens it; `Ctrl+D` does not replace it.
 
 ## Traps to watch for
 
 - **`Ctrl+D` in a terminal is the app's**, but this binding is scoped to `mod:filetree-pro`.
   Same note as 0051.
-- **`TextView.markdown` link mapping is offset arithmetic**, and a Markdown link's rendered
-  range does not equal its source range. `file-editor`'s `markdownLinks` builds the map from the
-  source text; porting it means porting that, not guessing.
-- **An SVG with no `width`/`height` and no `viewBox` has no size.** `svgDimensions` answers
-  `null` and the pane must say so rather than draw a 0×0 image.
-- **A click in a rendered page must not also select.** `on_selection_change` fires for a click
-  that moves the caret; the link handler has to distinguish "the person clicked a link" from
-  "the person selected text that happens to include a link".
+- **A selection that is past the end.** A truncated read leaves `selected_range()` naming an
+  offset the text no longer has; `position` clamps, and `nextSame` answers `null` rather than
+  slicing something odd.
+- **An SVG with no size at all.** The host draws it at whatever its own default is; this mod
+  does not measure it and does not pretend to.
 
 ## Verified by
 
 - `scripts/test-edit.cjs`, against the real `nextSame`:
-  - a collapsed caret selects the word under it;
+  - a collapsed caret selects the word under it, and answers `null` with no word there;
   - a selection selects the next occurrence, not the current one;
   - from the last occurrence it wraps to the first;
   - a needle that appears once answers `null` (no move, so the chord does nothing rather than
-    re-selecting);
-  - a needle with no word under a collapsed caret answers `null`.
-- `scripts/test-edit.cjs`, against the real `svgDimensions`:
-  - `width="10" height="20"` answers `{width: 10, height: 20}`;
-  - only a `viewBox` answers its two last numbers;
-  - neither answers `null`;
-  - a `viewBox` with a zero side answers `null`.
+    re-selecting).
+- `scripts/test-edit.cjs`, against the real `position`:
+  - offset 0 is `1:1`; the first character of a line is column 1; a middle column counts from
+    the line start;
+  - an offset past the end clamps instead of reporting `1:100` for a two-character file;
+  - CRLF text counts the line after the newline, not between the two bytes.
 - A real-panel pass, on screenshots:
-  - `Ctrl+D` twice on a word selects the word, then its next occurrence;
-  - opening an `.svg` shows the markup in the editor and its picture in the preview;
-  - clicking a link in a rendered Markdown page opens the browser;
-  - the change line shows `12:5` and it follows the caret.
+  - **`Ctrl+D`** on `big.txt`: the first press selected `line` on row 1, the second moved the
+    selection to `line` on row 2, the third to row 3.
+  - **`行:列`**: the change line showed `1:1` on opening and `1:5` after a click five characters
+    into the first line.
+  - **SVG**: `a.svg` drew as a green rectangle with a yellow circle, at 120×80, with
+    `a.svg 171 B` under it — not as markup.
+  - **A link**: a rendered Markdown page showed both links as links. The click itself is the
+    host's default and was not driven from a script (that would open a browser window); what
+    this spec adds is not overriding it.
 - `node --check`; `install.ps1` reports `check passed`; both copies byte-identical; no
   `TEMP-TEST`.
-- `test-marks` (46 + 0050/0052's), `test-tabs` (126), `test-indent` (21), `test-watch` (26),
+- `test-marks` (61), `test-tabs` (126), `test-edit` (99), `test-indent` (21), `test-watch` (26),
   `test-paste` (27) still pass.
 
 ## What this deliberately does not do
 
 - **No multi-cursor.** `EditorState` cannot add one, and the chords that would drive it are
   modified arrows, which 0044 measured as never arriving.
+- **No `Ctrl`+click on a URL in source.** The `Editor` owns its mouse events and a mod cannot see
+  them; `file-editor` can only because it owns its editor.
+- **No `svgDimensions`.** The host decodes SVG and reads its size itself; the function would be
+  dead code.
 - **No CSV table.** A paged, column-resizable, cell-editable table is a second renderer with
   its own state; it is a spec of its own and not obviously worth one for a file tree's preview.
 - **No PDF.** It needs Poppler on the machine, and a file tree that fails to show a PDF because

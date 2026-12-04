@@ -113,7 +113,8 @@ keyboard. Merge these into `mod:filetree-pro` in `~/.config/herdr-app/keys.json`
   "alt-f3": "filetree-pro.next-change",
   "alt-shift-f3": "filetree-pro.prev-change",
   "ctrl-g": "filetree-pro.find-next",
-  "ctrl-shift-g": "filetree-pro.find-prev"
+  "ctrl-shift-g": "filetree-pro.find-prev",
+  "ctrl-d": "filetree-pro.next-same"
 }
 ```
 
@@ -190,6 +191,7 @@ While a file is open:
 | `Ctrl+S` | save |
 | `Ctrl+F` | find in this file; `Ctrl+Alt+F` also replaces |
 | `Ctrl+G` / `Ctrl+Shift+G` | next / previous find match, from the keyboard |
+| `Ctrl+D` | select the next place the selection appears (wraps at the end) |
 | `Alt+F3` / `Alt+Shift+F3` | next / previous change against `HEAD`, from the keyboard |
 | `‹` `›` (under the editor) | step to the previous / next change against `HEAD` |
 | `Ctrl+W` | close this tab; a dirty one asks Save / Discard / Cancel |

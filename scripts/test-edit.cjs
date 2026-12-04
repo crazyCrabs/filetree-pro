@@ -12,11 +12,11 @@ const vm = require("node:vm");
 const source = fs.readFileSync("mods/filetree-pro/main.js", "utf8")
   .replace(/^import .*$/gm, "")
   .replace("export default class FileTree", "class FileTree")
-  + "\nglobalThis.__editTests = { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem, FileTree };\n";
+  + "\nglobalThis.__editTests = { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem, nextSame, position, FileTree };\n";
 
 const sandbox = { View: class View {} };
 vm.runInNewContext(source, sandbox, { filename: "main.js" });
-const { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem, FileTree } =
+const { commentOf, linesOf, wordAt, wrapMark, surroundPair, pairTyped, commentLines, duplicateLines, continuedItem, nextSame, position, FileTree } =
   sandbox.__editTests;
 
 let pass = 0, fail = 0;
@@ -396,6 +396,27 @@ const applied = ({ text, edit: e }) => {
     check("stepFind with no matches opens the bar and selects nothing",
       t.view.findOpen && t.picked.length === 0);
   }
+}
+
+// ── nextSame / position (spec 0053) ─────────────────────────────────────────────────────
+{
+  const n = (text, sel) => {
+    const r = nextSame(text, sel);
+    return r ? `${r.select.start}-${r.select.end}` : "null";
+  };
+  check("a collapsed caret selects the word under it", n("alpha beta", { start: 2, end: 2 }) === "0-5");
+  check("a collapsed caret with no word answers null", n("   ", { start: 1, end: 1 }) === "null");
+  check("a selection moves to the next occurrence", n("alpha beta alpha", { start: 0, end: 5 }) === "11-16");
+  check("from the last occurrence it wraps to the first", n("alpha beta alpha", { start: 11, end: 16 }) === "0-5");
+  check("a needle that appears once answers null", n("alpha beta", { start: 0, end: 5 }) === "null");
+}
+{
+  const p = (text, at) => { const r = position(text, at); return `${r.line}:${r.column}`; };
+  check("offset 0 is 1:1", p("abc", 0) === "1:1");
+  check("a middle column is counted from the line start", p("abc\ndef", 5) === "2:2");
+  check("the first character of a line is column 1", p("abc\ndef", 4) === "2:1");
+  check("an offset past the end clamps to the last column", p("ab", 99) === "1:3");
+  check("a CRLF text counts the line after the newline", p("a\r\nb", 3) === "2:1");
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

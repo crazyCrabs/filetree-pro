@@ -251,7 +251,10 @@ const DRAFT_KEEP = 40;
 // The copy's name carries the file's mtime, so a re-read after the file changes gets a
 // different path and the loader cannot serve a stale texture. There is no other way to
 // invalidate one.
-const IMAGE_EXT = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif"];
+// `svg` is here because the host decodes it (spec 0053, measured on a real panel: a 120x80 SVG
+// drew as a picture, not a wall of markup). It is text on disk and that does not matter — the
+// image path stages a copy and never reads it as text.
+const IMAGE_EXT = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "svg"];
 // `file-editor`'s ceiling, and a sane one: a 50 MB PNG is a texture the GPU will refuse
 // anyway, and the copy is a whole extra file on disk.
 const IMAGE_MAX = 50 * 1024 * 1024;
@@ -391,6 +394,32 @@ function wordAt(text, at) {
   while (start > 0 && WORD_CHAR.test(text[start - 1])) start--;
   while (end < text.length && WORD_CHAR.test(text[end])) end++;
   return end > start ? { start, end } : null;
+}
+
+// The next place the selection's text appears, wrapping at the end — `Ctrl+D` (spec 0053).
+// A collapsed caret selects the word under it, which is what makes the chord usable without
+// selecting first. `null` when there is nowhere to go, so the chord does nothing rather than
+// re-selecting what is already selected.
+function nextSame(text, sel) {
+  if (sel.start === sel.end) {
+    const word = wordAt(text, sel.start);
+    return word ? { select: word } : null;
+  }
+  const needle = text.slice(sel.start, sel.end);
+  let at = text.indexOf(needle, sel.end);
+  if (at < 0) at = text.indexOf(needle);
+  return at < 0 || at === sel.start ? null : { select: { start: at, end: at + needle.length } };
+}
+
+// Where an offset is, as 1-based line and column (spec 0053's `12:5` in the change line). The
+// host exposes no line/column, so it is counted from the text. `at` is clamped: a selection can
+// name an offset past the end after a truncating read, and `1:100` for a two-character file is
+// a lie a person would notice.
+function position(text, at) {
+  const end = Math.max(0, Math.min(text.length, at));
+  let line = 1, from = 0;
+  for (let i = text.indexOf("\n"); i >= 0 && i < end; i = text.indexOf("\n", i + 1)) { line++; from = i + 1; }
+  return { line, column: end - from + 1 };
 }
 
 // Puts `mark` on both sides of the selection, or takes it off when it is there already —
@@ -2111,6 +2140,7 @@ export default class FileTree extends View {
         else if (c === "prev-change") this.stepMark(-1, cx);
         else if (c === "find-next") this.stepFind(1, cx);
         else if (c === "find-prev") this.stepFind(-1, cx);
+        else if (c === "next-same") this.selectNextSame(cx);
         cx.notify();
       }
     });
@@ -5539,6 +5569,15 @@ export default class FileTree extends View {
     const minus = ready ? marks.reduce((n, m) => n + m.gone, 0) : 0;
     const count = ready ? marks.length : 0;
     const can = count > 0;
+    // `12:5`, from the selection's end (spec 0053). Recomputed here rather than cached: it is
+    // one pass over the text and `render` already does more than that. The host reports no
+    // selection-change event, so this is right while typing and one move stale after a bare
+    // arrow key.
+    let where = null;
+    try {
+      const at = d.code.selected_range().end, p = position(d.code.value(), at);
+      where = `${p.line}:${p.column}`;
+    } catch { where = null; }
     const arrow = (id, label, by) => div().id(id).w(CHANGE_ARROW).h_full().flex_none().flex().items_center().justify_center()
       .rounded(R).text_size(12).text_color(can ? t.foreground : t.dim)
       .when(can, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover))
@@ -5560,6 +5599,7 @@ export default class FileTree extends View {
         .when(ready && minus > 0, (el) => el.text_color(t.ansi1).child(`−${minus}`)))
       .child(div().flex_1().min_w(0).truncate().child(
         !ready ? "" : count === 0 ? "No changes" : `${count} ${count === 1 ? "change" : "changes"}`))
+      .when(Boolean(where), (el) => el.child(div().flex_none().text_color(t.dim).child(where)))
       .child(arrow("ft-change-prev", "‹", -1))
       .child(arrow("ft-change-next", "›", 1));
   }
@@ -5702,6 +5742,22 @@ export default class FileTree extends View {
     if (!m || !this.code) return;
     this.code.set_selected_range({ start: m.start, end: m.end });
     if (notify) cx.notify();
+  }
+
+  // `Ctrl+D` (spec 0053): select the next place the current selection appears. One selection,
+  // not several — `EditorState` has no API for adding a cursor, and the chords that would drive
+  // multi-cursor are modified arrows, which 0044 measured as never arriving.
+  selectNextSame(cx) {
+    const d = this.doc();
+    if (!d?.code) return;
+    const text = d.code.value();
+    const sel = d.code.selected_range();
+    const next = nextSame(text, sel);
+    if (!next) return;
+    d.code.set_selected_range(next.select);
+    // No `focus()`: same rule as the arrows. The selection is what shows it, and taking the
+    // keyboard would stop the next `Ctrl+W` from closing the tab.
+    cx.notify();
   }
 
   step(dir, cx) {
