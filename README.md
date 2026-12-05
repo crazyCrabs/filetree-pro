@@ -400,7 +400,9 @@ marked files stay marked on the side they moved to — so marking three files, s
 and committing commits all three.
 
 **Commit** commits what is staged; with nothing staged it stages everything, the way
-the stock Changes panel does. The message box is one line — a commit subject. A body
+the stock Changes panel does. The button says how many files that is — `Commit 3 files` —
+and after a commit, with nothing typed and a branch ahead of its upstream, it becomes
+`Push ↑1` and pushes instead. The message box is one line — a commit subject. A body
 belongs in `git commit -v` or the terminal.
 
 **It refuses while git is mid-operation.** A merge, rebase, cherry-pick or revert in
@@ -415,12 +417,19 @@ which message you meant, so it hands the decision back rather than guessing.
 when the list was empty, which is exactly when nothing had failed yet. It stays until the
 next write: a refresh does not wipe it, so a failure is still there when you look back.
 
-**Fetch, Pull, Push** are commands (`filetree-pro.fetch` / `.pull` / `.push`, bindable in
-`keys.json`), not buttons yet. Fetch prunes deleted remote branches and skips tags; Pull is
-`--ff-only` and **never merges** — a diverged branch is refused with "the panel does not
-merge", because a merge needs conflict resolution the panel does not have; Push sets the
-upstream on a branch that has none, and only then. A repository with no remote says
-`No remote configured` rather than pretending it fetched something.
+**Fetch, Pull, Push** are the branch row's own numbers, made clickable: `↑2` pushes, `↓1`
+pulls, `⟳` fetches. The digits were already there, so the buttons cost no width. Fetch is a
+separate glyph because `↓` disappears when there is nothing to pull — and finding out whether
+there is something is exactly what a fetch is for. It is hidden below 280px, where the row
+has no room left.
+
+The `↓n` tooltip says what the click will do, and when both sides moved it says the branches
+have diverged and the panel does not merge — before the click, not after. The button stays
+clickable: you may want to see git say it.
+
+Fetch prunes deleted remote branches and skips tags; Pull is `--ff-only` and **never
+merges**; Push sets the upstream on a branch that has none, and only then. A repository with
+no remote says `No remote configured` rather than pretending it fetched something.
 
 All three run with `-c credential.interactive=false`, which is the difference between a
 second and a hang: a 401 with Git Credential Manager configured opens a GUI login window

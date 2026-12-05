@@ -1900,6 +1900,71 @@ function netTaken(other, root, on, now) {
   return Number.isFinite(at) && now - at < NET_LOCK_FOR;
 }
 
+// ── the numbers as buttons (spec 0079) ────────────────────────────────────────────────
+// Three labels, each a pure function of data the panel already has. Nothing here reads git:
+// `↑n`/`↓n` come from `parseBranch`, the file count from the rows this frame already built.
+
+// How many files a commit would take, and which side that count is about.
+//
+// `staged` and `worktree` are counts of **distinct paths**, not of rows: an `MM` file has a row
+// in each section, and counting rows would report one file as two. The caller counts from the
+// rows it drew, so the deduplication belongs there — but the rule is stated here so a test can
+// hold it.
+//
+// The index wins when it has anything: `git commit` commits the index, and `git add -A` only
+// runs when the index is empty. So the number the button shows is the number that will land.
+function commitCount(staged, worktree) {
+  const s = Number(staged ?? 0), w = Number(worktree ?? 0);
+  return s > 0 ? s : w;
+}
+
+// What the commit button says. `busy` is `chg.busy`, so any network command in flight disables
+// it too — the same rule the button already had, now covering three more states.
+function commitLabel({ staged = 0, worktree = 0, busy = null } = {}) {
+  if (busy === "commit") return "Committing…";
+  const n = commitCount(staged, worktree);
+  if (!n) return "Commit";
+  return n === 1 ? "Commit 1 file" : `Commit ${n} files`;
+}
+
+// Whether the button should offer a push instead of a commit.
+//
+// Four conditions, and each is a real state rather than a preference: a command in flight must
+// not be joined by a second one; a typed message means the person is mid-commit; `ahead > 0`
+// is the only thing a push would do; and without an upstream there is no branch to push *to*
+// (spec 0078 adds `--set-upstream` when the button is pressed, but the offer only appears once
+// a branch is tracked, because otherwise "Push" on a brand-new local branch is a guess).
+function pushOffer({ busy = null, msg = "", ahead = 0, upstream = "" } = {}) {
+  return !busy && !String(msg ?? "").trim() && Number(ahead ?? 0) > 0 && Boolean(upstream);
+}
+
+// The `↓n` tooltip. It says what the click will do, and — when the branches have diverged —
+// what it will refuse to do.
+//
+// `--ff-only` cannot succeed when both sides moved, so a click there ends in git's
+// `Diverging branches can't be fast-forwarded`. Saying that **before** the click is the whole
+// point of a tooltip; the button stays clickable because the person may want to see git say it.
+function pullTip(ahead = 0, behind = 0) {
+  const a = Number(ahead ?? 0), b = Number(behind ?? 0);
+  if (!b) return "";
+  const many = `${b} ${b === 1 ? "commit" : "commits"}`;
+  return a > 0
+    ? `Pull ${many} · the branches have diverged, and the panel does not merge`
+    : `Pull ${many}`;
+}
+
+// The `↑n` tooltip. A push with no upstream is the one case that changes configuration, so it
+// says so rather than surprising anyone later.
+function pushTip(ahead = 0, upstream = "") {
+  const a = Number(ahead ?? 0);
+  if (!a) return "";
+  const many = `${a} ${a === 1 ? "commit" : "commits"}`;
+  return upstream ? `Push ${many}` : `Push ${many} · this sets the upstream`;
+}
+
+// The `⟳` tooltip. Fetch has no count of its own — that is why it needs a button at all.
+function fetchTip() { return "Fetch from the remote"; }
+
 // Which two blobs a conflicted file's diff should compare (spec 0077).
 //
 // `git diff -- <path>` on an unmerged file answers a **combined** diff: a `@@@ -1,1 -1,1 +1,5 @@@`
@@ -6457,7 +6522,7 @@ export default class FileTree extends View {
   }
 
   // Branch, totals, a bar of modified / new / deleted, and its legend.
-  summary(t) {
+  summary(t, R) {
     const g = this.git, b = g.branch, tone = tones(t);
     if (!g.top) return h_flex().h(28).flex_none().px(10).gap(6).items_center().text_size(11.5).text_color(t.dim).border_b(1).border_color(t.border)
       .child(div().truncate().child(this.root ? "± no git repo · git status starts after git init" : ""));
@@ -6468,12 +6533,29 @@ export default class FileTree extends View {
     const c = statusTally(g), total = c[0] + c[1] + c[2];
     const parts = [[c[1], tone.yellow, "modified"], [c[0], tone.green, "new"], [c[2], tone.red, "deleted"]].filter(([n]) => n > 0);
     const room = Math.max(40, this.width - 20 - 2 * (parts.length - 1));
+    // The three network entry points (spec 0079). `↑n` and `↓n` **are** the buttons: the number
+    // is already there, the click is the same idea one step further, and it costs no width. The
+    // panel can be 320px wide and the toolbar above already carries five controls.
+    const busy = this.chg.busy;
+    // `h(18)` and `px(3)` rather than a bare `px(2)`: at 12px the glyphs are ~14px wide, and a
+    // hit target smaller than the thing it points at is a target people miss. The row is 28px
+    // tall and the text is 12, so 18 leaves the digits their line height without growing the row.
+    const net = (kind, label, tip) => h_flex().id(`ft-net-${kind}`).flex_none().h(18).px(3).rounded(R).items_center().justify_center().cursor_pointer()
+      .text_color(busy ? t.dim : tone.teal).when(!busy, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .tooltip(tip).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { if (!busy) { this.net(kind, cx); cx.notify(); } })
+      .child(label);
     return v_flex().flex_none().px(10).pt(9).pb(8).gap(6).border_b(1).border_color(t.border)
       .child(h_flex().gap(6).items_center().text_size(12)
         .child(svg(ICON("git-branch")).size(12).flex_none().text_color(lit ?? t.foreground))
         .child(div().min_w(0).truncate().font_medium().text_color(lit ?? t.foreground).when(Boolean(lit), (el) => el.loop("opacity", { from: 0.4, to: 1, period: 900 })).child(b?.head ?? "…"))
-        .when(Boolean(b?.ahead), (el) => el.child(div().flex_none().text_color(tone.teal).child(`↑${b.ahead}`)))
-        .when(Boolean(b?.behind), (el) => el.child(div().flex_none().text_color(tone.blue).child(`↓${b.behind}`)))
+        .when(Boolean(b?.ahead), (el) => el.child(net("push", `↑${b.ahead}`, pushTip(b.ahead, b.upstream))))
+        .when(Boolean(b?.behind), (el) => el.child(net("pull", `↓${b.behind}`, pullTip(b.ahead, b.behind))))
+        // Fetch has no number to hang off, so it gets a glyph — and it is the only way to find
+        // out there is something to pull when `behind` is 0. Hidden on a narrow panel: below
+        // 280px the row has no room left, and a control that cannot be hit is worse than none.
+        .when(this.width >= 280, (el) => el.child(net("fetch", "⟳", fetchTip())
+          .when(Boolean(busy), (d) => d.loop("opacity", { from: 0.35, to: 1, period: 900 }))))
         .child(div().flex_1())
         .when(Boolean(totals[0]), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.ansi2).child(`+${totals[0]}`)))
         .when(Boolean(totals[1]), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.ansi1).child(`−${totals[1]}`))))
@@ -8383,7 +8465,7 @@ export default class FileTree extends View {
       // The branch row is the Changes view's context: which branch, how far from its
       // upstream, and what the working tree totals. The tree already colours its rows
       // and its job is opening files, so there it was only eating 60px.
-      .when(chg, (el) => el.child(this.summary(t)))
+      .when(chg, (el) => el.child(this.summary(t, R)))
       // One box: the field and its tools share a background and a border, so the row is
       // one object. The tools used to sit beside the box and took the width the field
       // needed — on a 372px panel that made the typed-into control the narrowest thing on
@@ -8717,8 +8799,23 @@ export default class FileTree extends View {
     // hides it — the history is always loaded now, so `chg.log` is not a mode and
     // hiding on it would hide the box from every visit to this view.
     if (this.chg.commit) return null;
-    const d = this.chg, busy = d.busy === "commit";
-    const ok = Boolean(d.msg.trim()) && !d.busy;
+    const d = this.chg, b = this.git.branch;
+    // Counted from the rows **this frame already built** (spec 0079): no extra `git status`.
+    // Distinct paths, because an `MM` file has a row in each section and would otherwise count
+    // as two. The index side wins when it has anything, which is the rule `git commit` follows.
+    let staged = 0, worktree = 0;
+    const seen = new Set(), seenW = new Set();
+    for (const r of this.rows()) {
+      if (!r.section || r.commitFile) continue;
+      if (r.section === "staged") { if (!seen.has(r.rel)) { seen.add(r.rel); staged++; } }
+      else if (!seenW.has(r.rel)) { seenW.add(r.rel); worktree++; }
+    }
+    const offer = pushOffer({ busy: d.busy, msg: d.msg, ahead: b?.ahead, upstream: b?.upstream });
+    const label = offer ? `Push ↑${b.ahead}` : commitLabel({ staged, worktree, busy: d.busy });
+    // A push offer needs no message; a commit needs one. The same box serves both, so the
+    // button's enabled state depends on which of the two it is offering.
+    const ok = offer ? !d.busy : Boolean(d.msg.trim()) && !d.busy;
+    const act = (cx) => { if (!ok) return; if (offer) this.net("push", cx); else this.commit(cx); };
     return h_flex().flex_none().p(6).gap(6).items_center().border_t(1).border_color(t.border)
       .child(h_flex().flex_1().min_w(0).h(26).px(8).items_center().rounded(R).bg(t.canvas ?? t.background).border_1()
         .border_color(this.commitTyping ? t.accent : t.input ?? t.border).cursor_text()
@@ -8726,6 +8823,7 @@ export default class FileTree extends View {
         .child(Input.new(this.commitInput).flex_1().h_full().text_size(12).text_color(t.foreground)))
       .child(h_flex().id("ft-commit").h(26).px(10).flex_none().items_center().rounded(R).text_size(12)
         .bg(ok ? t.solid ?? t.accent : t.raised).text_color(ok ? t.solid_foreground ?? t.background : t.dim)
-        .when(ok, (el) => el.cursor_pointer()).on_click((_e, cx) => { if (ok) this.commit(cx); }).child(busy ? "Committing…" : "Commit"));
+        .tooltip(offer ? pushTip(b?.ahead, b?.upstream) : "")
+        .when(ok, (el) => el.cursor_pointer()).on_click((_e, cx) => { act(cx); cx.notify(); }).child(label));
   }
 }

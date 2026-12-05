@@ -1241,3 +1241,14 @@ its own `config.json`. No network.
   dirty worktree are the tab-indented lines under the `error:` line.
 - **A rejected push has a useless `error:` line.** `error: failed to push some refs to
   '…'` names the remote; the story is the line above, `! [rejected] … (fetch first)`.
+- **`node --check` does not catch a missing parameter.** Using `R` inside `summary(t)` (it is
+  `commitBar`'s argument) passed `node --check` and failed in the host with
+  `R is not defined`. The host's parser is the real one; only a reload shows this class of bug.
+- **Synthetic clicks do not reach this app.** `SetCursorPos` plus `SendInput` puts the pointer
+  on a button (the cursor position is confirmed) and nothing fires — not even the
+  `Files`/`Changes` tabs. Same family as the `keybd_event` note above. Verify a button's
+  command through `herdr-app do <mod>.<cmd>` and check the `on_click` binding by reading it.
+- **A screenshot is not 1:1 with the window.** `herdr-app shot` answers 2378×1489 for a
+  1600×1000 window (client 1585×992), so PNG → screen is
+  `png * 1585/2378 + 67, png * 992/1489 + 40` — not a fixed offset. Every earlier note that
+  said "PNG + (101, 60)" assumed a 2400×1500 window.

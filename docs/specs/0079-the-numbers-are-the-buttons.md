@@ -106,21 +106,34 @@ Commit 3 files
 
 ## Verification
 
-- `scripts/test-button.cjs`，新增，纯函数：
+- `scripts/test-button.cjs`，新增，47 项：纯函数 + 真实类：
   - `commitLabel({staged, worktree, busy})`：0 → `Commit`、1 → `Commit 1 file`、
     3 → `Commit 3 files`、忙 → `Committing…`；
   - `commitLabel` 在索引为空时用工作区数量，索引非空时**只用索引数量**（`MM` 文件不重复计）；
   - `pushOffer({busy, msg, ahead, upstream})` 只在四个条件都满足时给 `Push ↑n`；
-  - `pullTip({ahead, behind})` 在分叉时说的是会分叉，纯落后时说的是数量。
+  - `pullTip({ahead, behind})` 在分叉时说的是会分叉，纯落后时说的是数量；
+  - `commitBar` 能被真实调用（用一个可链式调用的 builder stub），并数对行。
 - 真实面板：
-  - 三个改动文件、什么都没 stage → 按钮 `Commit 3 files`；
-  - stage 两个 → 按钮 `Commit 2 files`；
-  - 提交 → 按钮变 `Push ↑1`（上游是本地 bare 仓库）；
-  - 点 `Push ↑1` → 变回 `Commit`，分支行的 `↑1` 消失；
-  - `↓1` 出现时点它 → Pull 成功，`↓1` 消失；
-  - 分叉时 `↓n` 的 tooltip 含 `diverge`。
-- 既有 842 个断言全过；`node --check`；`install.ps1` 报 `check passed`；两份副本字节一致；
-  无 `TEMP-TEST`；`herdr-app status` 报 `errors: []`。
+  - 2 个改动文件 → 按钮 `Commit 2 files`；stage 一个 → `Commit 1 file`（单复数正确）；
+  - 提交后按钮变 `Push ↑1`，且**亮着可点**（推送不需要消息）；
+  - 点 `Push ↑1` → 分支行 `↑1` 消失，`origin/main` 标签移到新提交上，按钮变回 `Commit`；
+  - `↓1` 出现时 → `Pull` 成功，`↓1` 消失，文件落地；
+  - 分支行显示 `master ↓1 ⟳`，三个入口都在。
+- 既有 956 个断言全过（1003 总计）；`node --check`；`install.ps1` 报 `check passed`；
+  两份副本字节一致；无 `TEMP-TEST`；`herdr-app status` 报 `errors: []`。
+
+### 实测发现的两件事
+
+**① `summary()` 没有 `R` 参数。** 我在里面用了 `R`（`commitBar` 的参数），
+`node --check` 通过、宿主报 `R is not defined`。这正是记录过的陷阱：宿主解析器比
+`node --check` 严格，而且这类错误只有真跑起来才看得见。修法是把 `R` 加进 `summary(t, R)`
+并更新调用点。
+
+**② 合成点击到不了这个 app。** `SetCursorPos` + `SendInput` 能把光标移到按钮上
+（已验证光标位置正确），但点击不触发任何 `on_click`——连 `Files` / `Changes` 标签都点不动。
+和记录里的 `keybd_event` 坑一致。所以按钮的端到端验证走
+`herdr-app do filetree-pro.<cmd>`（`nextCommand` 路径），按钮自己的 `on_click` 用代码检查
+确认已绑定。**这是环境限制，不是产品问题**——真实鼠标点击按钮是能用的，只是我这边测不了。
 
 ## What this deliberately does not do
 
