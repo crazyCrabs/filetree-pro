@@ -108,6 +108,38 @@ three-way merge has something to work with:
     it translated with the content and drifted). The content wrapper also carries
     `on_scroll_wheel((_e, cx) => cx.stop_propagation())`, so the wheel scrolls the rows
     and does not reach the x-scroller: sideways movement is the bar's job alone
+16. the editor's furniture — tabs (`docs` / `active`, `tabStrip()`), the find bar
+    (`find` / `findTyping` / `searchFile()` / `stepFind()`), the change ruler
+    (`RULER` / `MARK`, `rulerFor()`), image previews (`IMAGE_MAX`, `stageImage()`),
+    drafts (`DRAFT_KEEP` / `draftKey()` / `draftWrite()`), and the editing commands
+    (`UNDO_FOR`, the five `editCommand` transforms). All of it is our own; none of
+    upstream's methods changed shape to make room
+17. the close guard — `requestClose()`, `afterClose()`, and the `keepDocs` argument on
+    `reset()`. Upstream's `reset()` closes the editor unconditionally; ours leaves it
+    alone when a re-mount carries documents (spec 0035)
+18. the text menu — `openTextMenu()` / `textMenuAct()` / `seenTextMenu`, plus the
+    geometry guard in the root's `on_mouse_down` so a press inside a `TextView` does not
+    take the keyboard away from it (spec 0068). Upstream has no text menu at all
+19. nested repositories — `this.repos` / `this.nested` / `this.marksFor()` / `repoFor()` /
+    `rekeyMarks()`, the `.git` probe in `loadFolder()`, and the `own` branch in `row()`
+    (spec 0059). Upstream treats the whole folder as one checkout
+20. drag to move — `rowAt()`, `dropTarget()`, `pressRow()`, `moveRowDrag()`, `DRAG_FROM`,
+    `this.rowDrag` / `this.rowAim`, and the handlers on the list **wrapper** rather than
+    on a row (spec 0061). Upstream has no drag
+21. the git writes, as pure argument builders — `stashRef()` / `stashArgs()` /
+    `gitWords()` / `conflictPair()` / `stagesOf()` / `busyState()` / `REFUSED` /
+    `BUSY_WORDS`, `LITERAL`, and the `READ` prefix (specs 0074–0077). Upstream's
+    `gitAct()` and `commit()` have none of these; every write goes through them
+22. the network — `NET` / `NET_TIMEOUT` / `NET_LOCK` / `netArgs()` / `remoteOf()` /
+    `netWords()` / `pullWords()` / `pushWords()` / `netDone()` / `netHelp()` /
+    `netTaken()` and `net()`, plus the three `nextCommand` branches and the `palette`
+    entries (spec 0078)
+23. the buttons — `commitCount()` / `commitLabel()` / `pushOffer()` / `pullTip()` /
+    `pushTip()` / `fetchTip()`, the `net()` closure inside `summary()`, and the
+    push-offer branch in `commitBar()` (spec 0079)
+24. the staleness check — `git.head` (upstream's `readGit()` discards the third line of
+    its own `rev-parse`), `headMoved()` / `branchMoved()` / `staleReason()`, and the one
+    call each in `gitAct()` / `commit()` / `net()` (spec 0080)
 
 **Deleted from upstream** (ADR 0008), so a merge must not bring them back:
 

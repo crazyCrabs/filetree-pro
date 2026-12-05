@@ -245,6 +245,25 @@ const wire = () => {
     check("it says the list was read with no commit", /\(no commit\)/.test(said), said);
   }
 
+  console.log("── a fetch is not refused for being on another branch (spec 0080) ──");
+  {
+    // Measured: `git fetch --prune --no-tags origin` exits 0 on a branch with no upstream, and
+    // it names only a remote — so a branch switch cannot make it do the wrong thing. Comparing
+    // the branch there would refuse the one network command that cannot go wrong.
+    const a = repo("fetchbranch");
+    fs.writeFileSync(path.join(a, "f.txt"), "one\n");
+    must(a, ["add", "-A"]);
+    must(a, ["commit", "-qm", "first"]);
+    const base = branchOf(a);
+    const seen = readHead(a);
+    must(a, ["checkout", "-q", "-b", "side"]);
+    wire();
+    const v = view(a, seen.head, base);
+    // `net` passes `kind !== "fetch"`, which is what these two lines model.
+    check("fetch does not ask about the branch", (await v.staleReason(v.ctx, false)) === "", await v.staleReason(v.ctx, false));
+    check("pull and push do", (await v.staleReason(v.ctx, true)) !== "", await v.staleReason(v.ctx, true));
+  }
+
   console.log("── a detached HEAD is reported as a branch move, not a crash ──");
   {
     const a = repo("detached");

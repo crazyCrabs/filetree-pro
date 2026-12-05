@@ -278,6 +278,11 @@ const DRAFT_MAX = 256 * 1024;
 // draft a person cared about after a week away, which is exactly the wrong one.
 const DRAFT_KEEP = 40;
 
+// How many files can be open at once (spec 0028). Past it the least recently used unpinned tab
+// is evicted, through the close guard when it is dirty. Named like every other ceiling here so
+// the README's number and the code's cannot drift apart unnoticed.
+const TAB_KEEP = 20;
+
 // ── images ────────────────────────────────────────────────────────────────────────────
 // `image(path)` resolves against the **application root**, not the filesystem, so a PNG in
 // the user's project is copied under `data/preview/` first. The copy's name carries the
@@ -4108,11 +4113,11 @@ export default class FileTree extends View {
         if (netTaken(other, ctx.root, ctx.on, Date.now())) throw new Error(`${kind === "fetch" ? "Fetch" : kind === "pull" ? "Pull" : "Push"} already running in another panel`);
         setShared(NET_LOCK, { root: ctx.root, on: ctx.on ?? null, at: Date.now() });
         claimed = true;
-        // The branch this list was read on has to still be the checked-out one (spec 0080).
-        // `b.head` is the branch name the arguments are built from, and a `git checkout` in a
-        // terminal since the last read would make a push go to a branch nobody was looking at.
-        // Checked before the remote question, because that one is a process too.
-        const stale = await this.staleReason(ctx, true);
+        // The branch this list was read on has to still be the checked-out one (spec 0080) —
+        // except for a fetch, which only names a remote and is safe from any branch (measured:
+        // `git fetch --prune --no-tags origin` exits 0 on a branch with no upstream). Comparing
+        // the branch there would refuse the one command that cannot go wrong.
+        const stale = await this.staleReason(ctx, kind !== "fetch");
         if (stale) throw new Error(stale);
         const remotes = await exec("git", [...READ, "remote"], { cwd: ctx.root, on: ctx.on });
         if (!this.current(ctx)) return;
@@ -4747,7 +4752,7 @@ export default class FileTree extends View {
     // Past the cap the least recently used unpinned tab goes, through the guard if dirty —
     // the limit is stated in the README, because a silent eviction would be a surprise
     // (spec 0028). `docs` is in strip order, so the front is the least recently opened.
-    while (this.docs.length > 20) {
+    while (this.docs.length > TAB_KEEP) {
       const victim = this.docs.find((d) => !d.pinned && d.id !== id);
       if (!victim) break;
       this.closeDoc(victim, false);
