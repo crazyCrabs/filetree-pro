@@ -377,7 +377,9 @@ The status letter sits on the **right**, beside `+A −D`. Its colour says which
 index the row is on: green staged, yellow not, red a delete or a conflict. A file that is
 both staged and changed (`MM`) appears twice, because the two halves are different diffs —
 the staged row has a **green dot** before its name. Picking a row shows its diff below: a
-hunk header, line numbers, `−` lines red, `+` lines green.
+hunk header, line numbers, `−` lines red, `+` lines green. A panel at least 560px wide
+draws the diff as two columns; each column scrolls sideways on its own, with the same
+scrollbar the rest of the app uses, while the pair scrolls up and down as one.
 
 A **conflicted** file shows our side against theirs, not git's combined diff: the two blobs
 are compared directly (`ours :2: ← → theirs :3:` above the hunk), so the line numbers are

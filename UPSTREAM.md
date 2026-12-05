@@ -67,8 +67,10 @@ three-way merge has something to work with:
     `gwOf()` / `laneColor()`, `parentsOf()`, and `laneGraph()`; `readLog()` asks for
     `%p` and stores `chg.graph`. `buildGraph()` frees every other lane still waiting
     for the commit it just drew (two branches converging on one parent leave that
-    parent in two slots, and `at()` only finds the first), and `laneGraph()` steps a
-    merge curve 24 times with a 1.2px overlap instead of 10 with 0.6px. `LANE_W` 12 → 16,
+    parent in two slots, and `at()` only finds the first), and `laneGraph()` draws a
+    merge curve as a **union of 2px discs** sampled by `curvePoints()` one per
+    `CURVE_STEP` (spec 0082) instead of as a stack of vertical boxes — a stack is a
+    staircase however many steps it has. `LANE_W` 12 → 16,
     `NODE_R` 3.4 → 4, a new `LINE_W` / `HALO_W`, `LANE_TONES` is Git Graph's twelve hex
     values instead of six theme keys, `laneX()` leads in a whole lane, `laneGraph()`
     takes `here` and rings HEAD rather than a merge, and every segment is painted twice
@@ -102,12 +104,19 @@ three-way merge has something to work with:
     narrowing the reload to the folders the watch named, and `relTo()` stripping the
     `\\?\` long-path prefix; `stamp()` and `MONTHS` are deleted and the date column
     with them
-15. the diff's two bars — `BAR`, and in `diffPanel()` the `ft-diff-x` scroller is closed
-    **before** `Scrollbar.vertical("ft-diff")` / `Scrollbar.horizontal("ft-diff-x")`, so
-    both are siblings of the scroller rather than children of its content (a bar inside
-    it translated with the content and drifted). The content wrapper also carries
+15. the diff's scrollers and bars — `BAR` / `splitPaneW()` (spec 0081), and in
+    `diffPanel()` the `ft-diff-x` scroller is closed **before**
+    `Scrollbar.vertical("ft-diff")` / `Scrollbar.horizontal("ft-diff-x")`, so both are
+    siblings of the scroller rather than children of its content (a bar inside it
+    translated with the content and drifted). The content wrapper also carries
     `on_scroll_wheel((_e, cx) => cx.stop_propagation())`, so the wheel scrolls the rows
-    and does not reach the x-scroller: sideways movement is the bar's job alone
+    and does not reach the x-scroller: sideways movement is the bar's job alone. The
+    wide view is two real scrollers, one per column (`ft-diff-l` / `ft-diff-r`), each
+    with its own `Scrollbar.horizontal`; the two `v_virtual_list`s share `this.diffScroll`
+    so the pair scrolls vertically as one, `splitSideRow()` draws one column's row, and
+    `resetDiffScroll()` puts all four handles back at the start on a new file
+    (`this.diffX` / `this.diffLX` / `this.diffRX`). `splitRow()` / `paneBars()` /
+    `paneX` / `paneDrag` are deleted
 16. the editor's furniture — tabs (`docs` / `active`, `tabStrip()`), the find bar
     (`find` / `findTyping` / `searchFile()` / `stepFind()`), the change ruler
     (`RULER` / `MARK`, `rulerFor()`), image previews (`IMAGE_MAX`, `stageImage()`),

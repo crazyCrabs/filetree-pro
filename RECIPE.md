@@ -383,14 +383,20 @@ keeps the lane's colour, since `laneColor()` cycles by index.
 renderer**. That renderer is called twice per frame — once to measure a representative
 row, once to place the visible ones — and a rejected `paint_path` drops every row with no
 error at all: the list just stays blank while `rows.length` is correct. The graph is
-therefore drawn with plain boxes: a 1.5 px `div` per vertical, and a merge's curve as 24
-short segments whose x follows `t²(3-2t)` (the ease-in-out that keeps the join with the
-straight parts flat). The step count and the overlap matter: at 10 steps with a 0.6px
-overlap the boxes were separated by anti-aliasing and the diagonal read as a **dotted
-staircase** on a rendered panel. 24 steps over a 13px fall is one box every 0.54px, and
-each is 1.2px taller than its step so consecutive boxes overlap. Re-tried `paint_path`
+therefore drawn with plain boxes: a 2px `div` per straight run, and a merge's curve as a
+union of discs whose centre follows `t²(3-2t)` (see the next note). Re-tried `paint_path`
 here in 0.1.18 and it still blanks the whole list — the note above is current, not
 historical.
+
+- **A stack of columns is a staircase, however many steps it has.** 24 steps over a 13px
+  fall fixed the *breaks* between segments but not the shape: each box is 2px wide and
+  the union's outline steps by up to a pixel per box, which at 3x reads as jagged blocks.
+  What reads as a stroke is a **union of 2px discs** sampled along the path: `rounded()`
+  is antialiased (the nodes prove it), and the envelope between samples dips `s²/(8r)` —
+  0.03px at 0.5px spacing with a 1px radius, below a device pixel. `curvePoints()` samples
+  by path length, so a three-lane merge gets three times the samples instead of a
+  stretched one. A repaint costs ~40–110 discs per curve and the 437-commit History still
+  scrolls without a blank row.
 
 **Gotcha.** A lane graph is the one place the row's height matters to more than layout:
 `logRow` must be `h(ROW)` with an `h(ROW)` graph column, not `h_full()`. A `h_full()`
@@ -778,6 +784,25 @@ its own `config.json`. No network.
   Put `on_scroll_wheel((_e, cx) => cx.stop_propagation())` on the content wrapper: it
   stops the event at that element, above the list (which has already scrolled) and below
   the x-scroller.
+- **Two `v_virtual_list`s can share one `VirtualListScrollHandle`.** Measured: two lists
+  side by side, both `track_scroll(this.diffScroll)`, a wheel over either pane moved both
+  to the same row (27 → 38 → 52 → 55). That is what makes a split view with a **real**
+  scroller and a **real** `Scrollbar` per pane possible: without a shared vertical
+  position the two columns drift apart and the whole idea is dead.
+- **A pane in an `h_flex` needs `h_full()`, and a list inside a scroller needs the sized
+  wrapper.** Missing either, both lists drew **nothing**: no error, `errors: []`, an empty
+  body below a correct header. Same silent-blank family as `paint_path`. The shapes that
+  work: `div().flex_1().min_w(0).h_full().relative()` → `div().id(..).size_full()
+  .overflow_x_scroll()` → `div().w(need).h_full()` → `v_virtual_list(..).size_full()`.
+- **A scroll position is filed by element id, and outlives the file that put it there.**
+  Opening a new diff brought the previous one's horizontal offset with it (measured ~90px),
+  because the scroller kept its id. `showDiff` already reset the vertical list; the
+  horizontal ones need the same, which is what `resetDiffScroll()` does with four handles.
+- **A hand-drawn bar is never the same as the host's.** Measured on one theme, same panel:
+  the host's horizontal thumb is 6px at rest and 8px on hover, no track at all, square
+  ends, `alpha(t.muted, 0.58)` → `0.90`, minimum 40px. The hand-drawn one was 8px on an
+  8px `raised` strip, `rounded(3)`, full `t.muted`, 24px minimum, no hover. If a real
+  scroller can be arranged, arrange it.
 - **`render` is not a place for quadratic work.** Anything O(n·m) there — a per-pair LCS,
   a nested scan — stalls the frame and the panel reports **"This view could not be
   re-rendered / interrupted"**, which looks like a crash but is a timeout. Compute it once
@@ -797,7 +822,7 @@ its own `config.json`. No network.
   `on_mouse_move` — here the panel root — so `position` is relative to a different frame.
   Mixing them makes a drag that does not move, or jumps. Record the press's `position` and
   the starting value, then drive the drag by the **delta**; a delta is the same in both
-  frames. This is what `diffDrag` already did, and what `paneDrag` now does.
+  frames. This is what `diffDrag` does — a delta is the same in both frames.
 - **`openOverlay()` props carry data, not functions.** A popup is a *second copy* of the
   mod: it has its own `props()`, its own `cx`, and no reference to the panel that opened
   it. Passing `act: () => this.gitAct(...)` in the props looks right and fails silently —
@@ -1261,7 +1286,9 @@ its own `config.json`. No network.
   are two calls — measured.
 - **`this.git` can be absent in a test's `view`.** Reading `this.git.head` unguarded throws
   there while production always has one; `this.git?.head` costs nothing and keeps the helper
-  testable on its own.
+  testable on its own. The same goes for anything `init()` creates and a method touches —
+  `resetDiffScroll()` needs `?.` on all four scroll handles, and `test-conflict.cjs` found
+  that by calling `showDiff` on a `view` built by hand.
 - **Commit before a verification that resets.** `git reset --hard` while checking a
   branch-switch case wiped the uncommitted `main.js` for spec 0080 — the edits had to be
   rewritten from scratch. Any verification step that can move HEAD gets a commit first.
