@@ -1644,7 +1644,7 @@ async function readSizes(root, dirs, on) {
 }
 
 // ── git ────────────────────────────────────────────────────────────────────────────────
-const emptyGit = () => ({ top: "", prefix: "", branch: null, status: new Map(), files: new Map(), ignored: new Set(), untracked: new Set(), diff: new Map(), counts: new Map(), xy: new Map() });
+const emptyGit = () => ({ top: "", prefix: "", head: "", branch: null, status: new Map(), files: new Map(), ignored: new Set(), untracked: new Set(), diff: new Map(), counts: new Map(), xy: new Map() });
 
 function parseBranch(record) {
   const body = record.replace(/^## /, "");
@@ -1964,6 +1964,36 @@ function pushTip(ahead = 0, upstream = "") {
 
 // The `⟳` tooltip. Fetch has no count of its own — that is why it needs a button at all.
 function fetchTip() { return "Fetch from the remote"; }
+
+// ── the list is a snapshot (spec 0080) ────────────────────────────────────────────────
+// Every write trusts that the rows on screen describe the repository *now*. Between two
+// 10-second reads that stops being true: a `git checkout` in a terminal, a `reset`, a rebase.
+// A stage then acts on a same-named file in a different history, and a commit lands on a branch
+// nobody was looking at.
+//
+// The answer is already in hand. `readGit` asks `rev-parse --show-toplevel --show-prefix
+// --verify -q HEAD` and its **third line is HEAD's sha** — it was only being used to decide
+// whether a commit exists. Keeping it costs nothing, and comparing it before a write costs one
+// `rev-parse` (spec 0080 measured that `--verify` cannot be combined with `--symbolic-full-name`,
+// so the branch name is a separate question).
+
+// "" is a real answer: a repository with no commit yet. It compares equal to itself, so
+// `git init` then `git add` is not blocked by a check that HEAD exists.
+function headMoved(oldSha, nowSha) {
+  if (String(oldSha ?? "") === String(nowSha ?? "")) return "";
+  const at = String(oldSha ?? "").slice(0, 7) || "(no commit)";
+  return `HEAD moved · the list was read at ${at} · refresh to see the new one`;
+}
+
+// A different branch is a different question from a different commit, and only `commit` and
+// `push` ask it: two branches can point at the same sha, and committing there puts the commit
+// on a branch the person was not looking at.
+function branchMoved(oldName, nowName) {
+  const was = String(oldName ?? ""), now = String(nowName ?? "");
+  // An unknown old name is not a move — a read that failed did not see a branch to compare.
+  if (!was || was === now) return "";
+  return `On a different branch · the list was read on ${was} · refresh to see this one`;
+}
 
 // Which two blobs a conflicted file's diff should compare (spec 0077).
 //
@@ -3322,6 +3352,9 @@ export default class FileTree extends View {
     if (top && top.stdout.trim()) {
       const [dir, prefix = "", head = ""] = top.stdout.split("\n");
       git.top = dir.trim(); git.prefix = prefix.trim();
+      // The third line is HEAD's sha (spec 0080). It was only used to decide whether a commit
+      // exists; keeping it is what lets a write ask "is this still the list you saw?".
+      git.head = head.trim();
       if (status?.code === 0) parseStatus(status.stdout, git);
       // `diff HEAD` has to wait for the answer above: on a repository with no commit it
       // fails with `fatal: bad revision 'HEAD'`, so it cannot go out with the other two.
@@ -3890,6 +3923,17 @@ export default class FileTree extends View {
     cx.spawn(async (cx) => {
       let failed = [];
       try {
+        // The list has to still be this repository's (spec 0080). A `git checkout` in a terminal
+        // between two 10-second reads makes `r.rel` a same-named file in another history, and
+        // staging it there is a change nobody asked for.
+        //
+        // Reported on its own rather than pushed into `failed`: a refused action is not one file
+        // of several that failed, and counting it there would make the "Staged n" toast wrong.
+        const stale = await this.staleReason(ctx, false);
+        if (stale) {
+          if (this.current(ctx)) this.chg = { ...this.chg, busy: null, error: stale };
+          return;
+        }
         for (const r of targets) {
           // A file that is both staged and changed has to be addressed on its own side:
           // unstaging it from the Changes section would take the staged half away too.
@@ -3972,6 +4016,12 @@ export default class FileTree extends View {
         const busy = busyState(present);
         if (busy && REFUSED.has(busy)) throw new Error(BUSY_WORDS[busy]);
         if (head.code !== 0) throw new Error("Detached HEAD · nothing would point at this commit · check out a branch first");
+        // The list has to still be this repository's, on this branch (spec 0080). `head` is the
+        // answer this method already asked for, so the branch half costs nothing; the sha is one
+        // `rev-parse`. Two branches pointing at one commit make the sha equal and the branch
+        // different, and a commit there would land on the branch nobody was looking at.
+        const stale = await this.staleReason(ctx, true, head);
+        if (stale) throw new Error(stale);
         const staged = await g(["diff", "--cached", "--name-only"]);
         const anyStaged = staged.code === 0 && staged.stdout.trim().length > 0;
         if (!anyStaged) {
@@ -4007,6 +4057,36 @@ export default class FileTree extends View {
   // **No remote means no process.** `git fetch` in a repository with no remote exits 0 and prints
   // nothing (measured), so running it would be indistinguishable from success — the panel would
   // say "already up to date" about a repository that cannot reach anything.
+  // Is the list still describing this repository? (spec 0080)
+  //
+  // Answers `""` when it is, and the sentence to show when it is not. Two questions, asked
+  // separately because git will not answer them together: `--verify` refuses any argument that
+  // is not a revision (measured — `--verify -q HEAD --symbolic-full-name HEAD` exits 1 even
+  // with a valid HEAD), so the sha and the branch name are two calls.
+  //
+  // `branch` is only asked by `commit` and `push`: two branches can share a sha, and a commit
+  // there lands on the branch the person was not looking at. Stage and discard only care about
+  // the history, because their paths are relative to it.
+  //
+  // `known` lets a caller that already ran `symbolic-ref` hand the answer over instead of
+  // paying for it twice — `commit` asks the same question for the detached-HEAD refusal.
+  //
+  // `this.git` is optional here only so the helper can be tested on its own; production always
+  // has one.
+  async staleReason(ctx, branch, known = null) {
+    const g = (args) => exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
+    const sha = await g(["rev-parse", "--verify", "-q", "HEAD"]);
+    const now = sha.code === 0 ? String(sha.stdout ?? "").trim() : "";
+    const moved = headMoved(this.git?.head, now);
+    if (moved) return moved;
+    if (!branch) return "";
+    // A full `refs/heads/master` is cut here so the same helper works for a caller that already
+    // has one from its own `symbolic-ref`.
+    const raw = known ?? (await g(["symbolic-ref", "-q", "HEAD"]));
+    const name = raw.code === 0 ? String(raw.stdout ?? "").trim().replace(/^refs\/heads\//, "") : "";
+    return branchMoved(this.git?.branch?.head, name);
+  }
+
   net(kind, cx) {
     if (this.chg.busy || !this.root) return;
     const ctx = this.ctx, g = this.git, b = g.branch;
@@ -4028,6 +4108,12 @@ export default class FileTree extends View {
         if (netTaken(other, ctx.root, ctx.on, Date.now())) throw new Error(`${kind === "fetch" ? "Fetch" : kind === "pull" ? "Pull" : "Push"} already running in another panel`);
         setShared(NET_LOCK, { root: ctx.root, on: ctx.on ?? null, at: Date.now() });
         claimed = true;
+        // The branch this list was read on has to still be the checked-out one (spec 0080).
+        // `b.head` is the branch name the arguments are built from, and a `git checkout` in a
+        // terminal since the last read would make a push go to a branch nobody was looking at.
+        // Checked before the remote question, because that one is a process too.
+        const stale = await this.staleReason(ctx, true);
+        if (stale) throw new Error(stale);
         const remotes = await exec("git", [...READ, "remote"], { cwd: ctx.root, on: ctx.on });
         if (!this.current(ctx)) return;
         const remote = remoteOf(String(remotes.stdout ?? "").split(/\r?\n/), b.upstream);
