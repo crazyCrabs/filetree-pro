@@ -2322,14 +2322,22 @@ export default class FileTree extends View {
       // The selection is set, but an `Editor` only **paints** one while it has the keyboard,
       // and the popup just took it (spec 0069). Without this the range exists and the screen
       // shows nothing, which reads as "nothing was selected" — measured: the menu reopened
-      // with `Copy` live on a document with no highlight on it. `focusEditorSoon` is the
-      // retry every other path uses after an overlay closes; a plain `focus()` here is
-      // dropped, because the window has no focus owner at that moment.
+      // with `Copy` live on a document with no highlight on it.
+      //
+      // The keyboard is taken **directly** (spec 0072), not through `focusEditorSoon`. That
+      // helper is a two-step — `handle.focus()` for the panel, then the editor — because a
+      // *dialog* closing leaves the window with no focus owner, where `code.focus()` is
+      // silently dropped. A **popup** does not: measured, a direct call focused the editor in
+      // 14ms. The two-step still ran in the common case, and its first step is the tree half:
+      // the filter box took the focus ring and the cursor row lit up before the text did, which
+      // is the "it selects the left box first" report. `focusEditorSoon` stays as the fallback
+      // for the dialog case, where `editing` is still false a frame later.
       //
       // `editing` becomes true as a side effect, which is wanted: the person asked for the
       // text, so a letter types into it rather than running a tree key, and `Ctrl+C` is the
       // editor's own chord.
-      this.focusEditorSoon(cx);
+      d.code.focus();
+      cx.timer.after(60, (acx) => { if (!this.editing) this.focusEditorSoon(acx); });
     } else if (d.md) {
       // The rendered view keeps its source in `md`, not `text` — `openDoc` returns before
       // building an editor, so `text` is null for a Markdown file shown rendered.
@@ -3717,6 +3725,21 @@ export default class FileTree extends View {
     return null;
   }
 
+  // What a text menu row means (spec 0068, moved out of `tick` by spec 0072 so `render` can
+  // start it on the frame the answer lands). The popup is a second copy of the mod, so this is
+  // the only place its press is performed.
+  textMenuAct(txt, cx) {
+    // `copy` carries the text the menu snapshotted. Reading the selection here instead would
+    // read it after the popup stole the keyboard, which is the bug that made `Copy` do nothing
+    // in the rendered view.
+    if (txt.act === "copy") {
+      if (typeof txt.text === "string" && txt.text) cx.write_to_clipboard(txt.text);
+    }
+    else if (txt.act === "all") this.selectAll(cx);
+    else if (txt.act === "find") this.openFind(cx);
+    cx.notify();
+  }
+
   // Redraws only when a highlight changes state (bright → tinted → gone), not every second.
   tick(cx) {
     const now = Date.now();
@@ -3738,21 +3761,14 @@ export default class FileTree extends View {
         // A text menu row was pressed (spec 0068). `copy` reads the selection *now*, not when the
         // popup opened, so one path serves the menu and any future chord.
         //
-        // Read from `tick`, not `render`: the popup is a second copy of the mod, so this runs once
-        // when its answer arrives. In `render` it would run every frame, and the `cx.notify()` a
-        // selection change needs is refused there ("This view could not be re-rendered").
+        // Kept alongside the `render` copy (spec 0072) as a fallback, and it is why the act
+        // itself lives in `textMenuAct`: `seenTextMenu` makes whichever path gets there first
+        // the only one that runs. `render` normally wins by up to a second, since it runs the
+        // moment `setShared` re-renders.
     const txt = shared(`${NAME}.textmenu`);
     if (txt && txt.n !== this.seenTextMenu) {
       this.seenTextMenu = txt.n;
-      // `copy` carries the text the menu snapshotted (spec 0068). Reading the selection here
-      // instead would read it after the popup stole the keyboard, which is the bug that made
-      // `Copy` do nothing in the rendered view.
-      if (txt.act === "copy") {
-        if (typeof txt.text === "string" && txt.text) cx.write_to_clipboard(txt.text);
-      }
-      else if (txt.act === "all") this.selectAll(cx);
-      else if (txt.act === "find") this.openFind(cx);
-      cx.notify();
+      this.textMenuAct(txt, cx);
       dirty = true;
     }
     if (this.showSize && this.view === "tree") this.pumpSizes(cx);
@@ -7425,6 +7441,23 @@ export default class FileTree extends View {
     // point between them; two assignments per frame is cheaper than a stale tab.
     globalThis.__filetreeDocs = this.docs;
     globalThis.__filetreeActive = this.active;
+    // A text menu row was pressed (spec 0072). Read here, not only in `tick`: `tick` runs
+    // once a second, and the answer was measured arriving anywhere in a 0–1000ms window
+    // (108, 513 and 967ms seen). `setShared` re-renders every mod, so this frame is the
+    // wake-up that already happens — the answer was simply not looked for.
+    //
+    // The action still cannot run **in** this frame: `set_selected_range`, `focus()` and
+    // `cx.notify()` are all refused while the view is being drawn (spec 0060, and the first
+    // attempt at this fix failed with "This view could not be re-rendered"). `timer.after(0)`
+    // is the one-frame deferral: measured, the range was set and the editor focused 10ms
+    // after the press.
+    {
+      const txt = shared(`${NAME}.textmenu`);
+      if (txt && txt.n !== this.seenTextMenu) {
+        this.seenTextMenu = txt.n;
+        cx.timer.after(0, (acx) => this.textMenuAct(txt, acx));
+      }
+    }
     this.sync(cx);
     const req = shared(`${NAME}.preview`);
     if (req && req.n !== this.seenPreview) { this.seenPreview = req.n; if (req.root === this.root) this.show(req.rel, cx, true); }

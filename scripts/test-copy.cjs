@@ -153,12 +153,38 @@ console.log("── selectAll ──");
   v.active = "d1";
   v.docs = [{ id: "d1", code: { value: () => "abcdef", set_selected_range: (r) => { range = r; } } }];
   // The editor paints a selection only while it has the keyboard, and the popup just took it
-  // (spec 0069). Recorded rather than run: the retry is a timer chain that needs a live host.
-  let focused = 0;
-  v.focusEditorSoon = () => { focused++; };
-  v.selectAll({ notify() {} });
+  // (spec 0069). Since 0072 the direct call is the first move and `focusEditorSoon` is only
+  // the fallback; the fallback is recorded rather than run, since it is a timer chain.
+  let focused = 0, direct = 0, order = [];
+  v.docs[0].code.focus = () => { direct++; order.push("code"); };
+  v.focusEditorSoon = () => { focused++; order.push("handle"); };
+  // `timer.after` is how the fallback is deferred; run it at once so the test sees the result.
+  const cx = { notify() {}, timer: { after: (_ms, fn) => fn(cx) } };
+  v.editing = false;
+  v.selectAll(cx);
   check("the whole document is selected", range && range.start === 0 && range.end === 6, JSON.stringify(range));
-  check("select all asks the editor for the keyboard", focused === 1, String(focused));
+  // Spec 0072: the direct call must come first, or the tree half takes the focus ring before
+  // the text does — the "it selects the left box first" report.
+  check("the editor is focused directly", direct === 1, String(direct));
+  check("the direct focus comes before any handle focus", order[0] === "code", order.join(","));
+  // `editing` never became true in this stub, so the fallback ran. That is the dialog case.
+  check("an editor that did not take focus falls back", focused === 1, String(focused));
+
+  // The common case: the editor took the keyboard, so the two-step must not run at all. Its
+  // first step is `handle.focus()`, which is what lit the tree up.
+  const ok = view();
+  ok.active = "d1";
+  let okRange = null, okFallback = 0;
+  ok.docs = [{ id: "d1", code: {
+    value: () => "abcdef",
+    set_selected_range: (r) => { okRange = r; },
+    focus: () => { ok.editing = true; },
+  } }];
+  ok.editing = false;
+  ok.focusEditorSoon = () => { okFallback++; };
+  ok.selectAll(cx);
+  check("a focused editor selects the document", okRange && okRange.end === 6, JSON.stringify(okRange));
+  check("a focused editor never reaches the two-step", okFallback === 0, String(okFallback));
 
   // The rendered view keeps its source in `md`, not `text` — `openDoc` returns before
   // building an editor, so `text` is null for a Markdown file shown rendered. `selectAll`
@@ -168,7 +194,7 @@ console.log("── selectAll ──");
   m.docs = [{ id: "d1", code: null, md: "# heading\n\nbody", text: null }];
   let mdFocused = 0;
   m.focusEditorSoon = () => { mdFocused++; };
-  m.selectAll({ notify() {} });
+  m.selectAll(cx);
   check("the rendered view reads `md`, not `text`", m.mdSel?.text === "# heading\n\nbody", String(m.mdSel?.text));
   // There is no editor there to focus, and the row does not exist in that view.
   check("the rendered view asks for no keyboard", mdFocused === 0, String(mdFocused));
@@ -200,6 +226,38 @@ console.log("── the text menu's rows ──");
   check("no find row in the rendered view", !md.some((r) => r.id === "t-find"), md.map((r) => r.id).join(","));
   check("no select-all row in the rendered view", !md.some((r) => r.id === "t-all"), md.map((r) => r.id).join(","));
   check("one row in the rendered view", md.length === 1, String(md.length));
+}
+
+console.log("── a menu press is acted on at once, not on the next tick (spec 0072) ──");
+{
+  // `textMenuAct` is what both paths call, so the assertion is that it does the three acts and
+  // redraws — the timer/`render` plumbing around it is what 0072 changed.
+  const v = view();
+  v.active = "d1";
+  let range = null;
+  v.docs = [{ id: "d1", code: {
+    value: () => "abcdef",
+    set_selected_range: (r) => { range = r; },
+    focus: () => { v.editing = true; },
+  } }];
+  let notified = 0;
+  const cx = { notify: () => notified++, timer: { after: () => {} } };
+  v.textMenuAct({ act: "all", n: 1 }, cx);
+  check("`all` selects the whole document", range && range.end === 6, JSON.stringify(range));
+  check("`all` redraws", notified >= 1, String(notified));
+
+  // `copy` writes the snapshot and nothing else — it needs no focus, which is why 0072 left it
+  // alone while `all` had to take the keyboard.
+  const c = view();
+  const wrote = [];
+  const ccx = { notify() {}, write_to_clipboard: (t) => wrote.push(t), timer: { after: () => {} } };
+  c.textMenuAct({ act: "copy", text: "a sentence", n: 2 }, ccx);
+  check("`copy` writes the snapshot", wrote.join("|") === "a sentence", wrote.join("|"));
+
+  // An empty snapshot writes nothing: an empty write would clear whatever was copied before.
+  const empty = [];
+  c.textMenuAct({ act: "copy", text: "", n: 3 }, { notify() {}, write_to_clipboard: (t) => empty.push(t), timer: { after: () => {} } });
+  check("an empty snapshot writes nothing", empty.length === 0, String(empty.length));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

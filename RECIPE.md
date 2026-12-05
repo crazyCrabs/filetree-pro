@@ -1090,6 +1090,20 @@ its own `config.json`. No network.
   through `PostMessage(hwnd, WM_CHAR, …)` (`typechar.ps1`) did. A real keyboard is the WM_CHAR
   path, so this is a testing artefact — but it means "the box shows the text" is not evidence
   that the handler ran. Probe `shared.json` when the distinction matters.
+- **A `shared()` answer read in `tick` is up to a second late, because `tick` is a one-second
+  timer.** `setShared` re-renders every mod within a few milliseconds, so the panel was awake
+  and not looking. Measured three presses: 108ms, 513ms, 967ms — a uniform draw, which is why a
+  control sometimes feels instant and sometimes dead. Read the answer in `render` and act with
+  `cx.timer.after(0, …)`; the act itself is refused during a draw ("This view could not be
+  re-rendered"), so the deferral is required, not decoration (spec 0072).
+- **`focusEditorSoon`'s first step is `handle.focus()`, which is the tree.** It is a two-step
+  because a *dialog* closing leaves the window with no focus owner and a bare `code.focus()` is
+  dropped. A *popup* does not: a direct call focused the editor in 14ms. Using the helper
+  unconditionally is what made `Select all` light up the filter box and the cursor row before
+  the text. Call the direct focus first and keep the helper as the dialog fallback (spec 0072).
+- **Screen coordinates are PNG coordinates plus the client origin `(101, 60)`.** `wr2.ps1`
+  prints the origin; clicking a menu row at the PNG y without adding it lands a row or two off,
+  which reads as "the click did nothing" when it actually hit the row below.
 
 ## Done when
 

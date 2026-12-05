@@ -470,7 +470,8 @@ drag selected nothing and `Ctrl+C` after a double-click did nothing.
 **Select all** leaves the whole file visibly highlighted and puts the keyboard in the
 editor, so `Ctrl+C` copies it straight away. The highlight is drawn only while the
 editor has the keyboard, which is why the row takes it: a selection you cannot see
-looks like no selection.
+looks like no selection. The keyboard goes **straight to the editor** — the tree half
+does not flash first — and the whole thing lands within a frame of the press.
 
 **Find…** puts the keyboard in the query box, and while it is there the letters are the
 query's — `d` types a `d` rather than deleting the file. `Ctrl+F` closes the bar,
