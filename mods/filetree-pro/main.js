@@ -62,6 +62,16 @@ const DEFAULTS = { activity: "reads and writes", follow: true, column: "date", o
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie): the folder
 // watch would see it, and every refresh would start the next one.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+// A path we did not write is a **path**, not a pattern (spec 0074). Git reads an argument as
+// a pathspec by default, where `[` is a character class: staging `a[1].txt` also staged
+// `a1.txt` (measured), and Next.js dynamic routes live in folders named `[slug]`.
+//
+// Kept out of `READ` on purpose: that prefix is for reads whose paths come from `parseStatus`,
+// and a flag that changes how *every* argument is read would also turn the deliberate
+// whole-tree pathspec `.` in `diff HEAD --numstat -- .` into a literal. It goes on the calls
+// that take a user path.
+const LITERAL = "--literal-pathspecs";
+
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js", toml: "yaml", yml: "yaml", jsonc: "json", svelte: "html", vue: "html", htm: "html", sh: "bash", zsh: "bash" };
 const RANK = { "?": 1, A: 2, C: 2, R: 3, T: 3, M: 3, D: 4, U: 5 };
 // Natural order, case-insensitive ("file2" before "file10"); this runtime has no Intl.
@@ -1055,6 +1065,19 @@ function docsInBatch(docs, root, paths) {
 
 const draftKey = (root, on, rel) => DRAFT + JSON.stringify([root, on ?? null, rel]);
 
+// A commit message is about the folder, not a file, so it gets its own key shape (spec 0074).
+// One per folder: `root` and `on` are what `reset` uses to decide the panel moved.
+const msgKey = (root, on) => "ft.msg" + JSON.stringify([root, on ?? null]);
+
+function msgRead(root, on) {
+  if (!root) return "";
+  try { return localStorage.getItem(msgKey(root, on)) ?? ""; } catch { return ""; }
+}
+
+function msgDrop(root, on) {
+  try { localStorage.removeItem(msgKey(root, on)); } catch {}
+}
+
 function draftRead(root, on, rel) {
   try {
     const d = JSON.parse(localStorage.getItem(draftKey(root, on, rel)) ?? "null");
@@ -1664,6 +1687,39 @@ function parseNumstat(stdout, git) {
     const rel = m[3].slice(git.prefix.length), add = Number(m[1]) || 0, del = Number(m[2]) || 0;
     for (const d of [rel, ...ancestors(rel), ""]) { const v = git.diff.get(d) ?? [0, 0]; git.diff.set(d, [v[0] + add, v[1] + del]); }
   }
+}
+
+// ── the writes, as arguments ─────────────────────────────────────────────────────────
+// Built here, away from the calls, because the arguments are where the three bugs of spec 0074
+// lived: a command git refuses before the first commit, a path read as a pattern, and a
+// discard that threw the text away. A pure function is testable without a repository.
+
+// `stash pop` accepts `stash@{n}` and **not** a sha ("'<sha>' is not a stash reference",
+// measured), and `n` shifts whenever a newer stash is pushed. So the undo slot keeps the sha
+// and this resolves it at use time. Answers null when the stash is gone — dropped by hand, or
+// in another checkout — which the caller reports rather than pretending.
+function stashRef(sha, list) {
+  for (const line of String(list ?? "").split("\n")) {
+    const at = line.indexOf(" ");
+    if (at < 0) continue;
+    if (line.slice(0, at) !== sha) continue;
+    const ref = line.slice(at + 1).trim();
+    return ref.startsWith("stash@{") ? ref : null;
+  }
+  return null;
+}
+
+// One stash holds every discarded path, so a multi-file discard is one entry to take back and
+// one message to explain it.
+//
+// `--include-untracked` is not optional: without it a file git has never seen is refused with
+// "pathspec '…' did not match any file(s) known to git" (measured). It is also what makes the
+// stash able to restore the file at all.
+//
+// No `--keep-index`: that leaves the staged half in the worktree, and the stash it makes
+// cannot be applied again over that half without a conflict.
+function stashArgs(paths, label) {
+  return ["stash", "push", "--include-untracked", "-m", `Discarded: ${label}`, "--", ...paths];
 }
 
 // ── the graph in the history ──────────────────────────────────────────────────────────
@@ -2530,7 +2586,15 @@ export default class FileTree extends View {
     // The Changes view's commit message: Enter in it commits, and it keeps its own value
     // on the state rather than on the input, so a re-render cannot lose a half-typed line.
     this.commitInput = InputState.new({ placeholder: "Commit message" });
-    this.commitInput.on("change", (_e, cx) => { this.chg.msg = this.commitInput.value(); cx.notify(); });
+    this.commitInput.on("change", (_e, cx) => {
+      this.chg.msg = this.commitInput.value();
+      // The message outlives the view (spec 0074). `setView` and `reset` rebuild `chg`, so a
+      // half-written message was lost by pressing `2` twice — measured. A few hundred bytes
+      // per folder, so it is written on every change rather than debounced, and it is not a
+      // file draft: it does not go in the draft table or its 40-entry cap.
+      if (this.root) { try { localStorage.setItem(msgKey(this.root, this.on), this.chg.msg); } catch {} }
+      cx.notify();
+    });
     this.commitInput.on("submit", (_e, cx) => { this.commit(cx); this.handle.focus(); cx.notify(); });
     this.commitInput.on("focus", (_e, cx) => { this.commitTyping = true; cx.notify(); });
     this.commitInput.on("blur", (_e, cx) => { this.commitTyping = false; cx.notify(); });
@@ -2651,7 +2715,23 @@ export default class FileTree extends View {
     this.setUndo(null);
     cx.spawn(async (cx) => {
       const failed = [];
-      if (u.kind === "trash") {
+      if (u.kind === "git") {
+        // A discarded file is a stash (spec 0074). `stash pop` takes `stash@{n}`, never a sha,
+        // so each sha is resolved against the list as it is now — anything stashed since then
+        // has shifted the indexes. One pop per stash: a multi-file discard is one entry.
+        const list = await exec("git", [...READ, "stash", "list", "--format=%H %gd"], { cwd: u.root, on: u.on });
+        for (const sha of [...new Set(u.items.map((it) => it.sha))]) {
+          const ref = list.code === 0 ? stashRef(sha, list.stdout) : null;
+          const names = u.items.filter((it) => it.sha === sha).map((it) => it.rel);
+          if (!ref) { failed.push(`${names.join(", ")}: that stash is gone`); continue; }
+          // `--index` restores the staged half too (spec 0074). Without it a discarded `MM`
+          // file comes back as ` M`: the text is right but the index is empty, so "undo"
+          // leaves the file looking different from before the discard. Measured: plain `pop`
+          // gave ` M`, `pop --index` gave `MM`.
+          const r = await exec("git", [...READ, "stash", "pop", "--index", ref], { cwd: u.root, on: u.on });
+          if (r.code !== 0) failed.push(`${names.join(", ")}: ${(r.stderr || r.stdout).trim()}`);
+        }
+      } else if (u.kind === "trash") {
         for (const it of u.items) {
           const why = await restoreBinned(it.bin, it.abs, u.on).catch((e) => String(e?.message ?? e));
           if (why) failed.push(`${it.rel}: ${why}`);
@@ -2729,6 +2809,14 @@ export default class FileTree extends View {
     this.repos = new Map(); this.nested = new Map();
     this.cursor = s?.cursor ?? ""; this.marks = new Set(); this.anchor = this.cursor; this.pressMods = {}; this.git = emptyGit(); this.index = null; this.hits = null;
     this.chg = emptyChg(); this.log = null;
+    // The folder's own commit message comes back (spec 0074). `chg` was just rebuilt, so this
+    // is the one place that can restore it; the box is rebuilt by the next render from
+    // `this.chg.msg`, which is why the input's value is set here too rather than in `render`.
+    if (root) {
+      this.chg.msg = msgRead(root, on);
+      if (this.commitInput && this.chg.msg) this.commitInput.set_value(this.chg.msg);
+      else if (this.commitInput) this.commitInput.set_value("");
+    }
     this.sizes = new Map(); this.sizing = new Set(); this.error = null; this.limited = false;
     this.loading = false; this.again = false; this.watched = null; this.scrollTo = this.cursor || null;
     if (this.query) { this.query = ""; this.input?.set_value(""); }
@@ -3366,7 +3454,7 @@ export default class FileTree extends View {
           else if (text.includes("\0")) lines = ["Binary file · no text diff"];
           else lines = [`@@ -0,0 +1,${text.split("\n").length} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1200).map((l) => `+${l}`)];
         } else {
-          const args = [...READ, "diff", ...(staged ? ["--cached"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", rel];
+          const args = [...READ, LITERAL, "diff", ...(staged ? ["--cached"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", rel];
           const r = await exec("git", args, { cwd: ctx.root, on: ctx.on });
           if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
           const all = r.stdout.replace(/\n$/, "").split("\n");
@@ -3441,7 +3529,15 @@ export default class FileTree extends View {
         for (const r of targets) {
           // A file that is both staged and changed has to be addressed on its own side:
           // unstaging it from the Changes section would take the staged half away too.
-          const args = kind === "stage" ? ["add", "--", r.rel] : ["restore", "--staged", "--", r.rel];
+          //
+          // `reset -q`, not `restore --staged` (spec 0074): the latter fails before the first
+          // commit with "fatal: could not resolve 'HEAD'" (measured, exit 128), which is the
+          // state every new project is in. On an `MM` file `reset -q -- f` takes only the
+          // index half and keeps the working-tree text — which is what Unstage means.
+          //
+          // `LITERAL` because `r.rel` is a path someone else named: `a[1].txt` as a pathspec
+          // also matches `a1.txt`, so staging one staged both (measured).
+          const args = kind === "stage" ? [LITERAL, "add", "--", r.rel] : [LITERAL, "reset", "-q", "--", r.rel];
           const res = await exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
           if (res.code !== 0) failed.push(`${r.rel}: ${(res.stderr || res.stdout).trim()}`);
         }
@@ -3491,6 +3587,9 @@ export default class FileTree extends View {
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
         if (!this.current(ctx)) return;
         this.chg = { ...this.chg, msg: "", busy: null, diffOf: null, diff: [] };
+        // The message has been used; the stored copy would otherwise come back on the next
+        // visit and offer to commit the same thing again (spec 0074).
+        msgDrop(ctx.root, ctx.on);
         this.commitInput?.set_value("");
         notify({ title: "Committed", body: msg.split("\n")[0], level: "info", timeout: 2000 });
         this.readChanges(cx);
@@ -3605,7 +3704,7 @@ export default class FileTree extends View {
     this.diffScroll.scroll_to_item(0, "top");
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("git", [...READ, "show", "--no-ext-diff", "--no-textconv", "--no-color", "--format=", c.sha, "--", rel], { cwd: ctx.root, on: ctx.on });
+        const r = await exec("git", [...READ, LITERAL, "show", "--no-ext-diff", "--no-textconv", "--no-color", "--format=", c.sha, "--", rel], { cwd: ctx.root, on: ctx.on });
         if (!this.current(ctx)) return;
         const all = r.code === 0 ? r.stdout.replace(/\n$/, "").split("\n") : [];
         const at = all.findIndex((l) => l.startsWith("@@"));
@@ -6182,28 +6281,63 @@ export default class FileTree extends View {
       // `a.txt.bak` had failed, because the prefix matched.
       const bad = new Set();
       if (d.discard) {
-        // A discard is a `git checkout` per path — git has no batch form, and the count is
-        // usually one or two — so it stays a loop.
-        for (const it of d.items) {
-          try {
-            // Discard: put the file back the way git has it. An untracked file has no
-            // earlier version, so it goes to the Recycle Bin like a delete — that is the
-            // only way to undo it, and `git clean` would not be.
-            if (it.git === "untracked") await removePath(join(d.root, it.rel), d.on, false, false);
-            else {
-              const r = await exec("git", [...READ, "checkout", "HEAD", "--", it.rel], { cwd: d.root, on: d.on });
-              // A file with no HEAD version (added, never committed) has to leave the
-              // index as well, or the discard leaves an empty staged entry behind.
-              if (r.code !== 0) {
-                const rm = await exec("git", [...READ, "rm", "--cached", "--force", "--", it.rel], { cwd: d.root, on: d.on });
-                if (rm.code !== 0) throw new Error((r.stderr || r.stdout).trim());
-              }
+        // Discard keeps the text (spec 0074). It used to be `git checkout HEAD -- <path>`,
+        // which on an `MM` file clears the index *and* the worktree with nothing holding the
+        // copy — measured, `MM` became empty, and the undo slot only knew `trash` and `move`.
+        // README promised "there is always a way back"; for a tracked discard that was false.
+        //
+        // A stash is the way back: one for the whole batch, `--include-untracked` so a file git
+        // has never seen goes in too, `LITERAL` so `a[1].txt` does not take `a1.txt` with it.
+        //
+        // Two cases cannot be stashed. Git refuses with "You do not have the initial commit
+        // yet" before the first commit, and a folder that is not a repository has no stash at
+        // all. Both fall back to what the code did before, and the message says so rather than
+        // claiming a recoverable discard that is not one.
+        const tracked = d.items.filter((it) => it.git !== "untracked");
+        const loose = d.items.filter((it) => it.git === "untracked");
+        let stashed = null;
+        if (tracked.length) {
+          const r = await exec("git", [...READ, LITERAL, ...stashArgs(tracked.map((it) => it.rel), tracked.length === 1 ? tracked[0].rel : `${tracked.length} files`)],
+            { cwd: d.root, on: d.on });
+          if (r.code === 0) {
+            // The sha, not `stash@{0}`: the index moves whenever anything else is stashed, and
+            // `stash pop` refuses a sha — `stashRef` resolves it back at undo time.
+            const head = await exec("git", [...READ, "rev-parse", "refs/stash"], { cwd: d.root, on: d.on });
+            if (head.code === 0) stashed = head.stdout.trim();
+          }
+          // A stash that failed is reported per path: git's own words are more use than a
+          // generic "could not discard".
+          if (!stashed) {
+            for (const it of tracked) {
+              try {
+                const one = await exec("git", [...READ, "checkout", "HEAD", "--", it.rel], { cwd: d.root, on: d.on });
+                if (one.code !== 0) throw new Error((one.stderr || one.stdout).trim());
+              } catch (e) { failed.push(`${it.rel}: ${String(e?.message ?? e)}`); bad.add(it.rel); }
             }
           }
+        }
+        // An untracked file has no earlier version to recover to, so the Recycle Bin is its
+        // only way back — and it is a move, not a delete.
+        for (const it of loose) {
+          try { await removePath(join(d.root, it.rel), d.on, false, false); }
           catch (e) { failed.push(`${it.rel}: ${String(e?.message ?? e)}`); bad.add(it.rel); }
-          if (!bad.has(it.rel)) {
-            setShared(`${NAME}.discarded`, { root: d.root, rels: [it.rel], n: Date.now() });
-          }
+        }
+        // **One** message for the batch, not one per path. Each used `Date.now()` for `n`, so
+        // two paths finishing in the same millisecond produced two messages with the same
+        // stamp and the panel — which only acts when `n` changed — saw the first and dropped
+        // the rest. The undo record rode on the last one, so it was lost exactly when a batch
+        // discarded more than one file (spec 0074).
+        const gone = d.items.filter((it) => !bad.has(it.rel)).map((it) => it.rel);
+        if (gone.length) {
+          setShared(`${NAME}.discarded`, {
+            root: d.root, rels: gone, n: Date.now(),
+            // One stash holds the whole batch, so the entries share a sha and `undoLast` pops
+            // it once. Absent when the stash failed (the empty-repository case), which is what
+            // makes `Ctrl+Z` say there is nothing to take back rather than trying.
+            undo: stashed
+              ? { kind: "git", root: d.root, on: d.on, at: Date.now(), items: gone.map((rel) => ({ rel, sha: stashed })) }
+              : null,
+          });
         }
       } else {
         // A delete is one PowerShell process for the whole batch (spec 0036): one process per
@@ -7499,6 +7633,9 @@ export default class FileTree extends View {
     const dropped = shared(`${NAME}.discarded`);
     if (dropped && dropped.n !== this.seenDiscarded) {
       this.seenDiscarded = dropped.n;
+      // The undo record rides out with the message (spec 0066, spec 0074): this copy is the
+      // confirm dialog, and `setUndo` there writes *its* `globalThis`, not the panel's.
+      if (dropped.undo) this.setUndo(dropped.undo);
       if (dropped.root === this.root && this.view === "changes") this.readChanges(cx);
     }
     // Cut / Copy from the Files menu. The popup is a second copy of this mod, so the paths

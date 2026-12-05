@@ -383,9 +383,10 @@ The **working tree comes first**, above the history: it is what the tab is opene
 the commit box is right below it.
 
 **Stage and unstage** act on every marked row, else the cursor. Both are undoable, so
-neither asks. **Discard** is the destructive one: tracked files go back to their last
-commit, and untracked files go to the Recycle Bin rather than being deleted outright,
-so there is always a way back. It always asks first.
+neither asks. **Discard** is the destructive one: it puts the file back the way the last
+commit has it, and **keeps what it removed as a stash**, so `Ctrl+Z` brings the change back —
+including the staged half of a file that was both staged and modified. A file git has never
+seen goes to the Recycle Bin instead. It always asks first.
 
 **Selecting several**: `Ctrl`+click adds or removes one file, `Shift`+click takes a range
 from the last plain click, `Ctrl+A` marks them all. With two or more marked, the footer

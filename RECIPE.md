@@ -1104,6 +1104,32 @@ its own `config.json`. No network.
 - **Screen coordinates are PNG coordinates plus the client origin `(101, 60)`.** `wr2.ps1`
   prints the origin; clicking a menu row at the PNG y without adding it lands a row or two off,
   which reads as "the click did nothing" when it actually hit the row below.
+- **`git restore --staged` does not work before the first commit.** It answers
+  `fatal: could not resolve 'HEAD'` and exits 128, so Unstage was dead in every brand-new
+  project. `git reset -q -- <path>` does the same job, works in both states, and on an `MM`
+  file takes only the index half (measured: `MM` → ` M`, text kept) — spec 0074.
+- **A path handed to `git add` / `reset` / `checkout` is a *pathspec*, not a path.** With
+  `a[1].txt` and `a1.txt` both modified, `git add -- 'a[1].txt'` stages **both**: `[1]` is a
+  character class. `--literal-pathspecs` fixes it. Next.js puts dynamic routes in folders named
+  `[slug]`, so this is not exotic. Keep the flag off `READ` — that prefix is applied to reads,
+  and it would also turn the deliberate whole-tree `.` in `diff HEAD --numstat -- .` into a
+  literal.
+- **`git checkout HEAD -- <path>` on an `MM` file throws away both halves.** Measured: `MM`
+  became empty, with nothing holding the text. `git stash push --include-untracked -m … -- <paths>`
+  keeps it, and it is one stash for a whole batch. `--include-untracked` is required — without
+  it git refuses a never-seen file with "did not match any file(s) known to git".
+- **`git stash pop` refuses a sha.** `git stash pop <sha>` answers "'<sha>' is not a stash
+  reference"; only `stash@{n}` is accepted, and `n` shifts whenever anything newer is stashed.
+  Store the sha and resolve it through `git stash list --format='%H %gd'` at undo time.
+- **`stash pop` alone loses the index.** On a discarded `MM` file a plain pop gives ` M` — the
+  text is back but the staged half is not. `stash pop --index` gives `MM`. Measured both ways;
+  undo has to mean "the change is back", not "the text is back".
+- **`git stash push` fails in a repository with no commit** ("You do not have the initial
+  commit yet", exit 1). A discard there has to fall back to the old path, and it is the one case
+  where the discard is not recoverable — but the file had no committed version to recover to.
+- **Two `setShared` calls in the same millisecond carry the same `n`.** The panel acts only
+  when `n` changes, so a batch that published one message per path lost all but the first — and
+  the undo record rode on the last one. Publish one message for the batch.
 
 ## Done when
 
