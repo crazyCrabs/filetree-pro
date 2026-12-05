@@ -1219,3 +1219,25 @@ its own `config.json`. No network.
   so a key-only test passes while every button is dead. For both dialogs: type a name,
   then click **Create file**; open the delete dialog, then click **Delete file**. The
   work must actually happen.
+- **Network commands need a real remote, not a fake one.** `git fetch` with no remote
+  exits 0 and prints nothing, and `git push` writes success to stderr — so a test that
+  reads "stderr is empty" gets both backwards. Use `git init --bare` plus two clones.
+- **`herdr-app do <mod>.<command>` reaches every copy of the panel.** With the layout's
+  copy and a split both open, one `pull` runs twice in one repository and git answers
+  `fatal: Cannot fast-forward to multiple branches` (each alone succeeds). The claim
+  lives in `shared("filetree.net")`, not in `chg.busy`.
+- **A `401` hangs when Git Credential Manager is configured** — `GIT_TERMINAL_PROMPT=0`
+  does not stop it, because GCM is a GUI program. `-c credential.interactive=false`
+  turns it into exit 128 in about a second.
+- **A test server in the same process as `spawnSync` deadlocks.** `spawnSync` blocks the
+  event loop, so the server never accepts the connection and the command waits for the
+  full timeout — which looks exactly like the product hanging. Use `spawn` and await
+  `close`.
+- **A read must not clear a write's error.** `applyChanges` and `readLog` both used to
+  answer `error: null`, and the Changes view re-reads both on every refresh, so a
+  failure lived at most 10 seconds. Only a write clears it now.
+- **`git pull --ff-only` says the reason in a `hint:` line**, which `gitWords` drops:
+  git's own `fatal:` is `Not possible to fast-forward, aborting.` The file names for a
+  dirty worktree are the tab-indented lines under the `error:` line.
+- **A rejected push has a useless `error:` line.** `error: failed to push some refs to
+  '…'` names the remote; the story is the line above, `! [rejected] … (fetch first)`.

@@ -412,7 +412,20 @@ which message you meant, so it hands the decision back rather than guessing.
 
 **When git fails, the panel says why**, in its own bar above the list — one line, git's own
 `fatal:` sentence, without the `hint:` tutorial around it. That bar used to be drawn only
-when the list was empty, which is exactly when nothing had failed yet.
+when the list was empty, which is exactly when nothing had failed yet. It stays until the
+next write: a refresh does not wipe it, so a failure is still there when you look back.
+
+**Fetch, Pull, Push** are commands (`filetree-pro.fetch` / `.pull` / `.push`, bindable in
+`keys.json`), not buttons yet. Fetch prunes deleted remote branches and skips tags; Pull is
+`--ff-only` and **never merges** — a diverged branch is refused with "the panel does not
+merge", because a merge needs conflict resolution the panel does not have; Push sets the
+upstream on a branch that has none, and only then. A repository with no remote says
+`No remote configured` rather than pretending it fetched something.
+
+All three run with `-c credential.interactive=false`, which is the difference between a
+second and a hang: a 401 with Git Credential Manager configured opens a GUI login window
+that `GIT_TERMINAL_PROMPT=0` does not stop. They also carry a 20-second timeout, and only
+one runs per repository at a time even with the panel open twice.
 
 A branch that has a remote shows one pill with two halves: the branch, then **where** it
 is (`master | origin`). The commit you are on is **tinted in its lane colour** with a medium subject, so "where am

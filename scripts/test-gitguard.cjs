@@ -252,6 +252,47 @@ const CONFLICT_STDERR = [
     check("no `hint:`", !String(v.chg.error).includes("hint:"), String(v.chg.error));
   }
 
+  console.log("── a read does not clear a write's error (spec 0078) ──");
+  {
+    // The error strip used to be cleared by `applyChanges`, which every refresh calls — so a
+    // failure lived at most 10 seconds, and a 20-second network command's failure could be gone
+    // before anyone looked. A read must leave it; only the next write clears it.
+    const v = view();
+    v.git = { top: "/repo", prefix: "", branch: null };
+    v.chg = { msg: "", busy: null, error: "fatal: Cannot prompt because user interactivity has been disabled." };
+    v.applyChanges();
+    check("the error survives a read", Boolean(v.chg.error), String(v.chg.error));
+    check("it is the same sentence", /Cannot prompt/.test(String(v.chg.error)), String(v.chg.error));
+    // A write clears it first, which is what makes the strip disappear when it should.
+    v.chg = { ...v.chg, error: null };
+    check("a write can still clear it", v.chg.error === null, String(v.chg.error));
+    // And a folder that is not a repository still says so, because that is a different question.
+    v.git = { top: "", prefix: "", branch: null };
+    v.applyChanges();
+    check("no repository still reports itself", v.chg.error === "Not a git repository", String(v.chg.error));
+  }
+
+  console.log("── the log read does not clear it either (spec 0078) ──");
+  {
+    // The second clearer: `readLog` answered `error: null` on success, and the Changes view
+    // re-reads the log on every refresh — so the strip was wiped within 10 seconds anyway.
+    const v = view();
+    v.git = { top: "/repo", prefix: "", branch: null };
+    v.chg = { msg: "", busy: null, error: "Push rejected · fetch first", log: null };
+    v.logScope = { all: false }; v.logLimit = 50;
+    sandbox.exec = () => Promise.resolve({ code: 0, stdout: "abc\x1f\x1fme\x1fnow\x1fsubject\x1f\n", stderr: "" });
+    v.readLog(cx());
+    await new Promise((r) => setImmediate(r));
+    check("a successful log read keeps the error", v.chg.error === "Push rejected · fetch first", String(v.chg.error));
+    check("the log itself was read", Array.isArray(v.chg.log) && v.chg.log.length === 1, JSON.stringify(v.chg.log));
+    // A failing log read still reports itself — that is its own news, not someone else's.
+    v.chg = { ...v.chg, error: null };
+    sandbox.exec = () => Promise.resolve({ code: 128, stdout: "", stderr: "fatal: bad revision\n" });
+    v.readLog(cx());
+    await new Promise((r) => setImmediate(r));
+    check("a failing log read says so", /bad revision/.test(String(v.chg.error)), String(v.chg.error));
+  }
+
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();

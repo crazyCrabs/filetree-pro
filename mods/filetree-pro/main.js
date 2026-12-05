@@ -1743,6 +1743,163 @@ function gitWords(stderr, stdout, fallback = "git refused") {
   return verdict ?? all[0];
 }
 
+// ── the network (spec 0078) ───────────────────────────────────────────────────────────
+// Fetch, pull and push are the only things this panel runs that can take seconds and can wait
+// on something outside the machine. Two facts from the measurements shape every line below:
+//
+// 1. **`-c credential.interactive=false` is what stops the hang.** A repository whose helper is
+//    Git Credential Manager (the Windows default) and a remote answering 401 makes `git fetch`
+//    open a GUI login window and wait — 20 seconds was not enough (measured). `GIT_TERMINAL_PROMPT=0`,
+//    the variable every integration sets, does not touch it: GCM is a GUI program and never reads
+//    that variable. The config option makes git refuse instead, in about a second, exit 128,
+//    `fatal: Cannot prompt because user interactivity has been disabled`.
+// 2. **Success is written to stderr.** `git push` says `Everything up-to-date` and
+//    `a1b2c3..d4e5f6 master -> master` on stderr, and `git fetch` prints nothing at all when
+//    there is no remote and still exits 0. So the exit code is the only success test.
+const NET = ["-c", "credential.interactive=false"];
+
+// How long a network command may take before the panel gives up. The host's default is 30 s and
+// its ceiling 10 min; 20 s is longer than any of these took here (1.4–2.3 s measured) and short
+// enough that a stuck button is a moment rather than a mystery.
+const NET_TIMEOUT = 20000;
+
+// Which remote a command talks to. The upstream's remote when there is one, because that is the
+// branch the person is actually tracking; otherwise the only remote; otherwise `origin`; otherwise
+// whatever is first. `git remote` answers in config order (measured), so "first" is stable.
+//
+// `upstream` is the full `origin/main` form `parseBranch` keeps, and the remote is its first
+// segment — but a remote name may itself contain a slash, so the answer is matched against the
+// list rather than cut at the first `/`.
+function remoteOf(remotes, upstream) {
+  const list = (remotes ?? []).filter(Boolean);
+  if (!list.length) return "";
+  const up = String(upstream ?? "");
+  if (up) {
+    // Longest match wins, so a remote called `team/fork` is not shadowed by one called `team`.
+    const hit = list.filter((r) => up === r || up.startsWith(`${r}/`)).sort((a, b) => b.length - a.length)[0];
+    if (hit) return hit;
+  }
+  return list.includes("origin") ? "origin" : list[0];
+}
+
+// The arguments for one of the three, after the shared `NET` prefix.
+//
+// `push` gets `--set-upstream` **only when there is no upstream**: measured, `git push` with none
+// exits 128 and tells the person to run `git push --set-upstream origin master`, which is a dead
+// end for someone who pressed a button. Adding `-u` when an upstream already exists would rewrite
+// a tracking branch the person may have pointed somewhere on purpose.
+function netArgs(kind, { remote, branch, upstream }) {
+  if (kind === "fetch") return [...NET, "fetch", "--prune", "--no-tags", remote];
+  if (kind === "pull") return [...NET, "pull", "--ff-only", remote, branch];
+  const args = [...NET, "push"];
+  if (!upstream) args.push("--set-upstream");
+  return [...args, remote, branch];
+}
+
+// The sentence for a failed **pull**.
+//
+// `gitWords` picks the `fatal:` line, which is right most of the time and wrong twice here:
+//
+// - **Dirty worktree** (exit 1): the verdict is `error: Your local changes to the following files
+//   would be overwritten by merge:` and the file names are the indented lines under it
+//   (`\tf.txt`, `\tg.txt` — measured with `cat -A`). `gitWords` stops at the verdict, so the
+//   message says "some file would be overwritten" and names none.
+// - **Diverged** (exit 128): git's `fatal:` is `Not possible to fast-forward, aborting.` — true,
+//   and it does not say why. The reason is in a `hint:` line, which `gitWords` drops on purpose:
+//   `Diverging branches can't be fast-forwarded`.
+//
+// So this keeps git's verdict and adds back the one line that makes it actionable.
+function pullWords(stderr, stdout, fallback = "git refused") {
+  const said = gitWords(stderr, stdout, fallback);
+  const lines = String(stderr ?? "").split(/\r?\n/);
+  if (lines.some((l) => /Diverging branches can't be fast-forwarded/.test(l))) {
+    return "Diverging branches can't be fast-forwarded · the panel does not merge";
+  }
+  const at = lines.findIndex((l) => /^error: .*would be overwritten/.test(l.trim()));
+  if (at < 0) return said;
+  const files = [];
+  for (const line of lines.slice(at + 1)) {
+    if (!/^\s+\S/.test(line) || /^\s*hint:/.test(line)) break;
+    files.push(line.trim());
+  }
+  return files.length ? `${said} (${files.join(", ")})` : said;
+}
+
+// The sentence for a failed **push**.
+//
+// `gitWords` prefers an `error:` line, and on a rejected push that is the useless one: git prints
+// `! [rejected]  master -> master (fetch first)` and then
+// `error: failed to push some refs to 'C:/…'`. The first line is the whole story — the remote has
+// commits we do not — and the second only names the remote we already know.
+function pushWords(stderr, stdout, fallback = "git refused") {
+  const lines = String(stderr ?? "").split(/\r?\n/);
+  const rejected = lines.find((l) => /^\s*!\s*\[rejected\]/.test(l));
+  if (rejected) {
+    const why = rejected.match(/\(([^)]+)\)\s*$/)?.[1] ?? "";
+    return why ? `Push rejected · ${why}` : "Push rejected";
+  }
+  return gitWords(stderr, stdout, fallback);
+}
+
+// Which of the three a failure came from, so the caller does not have to remember.
+function netWords(kind, stderr, stdout) {
+  if (kind === "pull") return pullWords(stderr, stdout, "Cannot pull");
+  if (kind === "push") return pushWords(stderr, stdout, "Cannot push");
+  return gitWords(stderr, stdout, "Cannot fetch");
+}
+
+// What a successful network command says. Silence reads as "the button did nothing", and these
+// are the one place the panel makes someone wait, so every success gets a toast.
+//
+// `moved` is the count **before** the command ran: a fast-forward pull moves exactly the `behind`
+// it was behind by, and a push sends exactly the `ahead` it was ahead by. Both are already in
+// `parseBranch`, so the number costs no process. `fetch` has no such count — it moves refs, not
+// the branch — so it reports where the branch now stands, read after the command.
+function netDone(kind, branch, moved = 0) {
+  const ahead = Number(branch?.ahead ?? 0), behind = Number(branch?.behind ?? 0);
+  if (kind === "fetch") return behind || ahead ? `Fetched · ↓${behind} ↑${ahead}` : "Fetched · already up to date";
+  const n = Number(moved ?? 0);
+  const many = `${n} ${n === 1 ? "commit" : "commits"}`;
+  if (kind === "pull") return n ? `Pulled ${many}` : "Already up to date";
+  return n ? `Pushed ${many}` : "Everything up-to-date";
+}
+
+// The sentence a failed command ends with, when the panel has something to add. The 401 case is
+// the one that matters: `credential.interactive=false` makes git refuse in a second, and the
+// refusal is a true sentence that names no next step.
+function netHelp(kind, said) {
+  const s = String(said ?? "");
+  if (/Cannot prompt because user interactivity has been disabled/.test(s)) return "Configure credentials in a terminal, then try again";
+  if (kind === "pull" && /Diverging branches can't be fast-forwarded/.test(s)) return "";
+  if (kind === "pull" && /would be overwritten/.test(s)) return "Commit or stash those files first";
+  return "";
+}
+
+// One network command per repository, across **panels** (spec 0078).
+//
+// `chg.busy` is per panel instance, and a command reaches every copy of the mod: with the panel
+// open twice on one folder — the layout's copy and a split, which is how this was found — one
+// `pull` runs in both, and two `git pull`s in one repository answer
+// `fatal: Cannot fast-forward to multiple branches` (measured; each alone succeeds). The second
+// one is not a duplicate to be ignored politely, it is a corrupted fetch.
+//
+// So the claim lives in `shared()`, which every copy reads, and carries the folder it is about:
+// two panels on different repositories are two independent commands and must not block each
+// other. The window is longer than the 20-second exec timeout, so a command that is killed still
+// holds its claim until it could not possibly still be running.
+const NET_LOCK = "filetree.net";
+const NET_LOCK_FOR = 60000;
+
+// True when another copy is already running a command against this folder. `on` is compared as
+// `null` rather than by identity: `undefined` and `null` are the same machine.
+function netTaken(other, root, on, now) {
+  if (!other || typeof other !== "object") return false;
+  if (other.root !== root) return false;
+  if ((other.on ?? null) !== (on ?? null)) return false;
+  const at = Number(other.at ?? 0);
+  return Number.isFinite(at) && now - at < NET_LOCK_FOR;
+}
+
 // Which two blobs a conflicted file's diff should compare (spec 0077).
 //
 // `git diff -- <path>` on an unmerged file answers a **combined** diff: a `@@@ -1,1 -1,1 +1,5 @@@`
@@ -2733,6 +2890,10 @@ export default class FileTree extends View {
         else if (c === "find-next") this.stepFind(1, cx);
         else if (c === "find-prev") this.stepFind(-1, cx);
         else if (c === "next-same") this.selectNextSame(cx);
+        // The three network commands (spec 0078). They arrive here rather than at `key()` for the
+        // reason every command does: the route does not depend on the focus path. `herdr-app do
+        // filetree-pro.fetch` is how they are verified, before any button exists (spec 0079).
+        else if (c === "fetch" || c === "pull" || c === "push") this.net(c, cx);
         // Reveal in tree (spec 0065): open the folders and put the cursor on the open file.
         else if (c === "reveal") this.revealFile(null, cx);
         // Spec 0054. `focus` arrives when `pane.go` moves onto this panel, and it is the
@@ -3534,9 +3695,14 @@ export default class FileTree extends View {
   // Puts `this.git` in front of the Changes view: nothing is read here, so a caller that
   // already holds a fresh `git` (the refresh pass, which reads once for both views) can use
   // it without paying for the read again.
+  //
+  // **A read does not clear a write's error** (spec 0078). This used to answer `error: null`
+  // unconditionally, so every failure — a refused commit, a rejected push — vanished on the next
+  // 10-second refresh, which is the one moment it had not been read yet. A network command makes
+  // that much worse: it can take 20 seconds, and the person is looking away while it runs. So a
+  // *read* leaves the error alone; only the next write (or `chg.error = null` by hand) clears it.
   applyChanges() {
     if (!this.git.top) { this.chg = { ...emptyChg(), error: "Not a git repository" }; return false; }
-    this.chg = { ...this.chg, error: null };
     return true;
   }
 
@@ -3764,6 +3930,76 @@ export default class FileTree extends View {
     });
   }
 
+  // Fetch, pull or push (spec 0078). One method for the three because everything dangerous about
+  // them is shared: the credential guard, the timeout, the busy lock, the failure sentence, and
+  // the re-read that makes `↑n`/`↓n` true again. Only the arguments and the success sentence
+  // differ, and both are pure functions.
+  //
+  // **The busy lock is checked before anything else and covers the whole command**, including the
+  // re-read: two pushes racing would be two connections to the same remote, and the second one's
+  // `↑0` would describe a state the first had already changed.
+  //
+  // **No remote means no process.** `git fetch` in a repository with no remote exits 0 and prints
+  // nothing (measured), so running it would be indistinguishable from success — the panel would
+  // say "already up to date" about a repository that cannot reach anything.
+  net(kind, cx) {
+    if (this.chg.busy || !this.root) return;
+    const ctx = this.ctx, g = this.git, b = g.branch;
+    if (!g.top) { this.chg = { ...this.chg, error: "Not a git repository" }; cx.notify(); return; }
+    // A detached HEAD has no branch to pull into or push from, and `git pull` would answer
+    // `You are not currently on a branch` — true, and there is nothing the panel can do about it.
+    if (!b?.head || b.head === "detached") {
+      this.chg = { ...this.chg, error: "Detached HEAD · check out a branch first" };
+      cx.notify();
+      return;
+    }
+    this.chg = { ...this.chg, busy: kind, error: null };
+    cx.spawn(async (cx) => {
+      let claimed = false;
+      try {
+        // One command per repository across panels (see `NET_LOCK`). Claimed before the first
+        // process, released in `finally`, and refused with a sentence rather than silently.
+        const other = shared(NET_LOCK);
+        if (netTaken(other, ctx.root, ctx.on, Date.now())) throw new Error(`${kind === "fetch" ? "Fetch" : kind === "pull" ? "Pull" : "Push"} already running in another panel`);
+        setShared(NET_LOCK, { root: ctx.root, on: ctx.on ?? null, at: Date.now() });
+        claimed = true;
+        const remotes = await exec("git", [...READ, "remote"], { cwd: ctx.root, on: ctx.on });
+        if (!this.current(ctx)) return;
+        const remote = remoteOf(String(remotes.stdout ?? "").split(/\r?\n/), b.upstream);
+        if (!remote) throw new Error("No remote configured");
+        // The count before the command, which is what a fast-forward moves and what a push sends.
+        const moved = kind === "pull" ? b.behind : kind === "push" ? b.ahead : 0;
+        const r = await exec("git", netArgs(kind, { remote, branch: b.head, upstream: b.upstream }),
+          { cwd: ctx.root, on: ctx.on, timeout: NET_TIMEOUT });
+        if (!this.current(ctx)) return;
+        // The exit code is the only test: push writes success to stderr (measured), and a fetch
+        // with nothing to say writes nothing at all.
+        if (r.code !== 0) {
+          const said = netWords(kind, r.stderr, r.stdout);
+          const help = netHelp(kind, said);
+          throw new Error(help ? `${said} · ${help}` : said);
+        }
+        this.chg = { ...this.chg, busy: null, error: null };
+        // The toast says where the branch now stands, which for a fetch is the only way to know
+        // it did anything — the command itself printed nothing.
+        const done = () => notify({ title: netDone(kind, this.git.branch, moved), level: "info", timeout: 2400 });
+        this.readChanges(cx, done);
+        // A pull rewrites files on disk, so the *tree* has to see them without waiting for the
+        // 10-second tick. `readChanges` only refreshes the Changes view's own read; this is the
+        // other half. Two reads, because they answer two different questions.
+        if (kind === "pull") this.refresh(cx);
+      } catch (e) {
+        if (this.current(ctx)) this.chg = { ...this.chg, busy: null, error: String(e?.message ?? e) };
+      } finally {
+        // The claim goes even when the command failed, or one refusal would block the folder for
+        // a minute. Only the copy that took it releases it: clearing another panel's claim would
+        // let a third one start while that one is still running.
+        if (claimed) { try { setShared(NET_LOCK, null); } catch (_) {} }
+        if (this.current(ctx)) cx.notify();
+      }
+    });
+  }
+
     // The history, one page at a time.
     //
     // `--branches --tags` are always read: an unmerged branch is what a graph is for, and HEAD
@@ -3792,7 +4028,15 @@ export default class FileTree extends View {
         if (!this.current(ctx)) return;
         const hasMore = rows.length > limit;
         const commits = hasMore ? rows.slice(0, limit) : rows;
-        this.chg = { ...this.chg, log: commits, hasMore, graph: commits.length ? buildGraph(commits) : null, logAt: Date.now(), error: r.code === 0 ? null : (r.stderr || "").trim() };
+        // The log is a **read**, so it may report its own failure but must not clear someone
+        // else's (spec 0078). It used to answer `error: null` on success, which wiped a refused
+        // commit or a rejected push on the next refresh — the log is re-read every time the
+        // Changes view renders, so that was every 10 seconds at most.
+        this.chg = {
+          ...this.chg, log: commits, hasMore,
+          graph: commits.length ? buildGraph(commits) : null, logAt: Date.now(),
+          error: r.code === 0 ? this.chg.error : (r.stderr || "").trim(),
+        };
       } catch (e) { if (this.current(ctx)) this.chg = { ...this.chg, error: String(e?.message ?? e) }; }
       finally { if (this.current(ctx)) cx.notify(); }
     });

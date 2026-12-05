@@ -38,6 +38,24 @@
       "command": "filetree-pro.open-link",
       "group": "Files",
       "words": "url browser website open"
+    },
+    {
+      "title": "Git: Fetch",
+      "command": "filetree-pro.fetch",
+      "group": "Git",
+      "words": "git fetch remote prune sync network"
+    },
+    {
+      "title": "Git: Pull",
+      "command": "filetree-pro.pull",
+      "group": "Git",
+      "words": "git pull fast-forward remote sync network"
+    },
+    {
+      "title": "Git: Push",
+      "command": "filetree-pro.push",
+      "group": "Git",
+      "words": "git push remote sync upload network"
     }
   ],
   "overlay": {
