@@ -1034,6 +1034,24 @@ its own `config.json`. No network.
   the PNG maps to the screen as `png + client origin` (measured `(101, 60)` here). Adding the
   origin twice, or none, puts every click on a different row — this cost most of a session
   in 0068. Confirm with `wr2.ps1` before trusting a coordinate.
+- **An `Editor` paints its selection only while it holds the keyboard.** Measured in 0069:
+  `Select all` set `{0, len}`, the menu reopened with `Copy` live (so the range was really
+  there), and the screen showed no highlight at all — the popup had taken the keyboard. A
+  selection you cannot see reads as no selection. Setting a range is only half the job; the
+  editor has to be given the keyboard afterwards, through `focusEditorSoon` (a plain
+  `focus()` is dropped while the window has no focus owner).
+- **A flag that is only read in one branch is not a guard.** `key()` knew `findTyping` in its
+  `Escape` branch and nowhere else, so every other key fell through to the tree while the find
+  bar had the keyboard: `d` ran `deleteSelected()` and opened the delete dialog for the file
+  being searched, `n` opened new-file, `Ctrl+C` copied the file's *path*. The bar needs the
+  same bail the tree's filter box has (`if (this.findOpen && this.findTyping) return;`),
+  placed below `Ctrl+F` / `Ctrl+W` / `Esc` / `Ctrl+S` so those keep their meaning.
+- **The same bail is what made the focus retry necessary.** `findTyping` is set by the
+  input's own `focus` event, and `openFind` called `findInput.focus()` in the frame the popup
+  closed — silently dropped, because the window had no focus owner. So the flag stayed false
+  and the guard did nothing. `focusFindSoon` repeats the two-step from `focusEditorSoon`:
+  `handle.focus()` now, the input's `focus()` a frame later, retried until the event arrives.
+  `Ctrl+F` still asks the input directly first, so its first keystroke is not delayed.
 
 ## Done when
 

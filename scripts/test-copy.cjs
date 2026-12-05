@@ -152,8 +152,13 @@ console.log("── selectAll ──");
   const v = view();
   v.active = "d1";
   v.docs = [{ id: "d1", code: { value: () => "abcdef", set_selected_range: (r) => { range = r; } } }];
+  // The editor paints a selection only while it has the keyboard, and the popup just took it
+  // (spec 0069). Recorded rather than run: the retry is a timer chain that needs a live host.
+  let focused = 0;
+  v.focusEditorSoon = () => { focused++; };
   v.selectAll({ notify() {} });
   check("the whole document is selected", range && range.start === 0 && range.end === 6, JSON.stringify(range));
+  check("select all asks the editor for the keyboard", focused === 1, String(focused));
 
   // The rendered view keeps its source in `md`, not `text` — `openDoc` returns before
   // building an editor, so `text` is null for a Markdown file shown rendered. `selectAll`
@@ -161,8 +166,12 @@ console.log("── selectAll ──");
   const m = view();
   m.active = "d1";
   m.docs = [{ id: "d1", code: null, md: "# heading\n\nbody", text: null }];
+  let mdFocused = 0;
+  m.focusEditorSoon = () => { mdFocused++; };
   m.selectAll({ notify() {} });
   check("the rendered view reads `md`, not `text`", m.mdSel?.text === "# heading\n\nbody", String(m.mdSel?.text));
+  // There is no editor there to focus, and the row does not exist in that view.
+  check("the rendered view asks for no keyboard", mdFocused === 0, String(mdFocused));
 }
 
 console.log("── the text menu's rows ──");

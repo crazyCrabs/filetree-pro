@@ -2368,6 +2368,17 @@ export default class FileTree extends View {
     if (d.code) {
       const len = d.code.value().length;
       d.code.set_selected_range({ start: 0, end: len });
+      // The selection is set, but an `Editor` only **paints** one while it has the keyboard,
+      // and the popup just took it (spec 0069). Without this the range exists and the screen
+      // shows nothing, which reads as "nothing was selected" — measured: the menu reopened
+      // with `Copy` live on a document with no highlight on it. `focusEditorSoon` is the
+      // retry every other path uses after an overlay closes; a plain `focus()` here is
+      // dropped, because the window has no focus owner at that moment.
+      //
+      // `editing` becomes true as a side effect, which is wanted: the person asked for the
+      // text, so a letter types into it rather than running a tree key, and `Ctrl+C` is the
+      // editor's own chord.
+      this.focusEditorSoon(cx);
     } else if (d.md) {
       // The rendered view keeps its source in `md`, not `text` — `openDoc` returns before
       // building an editor, so `text` is null for a Markdown file shown rendered.
@@ -5269,6 +5280,16 @@ export default class FileTree extends View {
     }
     // Ctrl+S saves from the list or from the editor; the editor must not see it.
     if (ctrl && k === "s") { this.save(cx); cx.stop_propagation(); return; }
+    // The find bar's input has the keyboard: the query's letters are the input's, not the
+    // tree's (spec 0069). Without this bail every key fell through — `d` ran
+    // `deleteSelected()` and opened the delete dialog, `n` opened the new-file dialog, `j`/`k`
+    // moved the tree's cursor and `Ctrl+C` copied the file's path.
+    //
+    // `findTyping`, not `typing`: `typing` belongs to the tree's filter box. Placed here, so
+    // the chords above keep their meaning while the bar is open (`Ctrl+F` closes it, `Ctrl+W`
+    // closes the tab, `Esc` gives the text back, `Ctrl+S` saves) and everything below —
+    // `Ctrl+Z`, cut/copy/paste, the tree's keys — is the input's.
+    if (this.findOpen && this.findTyping) return;
     // `Ctrl+Z` takes back the last change (spec 0055 item 3) — but **only when the editor is
     // not the one with the keyboard**: inside it, `Ctrl+Z` is the text undo, which is the
     // host's and the more expected meaning. Checked here, above the `editing` bail, because
@@ -6730,8 +6751,32 @@ export default class FileTree extends View {
     if (replace) this.findReplace = true;
     this.ensureFindInputs(cx);
     this.search(cx, false);
-    this.findInput?.focus();
+    this.focusFindSoon(cx);
     cx.notify();
+  }
+
+  // Takes the keyboard for the find bar, retrying until the input's **own** focus event sets
+  // `findTyping` (spec 0069). The same two-step as `focusEditorSoon`, for the same measured
+  // reason: closing an overlay leaves the window with no focus owner, and a `focus()` in that
+  // state is silently dropped.
+  //
+  // This is not cosmetic. `findTyping` is both the retry's success signal and the guard in
+  // `key()`; a bar whose input never got the keyboard therefore did not merely ignore the
+  // typing — the letters reached the panel and ran tree commands, and `d` deleted the file.
+  focusFindSoon(cx, tries = 10) {
+    if (!this.findOpen || !this.findInput) return;
+    // Asked straight away first: from `Ctrl+F` the panel already has the keyboard, so the
+    // input takes it in this frame and the first keystroke is not lost to a delay.
+    this.findInput.focus();
+    if (tries <= 0) return;
+    cx.timer.after(40, (cx) => {
+      if (!this.findOpen || !this.findInput || this.findTyping) return;
+      // Dropped. The window had no focus owner when the bar opened — the right-click menu had
+      // just closed — so put the keyboard on the panel now and ask the input again a frame
+      // later. They cannot share a tick; `focusEditorSoon` measured exactly this.
+      this.handle.focus();
+      cx.timer.after(40, (cx) => { if (!this.findTyping) this.focusFindSoon(cx, tries - 1); });
+    });
   }
 
   closeFind(cx) {

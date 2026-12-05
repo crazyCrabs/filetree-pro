@@ -467,6 +467,15 @@ that named something it could not do would be worse than one row fewer.
 text now gives it. Before this, every press in the panel took the keyboard back, so a
 drag selected nothing and `Ctrl+C` after a double-click did nothing.
 
+**Select all** leaves the whole file visibly highlighted and puts the keyboard in the
+editor, so `Ctrl+C` copies it straight away. The highlight is drawn only while the
+editor has the keyboard, which is why the row takes it: a selection you cannot see
+looks like no selection.
+
+**Find…** puts the keyboard in the query box, and while it is there the letters are the
+query's — `d` types a `d` rather than deleting the file. `Ctrl+F` closes the bar,
+`Esc` gives the text back, `Ctrl+S` saves.
+
 ## Select several
 
 | Do this | To |
