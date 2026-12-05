@@ -1,14 +1,12 @@
-// filetree: an IDE-style file tree for any Herdr layout. A port of claude-code-filetree
-// (MIT, Kurt Buhler): git status with line and file counts, a branch row, search across
-// unopened folders, date or size column, keyboard navigation, previews, and Claude's reads,
-// writes and git actions shimmering in the tree (fed by mods/filetree-pro/bridge.ts).
-// Layout-neutral: colors come from theme(), corners and header height from the shown
-// layout's pane frame, fonts from settings().
+// filetree: an IDE-style file tree for any Herdr layout. A port of claude-code-filetree (MIT,
+// Kurt Buhler): git status with line and file counts, a branch row, search across unopened
+// folders, keyboard navigation, previews, and Claude's reads and writes shimmering in the tree
+// (fed by mods/filetree-pro/bridge.ts). Layout-neutral: colours from theme(), corners and
+// header height from the shown layout's pane frame, fonts from settings().
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle, TextView } from "gpui-base";
-// Listing a folder natively: `readdir` answers in 0-2 ms where a PowerShell process
-// costs 425, and 270 of that is the process starting. It gives names and nothing else,
-// so sizes still need a process — see `pumpSizes`.
+// Listing a folder natively: `readdir` answers in 0-2 ms where a PowerShell process costs 425,
+// 270 of it starting. It gives names and nothing else, so sizes still need a process.
 import { readdir, mkdir } from "fs/promises";
 import ICONS from "./icons.js"; // copied from the file-icons mod (mods cannot import across folders)
 import { spaces, panes, agents, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, layout, home, appHome, props, run, notify, openOverlay, closeOverlay, shared, setShared, nextCommand, keys, pickFiles } from "herdr";
@@ -23,41 +21,36 @@ const DRAG_FROM = 2;
 // How long a change can be taken back (spec 0055 item 3). A Recycle Bin entry can be emptied
 // or restored by someone else, and a key that fails a minute later reads as broken.
 const UNDO_FOR = 5 * 60 * 1000;
-// The Changes view's diff: its height before any drag, and the room above it that the
-// list and the diff share out — the panel's header, the branch summary, the filter row,
-// the commit box and the footer. Measured on a rendered panel, not estimated: at 932.7px
-// tall the list's viewport came to 340.7 and the diff to 392.7, which leaves 199.3 for
-// the chrome. An earlier 150 was taken while the commit box was hidden by a bug, and the
-// two rows it cost showed as a list cut off mid-row.
+// The Changes view's diff: its height before any drag, and the chrome above it that the list
+// and the diff share out. Measured on a rendered panel: at 932.7px tall the list's viewport
+// came to 340.7 and the diff to 392.7, leaving 199.3 for the chrome. An earlier 150 was taken
+// while a bug hid the commit box, and the two rows it cost showed as a list cut off mid-row.
 const DIFF_DEFAULT = 320, CHROME_H = 200;
-// A scrollbar's thickness, and the strip each of the diff's two bars gets. The bars are
-// placed by hand (see `diffPanel`), and each must be given a box that is only its own
-// strip: a `Scrollbar` fills whatever element it is put in, so two bars sharing one box
-// measure their thumbs against each other's space and one drifts when the other moves.
+// A scrollbar's thickness, and the strip each of the diff's two bars gets. Each bar needs a box
+// that is only its own strip: a `Scrollbar` fills whatever element it is put in, so two sharing
+// one box measure their thumbs against each other's space and one drifts when the other moves.
 const BAR = 8;
 // The change line under the editor (spec 0047): how long after the last keystroke the marks
-// are worked out again, and how often the baseline is re-read at most. A commit landing under
-// an open tab is rare; a `git show` per keystroke would be a process per keystroke.
+// are recomputed, and how often the baseline is re-read at most. A commit landing under an open
+// tab is rare, and a `git show` per keystroke would be a process per keystroke.
 const MARK_AFTER = 200, HEAD_EVERY = 2000;
-// Going to a change (spec 0050): how many lines around it are brought into sight with it, and
-// how long the editor is given to scroll between two moves of the caret. `set_selected_range`
-// scrolls only as far as the selection needs, so one move from above leaves the change on the
-// pane's last row; the walk overshoots both ways before it lands.
+// Going to a change (spec 0050): lines of context brought into sight with it, and the delay
+// between two caret moves. `set_selected_range` scrolls only as far as the selection needs, so
+// a move from above leaves the change on the last row; the walk overshoots both ways.
 const AROUND = 3, MOVE_AFTER = 40;
 // Its height, and the two arrow buttons' width.
 const CHANGE_H = 20, CHANGE_ARROW = 16;
-// The change ruler on the right edge of the file half (spec 0052): the strip's width and the
-// narrowest a mark is drawn. A one-line change in a 3000-line file is 0.03% of the height —
-// invisible and unclickable — so every mark gets at least MARK px.
+// The change ruler on the right edge (spec 0052): its width, and the narrowest a mark is drawn.
+// A one-line change in a 3000-line file is 0.03% of the height — invisible and unclickable — so
+// every mark gets at least MARK px.
 const RULER = 8, MARK = 4;
-// The strip's own height in px. The mod does this arithmetic itself rather than asking the
-// layout for a size: `on_size_change` on a non-root element does not fire (RECIPE), and every
-// percentage-based placement tried here drew one bar out of three. A fixed height makes the
-// map slightly wrong on a very short or very tall pane and correct on every ordinary one.
+// The strip's own height. The arithmetic is done here rather than asked of the layout:
+// `on_size_change` on a non-root element does not fire (RECIPE), and every percentage-based
+// placement drew one bar out of three. A fixed height is slightly wrong on an extreme pane and
+// right on every ordinary one.
 const RULER_H = 200;
-// The space between tabs, matching the strip row's `gap(2)` (spec 0048). `tabSlot` needs it
-// because it walks the widths it is given, and the gaps between them are part of where a
-// midpoint is.
+// The space between tabs, matching the strip row's `gap(2)` (spec 0048). `tabSlot` walks the
+// widths it is given, and the gaps are part of where a midpoint is.
 const TAB_GAP = 2;
 const PER_FOLDER = 2000;
 const FIND_LIMIT = 200;
@@ -95,13 +88,13 @@ function ancestors(rel) {
   return out;
 }
 
-// Which row is under the pointer (spec 0061). The list is a uniform `ROW` high — that is what
-// `v_virtual_list` is told — so this is arithmetic, and it is arithmetic because the gesture
-// cannot live on a row: the virtual list's renderer refuses handlers and retained state.
+// Which row is under the pointer (spec 0061). Every row is `ROW` high, so this is arithmetic —
+// and it has to be, because the gesture cannot live on a row: the virtual list's renderer
+// refuses handlers and retained state.
 //
-// `y` arrives in window px and the rows are written in layout px, so the zoom divides first.
-// `offset` is `scroll.offset().y`, documented to be in the same pixels as the rows. Past the
-// last row is `null` — the empty room, which is the root and not a row.
+// `y` is window px and the rows layout px, so the zoom divides first; `offset` is
+// `scroll.offset().y`, the same pixels as the rows. Past the last row is `null` — the empty
+// room, which is the root.
 function rowAt(y, offset, zoom, count) {
   if (!(count > 0)) return null;
   const at = Math.floor((y / (zoom || 1) + offset) / ROW);
@@ -109,12 +102,11 @@ function rowAt(y, offset, zoom, count) {
 }
 
 // Where a release at row `at` would put `from` (spec 0061). A folder row is the target; a file
-// row means the folder that file is in, which is what the pointer's position says. `null` means
-// "nowhere" and the release does nothing, so the click underneath still happens.
+// row means its folder. `null` means "nowhere" and the release does nothing, so the click
+// underneath still happens.
 //
-// `at === null` is the empty room under the last row: the root, which is the one place a file
-// has to be draggable to. A folder cannot go into itself or its own subtree — dragging over
-// your own folder simply does not light up.
+// `at === null` is the empty room under the last row — the root, the one place a file must be
+// draggable to. A folder cannot go into itself or its own subtree.
 function dropTarget(rows, at, from) {
   const home = dirOf(from);
   if (at === null) return home === "" ? null : "";
@@ -127,19 +119,18 @@ function dropTarget(rows, at, from) {
 }
 function relTo(root, abs) {
   if (!root || !abs) return null;
-  // The folder watch reports Windows paths in their long form (`\\?\C:\...`), which
-  // shares no prefix with the root as the panel holds it. Left alone, every changed path
-  // resolved to null and the refresh fell back to reloading every open folder. The system
-  // clipboard reports them that way too, so both sides are cleaned here.
+    // The watch reports Windows paths in long form (`\\?\C:\...`), which shares no prefix with
+    // the root as the panel holds it: every changed path resolved to null and the refresh fell
+    // back to reloading every open folder. The clipboard reports them that way too.
   const clean = (p) => p.replace(/^\\\\\?\\/, "").replace(/\\/g, "/");
   const a = clean(abs), r = clean(root).replace(/\/+$/, "");
-  // Windows paths are case-insensitive, so a clipboard path that differs only in case is
-  // the same file. Folding both sides for the comparison — and only for it — is what makes
-  // `c:\users\...` and `C:\Users\...` the same folder. The returned relative path keeps the
-  // clipboard's own spelling, so the move still names the file as it really is.
-  //
-  // Read from the path, not from `window().platform`: a remote folder is a POSIX tree even
-  // when the panel runs on Windows, and folding case there would merge `A` with `a`.
+    // Windows paths are case-insensitive, so a clipboard path differing only in case is the same
+    // file. Both sides fold for the comparison only, which makes `c:\users\...` and
+    // `C:\Users\...` one folder; the returned path keeps the clipboard's spelling, so the move
+    // names the file as it really is.
+    //
+    // Decided from the path, not `window().platform`: a remote folder is a POSIX tree even when
+    // the panel runs on Windows, and folding case there would merge `A` with `a`.
   const win = /^[a-zA-Z]:[\\/]/.test(abs) || /^[a-zA-Z]:[\\/]/.test(root);
   const fold = (p) => (win ? p.toLowerCase() : p);
   if (fold(a) === fold(r)) return "";
@@ -170,8 +161,8 @@ function words(command) {
 }
 
 // ── the active setup's look ────────────────────────────────────────────────────────────
-// Corners and header height follow the shown layout's pane frame, so the tree sits in
-// whatever layout it is put in: square in a flush layout, rounded in a card layout.
+// Corners and header height follow the shown layout's pane frame, so the tree sits in whatever
+// layout it is put in: square in a flush one, rounded in a card one.
 function frameLook() {
   let pane = null;
   const walk = (n) => {
@@ -193,18 +184,18 @@ function alpha(color, a) {
 // Writes are orange (ansi 3), modified is yellow (ansi 11), so the two never read alike.
 const tones = (t) => ({ purple: t.ansi5, orange: t.ansi3, green: t.ansi2, teal: t.ansi6, blue: t.ansi4, red: t.ansi1, cyan: t.ansi14 ?? t.ansi6, yellow: t.ansi11 ?? t.ansi3 });
 const gitColor = (t, s) => (!s ? null : s === "D" || s === "U" ? t.ansi1 : s === "?" || s === "A" || s === "C" ? t.ansi2 : s === "R" ? t.ansi4 : t.ansi11 ?? t.ansi3);
-// The id stays "tree": it is the key in `localStorage` and in `shared(NAME.view)`, and
-// renaming it would reset every existing panel's view on the next start. Only the label
-// changes — "Tree" names the shape of the list, not what the tab is for.
+// The id stays "tree": it is the key in `localStorage` and `shared(NAME.view)`, so renaming it
+// would reset every existing panel's view on the next start. Only the label changed — "Tree"
+// names the shape of the list.
 const VIEWS = [["tree", "Files", "folder"], ["changes", "Changes", "git-compare"]];
-// A row's identity: in the Changes view a file can sit under two sections ("MM" is
-// staged and unstaged), so the row is keyed by section + path there, and by path in
-// the tree. Everything that remembers a row (cursor, marks) stores this.
+// A row's identity: in the Changes view a file can sit under two sections (`MM` is staged and
+// unstaged), so a row is keyed by section + path there and by path in the tree. Everything that
+// remembers a row — cursor, marks — stores this.
 const keyOf = (r) => r?.key ?? r?.rel ?? "";
-// File and folder icons: Material Icon Theme, from the file-icons mod (icons.js copied here,
-// the SVGs read from its icons/ folder), matched the way VS Code does. Names are compared in lower case; a
-// path rule (".github/workflows") beats a name, a name beats an extension, the longest
-// extension wins ("spec.ts" over "ts"). Light themes check the light table first.
+// File and folder icons: Material Icon Theme, from the file-icons mod (icons.js copied here).
+// Matched the way VS Code does, names in lower case: a path rule (".github/workflows") beats a
+// name, a name beats an extension, the longest extension wins ("spec.ts" over "ts"), and a
+// light theme checks the light table first.
 const ICON_DIR = "mods/file-icons/icons";
 const bare = (name) => name.replace(/^__(.+)__$/, "$1").replace(/^[._-]/, "");
 const opened = (id) => (id.endsWith("_light") ? `${id.slice(0, -6)}-open_light` : `${id}-open`);
@@ -224,8 +215,8 @@ function fileIcon(path, dir, open, dark) {
 }
 
 // ── where to look ──────────────────────────────────────────────────────────────────────
-// The focused pane's folder; when the focused pane is a mod (this tree opened as a pane,
-// say), the first terminal beside it.
+// The focused pane's folder; when that pane is a mod (this tree as a pane), the first terminal
+// beside it.
 function location() {
   const space = spaces().find((s) => s.active), f = focused();
   let pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
@@ -240,9 +231,9 @@ const psQuote = (s) => "'" + s.replaceAll("'", "''") + "'";
 // folder is an error, which is how "already exists" reaches the person.
 async function makeDir(abs, on, force) {
   if (windows(on)) {
-    // New-Item has no -LiteralPath (only -Path, which globs); the .NET call takes
-    // the string as-is. CreateDirectory is idempotent, so "already exists" is
-    // checked first when force is off.
+        // `New-Item` has no `-LiteralPath` (only `-Path`, which globs); the .NET call takes the
+        // string as-is. `CreateDirectory` is idempotent, so "already exists" is checked first when
+        // `force` is off.
     const check = force ? "" : `if ([System.IO.Directory]::Exists($p)) { [Console]::Error.WriteLine('already exists'); exit 2 }; `;
     const r = await exec("powershell", ["-NoProfile", "-Command", `& { param($p) ${check}[void][System.IO.Directory]::CreateDirectory($p) } ${psQuote(abs)}`]);
     if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot create this folder");
@@ -263,34 +254,29 @@ function splitName(raw) {
 }
 
 // ── drafts ────────────────────────────────────────────────────────────────────────────
-// What the editor holds that the disk does not, kept in `localStorage` so a panel that is
-// closed, reloaded or unmounted does not take three typed lines with it.
+// What the editor holds that the disk does not, in `localStorage` so a closed, reloaded or
+// unmounted panel does not take three typed lines with it.
 //
-// One key per path rather than one growing blob: a keystroke rewrites one small string
-// instead of re-serialising every draft, and reading the set is a key scan. The key
-// carries the folder and the machine, so `src/a.ts` in two folders is two drafts — they
-// are two different files.
+// One key per path rather than one blob: a keystroke rewrites one small string, and reading
+// the set is a key scan. The key carries folder and machine, so `src/a.ts` in two folders is
+// two drafts — they are two different files.
 const DRAFT = "draft:";
-// A draft larger than this is not kept. `localStorage` is a file the host writes, and a
-// 400 KB draft per file would fill it; the ceiling is stated in the README rather than
-// discovered when a save fails.
+// A larger draft is not kept: `localStorage` is a file the host writes, and 400 KB per file
+// would fill it. The ceiling is in the README rather than discovered when a save fails.
 const DRAFT_MAX = 256 * 1024;
 // Oldest go first past this many. A cap rather than an age: an age would drop the one
 // draft a person cared about after a week away, which is exactly the wrong one.
 const DRAFT_KEEP = 40;
 
 // ── images ────────────────────────────────────────────────────────────────────────────
-// `image(path)` resolves against the **application root**, not the filesystem ("a full-color
-// image from the application's own directory"), so a PNG in the user's project cannot be
-// handed to it. The file is copied under `data/preview/` first. `file-editor` does the same
-// thing and for the same reason.
+// `image(path)` resolves against the **application root**, not the filesystem, so a PNG in
+// the user's project is copied under `data/preview/` first. The copy's name carries the
+// file's mtime, so a re-read after a change gets a new path and the loader cannot serve a
+// stale texture — there is no other way to invalidate one.
 //
-// The copy's name carries the file's mtime, so a re-read after the file changes gets a
-// different path and the loader cannot serve a stale texture. There is no other way to
-// invalidate one.
-// `svg` is here because the host decodes it (spec 0053, measured on a real panel: a 120x80 SVG
-// drew as a picture, not a wall of markup). It is text on disk and that does not matter — the
-// image path stages a copy and never reads it as text.
+// `svg` is here because the host decodes it (spec 0053, measured: a 120x80 SVG drew as a
+// picture). It is text on disk, and that does not matter — the image path never reads it as
+// text.
 const IMAGE_EXT = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "svg"];
 // `file-editor`'s ceiling, and a sane one: a 50 MB PNG is a texture the GPU will refuse
 // anyway, and the copy is a whole extra file on disk.
@@ -302,18 +288,17 @@ const imageExt = (rel) => {
 };
 const isImage = (rel) => IMAGE_EXT.includes(imageExt(rel) ?? "");
 // One place for "does this file take Markdown editing rules" (spec 0060 item 3). The regex was
-// written out three times — the pair fallback, the Enter handler, and now the key handler —
-// and three copies is how one of them drifts.
+// written out three times — pair fallback, Enter handler, key handler — and three copies is
+// how one drifts.
 const isMarkdown = (rel) => /\.(md|markdown|mdx)$/i.test(rel ?? "");
 
-// How much to scale an image so it fits a box (spec 0060). `max_w_full`/`max_h_full` clamp the
-// element's box but not the texture drawn in it, so a large picture covered the tab strip and
-// its `×` with it. Explicit pixel sizes are the only thing that works — `file-editor` does the
-// same thing on this host — so the pane needs a scale, and this is the arithmetic.
+// How much to scale an image to fit a box (spec 0060). `max_w_full`/`max_h_full` clamp the box
+// but not the texture, so a large picture covered the tab strip and its `×`. Explicit pixel
+// sizes are the only thing that works on this host (`file-editor` does the same).
 //
-// The cap at 1 is deliberate: a 16px favicon blown up to 600 is a blurry square, not "fitted",
-// and VS Code does not upscale either. 0 means "not known yet", and the pane then falls back
-// to the percentage constraints — the behaviour every image had before this fix.
+// The cap at 1 is deliberate: a 16px favicon blown up to 600 is a blurry square, and VS Code
+// does not upscale either. 0 means "not known yet" and the pane falls back to the percentage
+// constraints — what every image had before this fix.
 function fitScale(w, h, vw, vh, pad = 24) {
   if (!(w > 0) || !(h > 0) || !(vw > 0) || !(vh > 0)) return 0;
   // A viewport smaller than the padding would make the available box zero or negative. One
@@ -330,33 +315,19 @@ function pathHash(s) {
   return (h >>> 0).toString(36);
 }
 
-// The pixel size, read from the header — but only for the two formats where the size sits
-// at a fixed offset (PNG's IHDR, GIF's logical screen descriptor). Everything else reports
-// null and the panel shows no dimensions. A guessed number in a panel is worse than none.
-function imageSize(bytes) {
-  if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
-    const be = (at) => (bytes[at] << 24 | bytes[at + 1] << 16 | bytes[at + 2] << 8 | bytes[at + 3]) >>> 0;
-    return { w: be(16), h: be(20) };
-  }
-  if (bytes.length >= 10 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
-    return { w: bytes[6] | bytes[7] << 8, h: bytes[8] | bytes[9] << 8 };
-  }
-  return null;
-}
-
 // ── indentation ───────────────────────────────────────────────────────────────────────
-// What a file's own indentation is, so the editor draws its guides where the file puts them
-// and `Tab` continues the style already there (spec 0041). Taken from `file-editor`'s
-// `edit.indent()`: same thresholds, same order of questions, rewritten because a mod may
-// import only from its own folder.
+// A file's own indentation, so the editor draws guides where the file puts them and `Tab`
+// continues the style already there (spec 0041). `file-editor`'s `edit.indent()`: same
+// thresholds and order of questions, rewritten because a mod may import only from its own
+// folder.
 //
-// A Makefile is not a preference — its indentation **must** be a tab, and a recipe indented
-// with spaces does not run. So the name decides before the text is looked at.
+// A Makefile is not a preference — its indentation **must** be a tab or the recipe does not
+// run — so the name decides before the text is looked at.
 const INDENT_TAB = /\b(makefile|gnumakefile|.*\.(mk|make))$/i;
 const INDENT_STEPS = [2, 4, 8];
-// Only the head of the file decides. A file whose first 2,000 lines are 4 spaces and whose
-// last 200 are 2 is a 4-space file; reading all of a 200 KB file on every open would cost
-// more than the answer is worth.
+// Only the head of the file decides: a file whose first 2,000 lines are 4 spaces and last 200
+// are 2 is a 4-space file, and reading all of 200 KB on every open costs more than the answer
+// is worth.
 const INDENT_LINES = 2000;
 const INDENT_SIZE = 8;
 
@@ -395,24 +366,19 @@ function indentOf(name, text) {
 
 // ── editing commands (spec 0044) ──────────────────────────────────────────────────────
 // `EditorState` gives `value`, `set_value`, `selected_range`, `set_selected_range` and
-// `replace` — no `undo`, no `move_cursor`, no `select_line`. So every command here is a pure
-// function of (text, selection) answering one of:
+// `replace` — no `undo`, no `move_cursor`, no `select_line`. So every command is a pure
+// function of (text, selection) answering `{ range, insert, select }` or `null`, and
+// `applyEdit` turns it into one `set_value` — one undo step per command.
 //
-//   { range, insert, select }   replace `range` with `insert`, then select `select`
-//   null                        nothing to do
-//
-// `applyEdit` turns that into one `set_value`, so the whole command is one undo step.
-//
-// The algorithms are `file-editor`'s (MIT), kept as pure functions so `node` can test them
-// without an editor: this file has no way to fake a keystroke.
+// `file-editor`'s algorithms (MIT), kept pure so `node` can test them: this file has no way
+// to fake a keystroke.
 
 const WORD_CHAR = /[\p{L}\p{N}_]/u;
 
-// The line comment of a language, by extension. A pair is wrapped around each line.
+// The line comment of a language, by extension; a pair is wrapped around each line.
 //
-// Markdown is deliberately absent (spec 0044): `<!-- -->` is valid inside a Markdown file and
-// renders as nothing, so commenting there *changes what the document says*. A refusal is the
-// honest answer; a guess is not.
+// Markdown is deliberately absent (spec 0044): `<!-- -->` is valid there and renders as
+// nothing, so commenting *changes what the document says*. A refusal is the honest answer.
 const COMMENT_SLASH = "c h cc cpp hpp cs dart go java js jsx mjs cjs ts tsx mts cts json jsonc json5 kt kts php rs scala scss less swift zig m mm proto groovy gradle";
 const COMMENT_HASH = "py rb sh bash zsh fish yaml yml toml conf cfg ini env r pl pm tcl nix tf hcl ex exs jl ps1 graphql gql properties gitignore dockerignore editorconfig";
 const COMMENT_DASH = "sql lua hs elm ada";
@@ -453,10 +419,9 @@ function wordAt(text, at) {
   return end > start ? { start, end } : null;
 }
 
-// The next place the selection's text appears, wrapping at the end — `Ctrl+D` (spec 0053).
-// A collapsed caret selects the word under it, which is what makes the chord usable without
-// selecting first. `null` when there is nowhere to go, so the chord does nothing rather than
-// re-selecting what is already selected.
+// The next place the selection's text appears, wrapping — `Ctrl+D` (spec 0053). A collapsed
+// caret selects the word under it, so the chord works without selecting first. `null` when
+// there is nowhere to go, rather than re-selecting what is already selected.
 function nextSame(text, sel) {
   if (sel.start === sel.end) {
     const word = wordAt(text, sel.start);
@@ -468,10 +433,9 @@ function nextSame(text, sel) {
   return at < 0 || at === sel.start ? null : { select: { start: at, end: at + needle.length } };
 }
 
-// Where an offset is, as 1-based line and column (spec 0053's `12:5` in the change line). The
-// host exposes no line/column, so it is counted from the text. `at` is clamped: a selection can
-// name an offset past the end after a truncating read, and `1:100` for a two-character file is
-// a lie a person would notice.
+// Where an offset is, as 1-based line and column (spec 0053's `12:5`). The host exposes no
+// line/column, so it is counted from the text. `at` is clamped: a selection can name an offset
+// past the end after a truncating read, and `1:100` for a two-character file is a visible lie.
 function position(text, at) {
   const end = Math.max(0, Math.min(text.length, at));
   let line = 1, from = 0;
@@ -479,16 +443,14 @@ function position(text, at) {
   return { line, column: end - from + 1 };
 }
 
-// A chord as a person reads it: `alt-f3` → `Alt+F3`, `ctrl-shift-g` → `Ctrl+Shift+G`,
-// `ctrl-/` → `Ctrl+/` (spec 0054).
+// A chord as a person reads it: `alt-f3` → `Alt+F3`, `ctrl-shift-g` → `Ctrl+Shift+G` (spec
+// 0054).
 //
-// **Not `file-editor`'s `formatShortcut`.** That one is 51 lines because it covers three
-// platforms' modifier glyphs (`⌘`, `⌥`, `⇧`), key sequences and a modifier-only stroke. This
-// panel shows one chord in one tooltip on one platform, so a smaller function is the honest
-// size — and it must not print `⌘` on a machine that has no such key.
+// **Not `file-editor`'s `formatShortcut`**: 51 lines because it covers three platforms'
+// modifier glyphs, key sequences and a modifier-only stroke. This panel shows one chord in one
+// tooltip on one platform, and it must not print `⌘` on a machine without that key.
 //
-// The order is the order people say them in, not the order they are written in: `Ctrl+Alt+X`
-// rather than `Alt+Ctrl+X`.
+// The order is how people say them, not how they are written: `Ctrl+Alt+X`.
 function chordLabel(chord) {
   const text = String(chord ?? "");
   if (!text) return "";
@@ -505,9 +467,9 @@ function chordLabel(chord) {
   return [...held, key].filter(Boolean).join("+");
 }
 
-// The chords `key()` handles itself, with no `keys.json` entry. `hint` consults these second,
-// because a tooltip for one of them would otherwise show nothing — and these cannot be
-// rebound by the person, so this table cannot drift from the binding: it **is** the binding.
+// The chords `key()` handles itself, with no `keys.json` entry. `hint` consults these second or
+// a tooltip would show nothing — and since they cannot be rebound, this table cannot drift
+// from the binding: it **is** the binding.
 const OWN = {
   find: "ctrl-f", close: "ctrl-w", save: "ctrl-s", comment: "ctrl-/", duplicate: "ctrl-shift-d",
   bold: "ctrl-b", italic: "ctrl-i", code: "ctrl-`", strike: "ctrl-alt-x", link: "ctrl-k",
@@ -515,13 +477,11 @@ const OWN = {
   "next-change": "alt-f3", "prev-change": "alt-shift-f3", undo: "ctrl-z",
 };
 
-// A tooltip that names its chord, looked up rather than typed out (spec 0054). A hard-coded
-// map would drift the first time someone rebinds; `keys()` is what is actually bound, and
-// `OWN` covers the chords this file binds itself. A command with neither gets no suffix,
-// which is correct — a button whose action has no chord should not claim one.
-//
-// A `keys` value with a space is a chord *sequence* (`ctrl-k ctrl-s`), which one tooltip line
-// cannot show, so it is skipped.
+// A tooltip that names its chord, looked up rather than typed out (spec 0054): a hard-coded
+// map drifts the first time someone rebinds. `keys()` is what is bound and `OWN` covers the
+// chords this file binds itself; a command with neither gets no suffix, which is right — a
+// button whose action has no chord should not claim one. A value with a space is a chord
+// *sequence* (`ctrl-k ctrl-s`), which one tooltip line cannot show, so it is skipped.
 function hint(text, command) {
   let bound = null;
   try { bound = keys().find((k) => k.action === `${MOD}.${command}` && !k.keys.includes(" ")); } catch {}
@@ -529,11 +489,10 @@ function hint(text, command) {
   return chord ? `${text} (${chordLabel(chord)})` : text;
 }
 
-// Puts `mark` on both sides of the selection, or takes it off when it is there already —
-// around the selection or just inside it. With nothing selected it is the word under the
-// cursor, and with no word there an empty pair with the cursor in it.
-//
-// The toggle is what makes `Ctrl+B` a door both ways rather than a one-way one.
+// Puts `mark` on both sides of the selection, or takes it off when already there — around the
+// selection or just inside it. With nothing selected it is the word under the cursor, and with
+// no word an empty pair with the cursor in it. The toggle is what makes `Ctrl+B` a door both
+// ways.
 function wrapMark(text, sel, mark) {
   const n = mark.length;
   let { start, end } = sel;
@@ -566,8 +525,8 @@ const PAIRS = { '"': '"', "'": "'", "`": "`", "(": ")", "[": "]", "{": "}", "<":
 const MD_PAIRS = { "*": "*", _: "_" };
 
 // The edit for `typed` over a selection: the selection goes between the pair and stays
-// selected, so typing the character again wraps it once more. null when the character opens
-// no pair, or nothing is selected.
+// selected, so typing the character again wraps it once more. Null when it opens no pair or
+// nothing is selected.
 function surroundPair(text, sel, typed, markdown) {
   const close = PAIRS[typed] ?? (markdown ? MD_PAIRS[typed] : undefined);
   if (close === undefined || sel.start === sel.end) return null;
@@ -576,17 +535,15 @@ function surroundPair(text, sel, typed, markdown) {
 }
 
 // The same thing after the fact. The editor consumes the keystroke, so by the time the mod
-// hears about it the selection is already replaced by the typed character; the only way back
-// is arithmetic on the two texts.
+// hears about it the selection is already replaced; the only way back is arithmetic on the
+// two texts.
 //
-// `before` and `after` are the text on either side of one change, `cursor` is where the
-// editor left the caret. Exactly one character was inserted at `cursor - 1`, so the number of
-// characters that vanished is `before.length - after.length + 1` — that is the selection the
-// typing replaced, and `before.slice(at, at + len)` is what it said.
+// `before`/`after` are the text either side of one change and `cursor` where the editor left
+// the caret. Exactly one character was inserted at `cursor - 1`, so the number that vanished
+// is `before.length - after.length + 1` — the selection the typing replaced.
 //
-// Returns the edit against `after`, or null when the change was not that shape (a paste, a
-// deletion, an auto-indent) — the guard is what keeps this from corrupting a file it
-// misread.
+// Answers the edit against `after`, or null when the change was not that shape (a paste, a
+// deletion, an auto-indent) — the guard that keeps it from corrupting a file it misread.
 function pairTyped(before, after, cursor, markdown) {
   if (!before || !after) return null;
   const at = cursor - 1;
@@ -596,12 +553,11 @@ function pairTyped(before, after, cursor, markdown) {
   if (close === undefined) return null;
   const len = before.length - after.length + 1;
   if (len < 1) return null;
-  // **A deletion is not a replacement** (spec 0060). `len` cannot tell them apart: removing
-  // `n` characters also gives `len = n + 1`, which reads as "one character typed over an
-  // `n`-character selection". Deleting the `]` of a task box then saw the `[` before it,
-  // wrapped the whole thing, and every further delete wrapped again — the reported
-  // `[[[[[ ]]]]]`. A single keystroke that removed text leaves `after` equal to `before`
-  // with one contiguous span cut out, so that is the test, and it is exact.
+    // **A deletion is not a replacement** (spec 0060). Removing `n` characters also gives `len
+    // = n + 1`, which reads as "one character typed over an `n`-character selection": deleting
+    // the `]` of a task box saw the `[` before it and wrapped, every further delete wrapped
+    // again (`[[[[[ ]]]]]`). A deletion leaves `after` equal to `before` with one contiguous
+    // span cut out, so that is the test — and it is exact.
   {
     let s = 0;
     while (s < after.length && before[s] === after[s]) s++;
@@ -650,9 +606,9 @@ function commentLines(text, sel, token) {
   return { range: span, insert: out, select };
 }
 
-// A Markdown link from the selection (spec 0054). A selected address becomes the target and
+// A Markdown link from the selection (spec 0054): a selected address becomes the target and
 // the cursor waits for the text; anything else becomes the text and `url` is selected, ready
-// to be typed over.
+// to type over.
 function linkAt(text, sel) {
   let { start, end } = sel;
   if (start === end) ({ start, end } = wordAt(text, start) ?? sel);
@@ -670,13 +626,13 @@ function linkAt(text, sel) {
 const ITEM = /^([ \t]*)(?:([-*+]|\d+[.)])[ \t]+(?:(\[[ xX]\])[ \t]+)?)?(.*)$/;
 
 // Makes the selected lines a list of `kind` — "bullet", "number" or "task" — or takes them
-// back out when every non-blank line already is one (spec 0054). Tasks are the exception:
-// a second press ticks them, a third un-ticks, because "make it a task" and "do it" are two
-// things a person wants from the same chord.
+// back out when every non-blank line already is one (spec 0054). Tasks are the exception: a
+// second press ticks, a third un-ticks, because "make it a task" and "do it" are two things
+// wanted from one chord.
 //
-// A mixed selection is made uniform rather than toggled: one bullet and one plain line become
-// two bullets, because that is what the selection asked for. Blank lines are left alone
-// unless the whole span is blank.
+// A mixed selection is made uniform rather than toggled — one bullet and one plain line become
+// two bullets, which is what the selection asked for. Blank lines are left alone unless the
+// whole span is blank.
 function list(text, sel, kind) {
   const span = linesOf(text, sel), rows = text.slice(span.start, span.end).split("\n");
   const parsed = rows.map((row) => {
@@ -704,11 +660,10 @@ function list(text, sel, kind) {
 
 // Every `http`/`https` address in the text, with its offsets (spec 0054).
 //
-// The edge cases are the reason this is a generator and not one regex: a trailing `.` or `,`
-// is punctuation rather than part of the address, a balanced `)` belongs to it and an
-// unbalanced one does not, and `http://` with no host is not an address at all. **Only
-// `http`/`https`** — handing a `file://` from file content to the system opener is a
-// different feature with a different risk, and `file-editor` refuses it for the same reason.
+// The edge cases are why this is a generator and not one regex: a trailing `.` or `,` is
+// punctuation, a balanced `)` belongs to the address and an unbalanced one does not, and
+// `http://` with no host is not an address. **Only `http`/`https`** — handing a `file://` from
+// file content to the system opener is a different feature with a different risk.
 function* urls(text) {
   for (const match of text.matchAll(/\bhttps?:\/\/[^\s<>"'`]+/gi)) {
     let url = match[0].replace(/[.,:;!?*]+$/, "");
@@ -730,9 +685,9 @@ function* urls(text) {
   }
 }
 
-// The address the selection touches, or null (spec 0054). Only the caret's own line is
-// scanned, because a selection spanning lines has no single address and matching one in the
-// neighbourhood would open something the person was not pointing at.
+// The address the selection touches, or null (spec 0054). Only the caret's line is scanned: a
+// selection spanning lines has no single address, and a neighbour's would open something the
+// person was not pointing at.
 function urlAt(text, sel) {
   const { start, end } = sel;
   const before = start > 0 ? Math.max(text.lastIndexOf("\n", start - 1), text.lastIndexOf("\r", start - 1)) + 1 : 0;
@@ -748,8 +703,8 @@ function urlAt(text, sel) {
 
 // A copy of the selected lines under them, with the selection in the copy.
 //
-// **Not a move.** Moving a line needs a chord, and every arrow chord is consumed by the
-// editor before a mod sees it (measured, spec 0044); cut and paste is the answer there.
+// **Not a move**: every arrow chord is consumed by the editor before a mod sees it (measured,
+// spec 0044), so cut and paste is the answer there.
 function duplicateLines(text, sel) {
   const span = linesOf(text, sel), block = text.slice(span.start, span.end);
   const shift = block.length + 1;
@@ -757,13 +712,12 @@ function duplicateLines(text, sel) {
     select: { start: sel.start + shift, end: sel.end + shift } };
 }
 
-// The edit that continues a Markdown list when Enter is pressed: `before` is the text up to
-// the cursor, `text` the whole text and `cursor` the offset. The `typed` slice is what the
-// editor just inserted, which must be the newline and nothing else — that is what tells an
-// Enter from a paste (a paste would carry more, or land elsewhere).
+// The edit that continues a Markdown list on Enter: `before` is the text up to the cursor,
+// `text` the whole text, `cursor` the offset. The `typed` slice must be the newline and
+// nothing else — that is what tells Enter from a paste.
 //
-// Numbered lists count on, and the items under the new one are renumbered so a list typed
-// "1. 1. 1." becomes "1. 2. 3.". A list already numbered that way is left alone.
+// Numbered lists count on, and the items under the new one renumber, so "1. 1. 1." becomes
+// "1. 2. 3.". A list already numbered that way is left alone.
 function continuedItem(before, text, cursor) {
   const typed = text.length - before.length;
   if (typed < 1 || cursor < typed) return null;
@@ -789,10 +743,9 @@ function continuedItem(before, text, cursor) {
       select: { start: from + lead.length, end: from + lead.length } };
   };
   if (!number) return done(marker, cursor, "");
-  // A numbered list counts on: the items under the new one each get the next number. They are
-  // the lines that follow with the same indent and a number, with what belongs to them (deeper
-  // lines, and a blank line when an item comes after it). A list numbered "1." all the way
-  // down is left like that.
+    // A numbered list counts on: the items under the new one each get the next number — the lines
+    // that follow with the same indent and a number, plus what belongs to them. A list numbered
+    // "1." all the way down is left alone.
   const n = Number(number[1]), sibling = /^(\d+)([.)])( .*|)$/;
   const lineEnd = (i) => { const e = text.indexOf("\n", i); return e < 0 ? text.length : e; };
   const body = (i) => { const row = text.slice(i, lineEnd(i)); return row.endsWith("\r") ? row.slice(0, -1) : row; };
@@ -816,27 +769,24 @@ function continuedItem(before, text, cursor) {
 //
 //   { kind: "added" | "changed" | "deleted", line, count, gone }
 //
-// `line` is 0-based in the **current** text, `count` is how many lines it covers there, and
-// `gone` is how many of the old lines it replaced or removed. Marks come in text order and no
-// two touch.
+// `line` is 0-based in the **current** text, `count` how many lines it covers there, `gone`
+// how many old lines it replaced. Marks come in text order and no two touch.
 //
-// This is `file-editor`'s `diff.compare` (MIT). It is not `git diff` output and does not parse
-// it: the baseline comes from `git show HEAD:<rel>` and the comparison happens here, so a
-// dirty buffer reports the marks it will have once saved — which is the useful answer while
-// typing, and needs no process per keystroke.
+// `file-editor`'s `diff.compare` (MIT). It does not parse `git diff`: the baseline comes from
+// `git show HEAD:<rel>` and the comparison happens here, so a dirty buffer reports the marks
+// it will have once saved — the useful answer while typing, with no process per keystroke.
 
 // A line ending of Windows is not part of its line, so a checkout that converts them is not
 // "every line changed".
 const diffSplit = (text) => text.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
 
-// More single-line edits than this between the two texts and the search gives up: everything
-// from the first difference to the last is then one mark. The search costs the square of it,
-// and 800 is where a 400 KB file stops being worth the precision.
+// Past this many single-line edits the search gives up and everything from the first
+// difference to the last is one mark. The search costs the square of it, and 800 is where a
+// 400 KB file stops being worth the precision.
 const MOST_EDITS = 800;
 
-// Myers' shortest edit script from `a` to `b` (arrays of numbers). Answers, for `b`, which of
-// its items are new (`added[y]`) and how many items of `a` are gone before each (`gone[y]`),
-// or null when it would take more than `MOST_EDITS` edits.
+// Myers' shortest edit script from `a` to `b`. For `b`: which items are new (`added[y]`) and
+// how many of `a` are gone before each (`gone[y]`); null past `MOST_EDITS`.
 function diffScript(a, b) {
   const n = a.length, m = b.length, cap = Math.min(n + m, MOST_EDITS), off = cap + 1;
   const v = new Int32Array(2 * cap + 3), trace = [];
@@ -865,10 +815,9 @@ function diffScript(a, b) {
   return { added, gone };
 }
 
-// The marks of `after` against `before`, and how many lines `after` has.
-//
-// The common prefix and suffix are trimmed first: the usual case is a few edited lines in a
-// big file, and that is what makes it cheap enough to run 200ms after a keystroke.
+// The marks of `after` against `before`, and how many lines `after` has. The common prefix and
+// suffix are trimmed first — the usual case is a few edited lines in a big file, which is what
+// makes it cheap enough to run 200 ms after a keystroke.
 function diffMarks(before, after) {
   const a = diffSplit(before), b = diffSplit(after), lines = b.length;
   let lo = 0, ea = a.length, eb = b.length;
@@ -899,10 +848,9 @@ function diffMarks(before, after) {
   return { marks, lines };
 }
 
-// The offset of a line's first character, clamped to the text. Line 0 is offset 0, a line past
-// the end answers `text.length`, and CRLF answers the position after the `\n` rather than
-// between the two bytes. Shared by `markRange` and the two overshoots of a jump (spec 0050) so
-// "where a line starts" has one definition.
+// The offset of a line's first character, clamped: line 0 is 0, a line past the end answers
+// `text.length`, and CRLF answers after the `\n`. Shared by `markRange` and the jump overshoots
+// (spec 0050), so "where a line starts" has one definition.
 function markLineStart(text, line) {
   let at = 0;
   for (let i = 0; i < line; i++) {
@@ -913,10 +861,9 @@ function markLineStart(text, line) {
   return at;
 }
 
-// Where a mark's lines are in the text, as `{start, end}` UTF-16 offsets: from the first one's
-// start to the last one's end, without its line break. A `deleted` mark has no line of its
-// own in the new text, so it answers a collapsed caret at the line it was removed before —
-// which is where a person looking for it would put the cursor.
+// Where a mark's lines are, as `{start, end}` UTF-16 offsets — first line's start to last
+// line's end, without the break. A `deleted` mark has no line of its own, so it answers a
+// collapsed caret where it was removed, which is where a person would look for it.
 function markRange(text, mark) {
   const start = markLineStart(text, mark.line);
   let end = start;
@@ -948,8 +895,8 @@ function markSay(mark) {
 }
 
 // ── tabs ──────────────────────────────────────────────────────────────────────────────
-// The four bulk closes, in the order the menu shows them. The first is also what `Ctrl+W`
-// does, which is why it is a name rather than a special case at the call site.
+// The four bulk closes, in menu order. The first is also what `Ctrl+W` does, which is why it
+// is a name rather than a special case at the call site.
 const TAB_ACTIONS = [
   // Reveal first: it is the one action that does not end in a close, so it belongs above the
   // destructive ones rather than between them (spec 0065).
@@ -962,11 +909,10 @@ const TAB_ACTIONS = [
 ];
 
 // What a close acts on (spec 0042). `target` is the tab that was right-clicked, **not** the
-// active one: right-clicking a background tab and choosing "Close Others" has to keep that
-// tab, which is the one the person was pointing at.
+// active one: "Close Others" on a background tab has to keep that tab.
 //
-// A pinned tab is skipped by every bulk close and kept by `close`. That is the whole point
-// of pinning: an explicit close still works, a sweep does not take it by surprise.
+// A pinned tab is skipped by every bulk close and kept by `close` — the whole point of
+// pinning: an explicit close still works, a sweep does not take it by surprise.
 function closeTargets(docs, target, action) {
   if (!target) return [];
   if (action === "close") return [target];
@@ -979,25 +925,24 @@ function closeTargets(docs, target, action) {
   return [];
 }
 
-// Pinned tabs first, each group in the order the tabs were opened. Sorting by `seq` rather
-// than by position in the array is what makes a second toggle put a tab back where it was
-// instead of at the front of the unpinned run. `true` sorts first, so pinned is `b - a`.
+// Pinned tabs first, each group in opening order. Sorting by `seq` rather than array position
+// is what makes a second toggle put a tab back where it was. `true` sorts first, so pinned is
+// `b - a`.
 function pinOrder(docs) {
   return docs.slice().sort((a, b) =>
     (Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))) || ((a.seq ?? 0) - (b.seq ?? 0)));
 }
 
-// Where a dragged tab lands (spec 0048). `widths` is every tab's width in strip order,
-// `from` the dragged one's index, and `at` the pointer in the strip's content coordinates.
-// The answer is the number of tabs whose **midpoint** is left of the pointer, not counting
-// the dragged one — which is also the index to insert at, for a move left or right alike.
+// Where a dragged tab lands (spec 0048). `widths` is every tab's width in strip order, `from`
+// the dragged one's index, `at` the pointer in content coordinates. The answer is the number
+// of tabs whose **midpoint** is left of the pointer, not counting the dragged one — also the
+// index to insert at, left or right alike.
 //
-// A press answers `from` with no threshold: the pointer is inside the tab, so every tab
-// before it has its midpoint left of the pointer and every tab after has it right. That is
-// why a click cannot reorder, and why no "did it move 3px" flag is needed on top.
+// A press answers `from` with no threshold, because the pointer is inside the tab: that is why
+// a click cannot reorder, and why no "did it move 3px" flag is needed.
 //
-// `lo`/`hi` are the slots the drag may land in. Pinned tabs are first and a drag does not
-// pin, so an unpinned tab is stopped at the boundary (spec 0048).
+// `lo`/`hi` are the slots the drag may land in: pinned tabs are first and a drag does not pin,
+// so an unpinned tab stops at the boundary.
 function tabSlot(widths, from, at, gap, lo, hi) {
   const n = widths.length;
   if (!n) return from;
@@ -1011,13 +956,10 @@ function tabSlot(widths, from, at, gap, lo, hi) {
   return Math.max(lo, Math.min(hi, count));
 }
 
-// The shortest label that tells two open files apart (spec 0042), taken from
-// `file-editor`'s `edit.tabLabels()`. `rel` is relative to the folder, so the parents are
-// the part of the path that is visible in the tree anyway.
-//
-// Grouped by base name, because that is what a tab would show: two `index.ts` in different
-// folders both read "index.ts" and neither says which is which. A group of one keeps its
-// bare name, so nothing changes for the common case.
+  // The shortest label that tells two open files apart (spec 0042), from `file-editor`'s
+  // `edit.tabLabels()`. Grouped by base name, because that is what a tab shows: two
+  // `index.ts` in different folders both read "index.ts". A group of one keeps its bare name,
+  // so nothing changes in the common case.
 function tabLabels(docs) {
   const out = new Map(), groups = new Map();
   const nameOf = (rel) => rel.slice(rel.lastIndexOf("/") + 1);
@@ -1069,36 +1011,33 @@ function shortestUnique(rel, name, seen) {
   return rel;
 }
 
-// What to do about a document whose file changed on disk (spec 0043). Pure, so the decision
-// can be tested without a panel: `null` means nothing to do, `"reload"` means the editor can
-// simply take the new text, and `"changed"` means the person has to choose.
+// What to do about a document whose file changed on disk (spec 0043). Pure, so it is testable
+// without a panel: `null` nothing to do, `"reload"` the editor can take the new text,
+// `"changed"` the person has to choose.
 //
-// The three skips are all "there is nothing to compare against":
-//   * a commit's version was read from git, and a working-tree write does not touch it;
-//   * `base === null` is a truncated read or a remote folder, where a save is refused anyway;
-//   * a document being written right now is about to set `base` to what the read would find.
+// The three skips are all "nothing to compare against": a commit's version was read from git;
+// `base === null` is a truncated read or a remote folder, where saving is refused anyway; and
+// a document being written right now is about to set `base` to what the read would find.
 function noticeFor(doc, text) {
   if (!doc || doc.fileRev !== null) return null;
   if (doc.base === null) return null;
   if (doc.saving) return null;
-  // The same text the panel already has: the usual case, because `save()` writes the file and
-  // the watch then reports it. Returning null here is what keeps a save from raising a notice
-  // about itself.
+    // The same text the panel already has — the usual case, since `save()` writes the file and
+    // the watch reports it. Answering null is what keeps a save from raising a notice about
+    // itself.
   if (text === null || text === doc.base) return null;
   return doc.dirty ? "changed" : "reload";
 }
 
-// The open documents a watch batch is about (spec 0043). `relTo` strips the `\\?\` prefix the
-// watch reports and folds Windows case **for the comparison it makes**, but it returns the
-// path in the spelling it was given — measured: `relTo("C:/proj", "C:/PROJ/A.TS")` answers
-// `"A.TS"`, while the document's `rel` is `"a.ts"`. So the match here folds too, or a path that
-// differs only in case would find nothing.
+// The open documents a watch batch is about (spec 0043). `relTo` strips the `\\?\` prefix and
+// folds Windows case for its own comparison but returns the spelling it was given (measured:
+// `relTo("C:/proj", "C:/PROJ/A.TS")` answers `"A.TS"` while the document's `rel` is `"a.ts"`),
+// so the match folds too, or a path differing only in case finds nothing.
 //
-// Two kinds are left out, and for different reasons. A **commit's version** was read from git,
-// so a working-tree write does not touch it. A document with **no `base`** is a truncated read,
-// a folder on another machine, or one still being read — there is nothing to compare against,
-// and a save is refused anyway. An image is the exception to that second rule: it never had a
-// `base` because it never went through the text read, and re-staging it is the whole point.
+// Two kinds are left out: a **commit's version** was read from git, which a working-tree write
+// does not touch, and a document with **no `base`** has nothing to compare against (a save is
+// refused anyway). An image is the exception to the second — it never went through the text
+// read, and re-staging it is the whole point.
 function docsInBatch(docs, root, paths) {
   // Windows paths are case-insensitive and POSIX ones are not. Read from the root, the same way
   // `relTo` decides, so the two agree about which file this is.
@@ -1159,18 +1098,14 @@ function draftPrune() {
   for (const d of draftAll().slice(DRAFT_KEEP)) { try { localStorage.removeItem(d.key); } catch {} }
 }
 
-// Deletes several paths at once. Windows gets **one** PowerShell process for the whole list
-// (spec 0036): `removePath` is one process per path, and start-up is 202–220 ms (`RECIPE.md`),
-// so ten files was two seconds of process launches before any work. Measured: two paths in
-// one process, 642 ms, against 2 × ~400 ms serial, and the gap grows with the count.
+// Deletes several paths at once, as **one** PowerShell process (spec 0036): start-up is
+// 202–220 ms (`RECIPE.md`), so ten files was two seconds of launches before any work.
+// Measured: two paths in one process 642 ms, against 2 × ~400 ms serial.
 //
-// `entries` is `{ abs, dir, link }`. The answer is a `Map` from `abs` to the failure message,
-// empty when everything went — the caller already reports per path, and a batch must not lose
-// that: one locked file has to leave the other nine deleted and say which one stayed.
-//
-// The list is passed as a PowerShell array literal and the loop runs inside the one process.
-// Paths are emitted as `OK<TAB>path` / `FAIL<TAB>path<TAB>message` rather than as an exit
-// code, because the exit code is one number for the whole batch.
+// `entries` is `{ abs, dir, link }`; the answer is a `Map` from `abs` to the failure message,
+// so one locked file leaves the other nine deleted and says which one stayed. Paths come back
+// as `OK<TAB>path` / `FAIL<TAB>path<TAB>message` rather than an exit code, which is one number
+// for the whole batch.
 async function removePaths(entries, on) {
   const failed = new Map();
   // Where each entry went, by absolute path. Only Windows has a bin to point at; the other
@@ -1186,14 +1121,12 @@ async function removePaths(entries, on) {
     }
     return { failed, binned };
   }
-  // `DeleteDirectory` and `DeleteFile` are different calls, so each entry carries `d` or `f`.
-  // A symlink is unlinked, never followed — `DeleteFile` on a link removes the link.
-  //
-  // The bin path is answered per entry, because an undo needs it and `DeleteFile` does not
-  // return one. It cannot be derived from the call; it has to be looked up afterwards. So
-  // the entry is looked for by (original folder, name) **before and after** the delete, and
-  // the one path that is new is the one this call made. Comparing the two lists rather than
-  // taking the newest match is what makes a second `a.txt` land on the right entry.
+    // `DeleteDirectory` and `DeleteFile` are different calls, so each entry carries `d` or `f`;
+    // a symlink is unlinked, never followed. The bin path is answered per entry because an undo
+    // needs it and `DeleteFile` does not return one — it has to be looked up afterwards, so the
+    // entry is found by (folder, name) **before and after**, and the one path that is new is
+    // the one this call made. Comparing the lists, rather than taking the newest match, is what
+    // makes a second `a.txt` land on the right entry.
   const spec = entries.map((e) => `@{p=${psQuote(e.abs)};d=${e.dir && !e.link ? "$true" : "$false"}}`).join(",");
   const script = `& { [Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference='Continue'; Add-Type -AssemblyName Microsoft.VisualBasic; ` +
     `$shell = New-Object -ComObject Shell.Application; $bin = $shell.NameSpace(10); ` +
@@ -1233,18 +1166,17 @@ async function removePaths(entries, on) {
   return { failed, binned };
 }
 
-// Deletes a file or a folder. Recoverable by default: on Windows it goes to the
-// Recycle Bin and on macOS to the Trash, so a mis-aimed Delete is not the end of
-// the file. Only Linux falls back to a plain unlink, since a trash CLI is not
-// something to depend on.
+// Deletes a file or a folder, recoverable by default: Windows uses the Recycle Bin and macOS
+// the Trash, so a mis-aimed Delete is not the end of the file. Only Linux falls back to a
+// plain unlink, since a trash CLI is not something to depend on.
 //
-// A symlink is unlinked, never followed: removing a link must not take the folder
-// it points at with it. `dir` comes from the tree, which stats the entry already.
+// A symlink is unlinked, never followed — removing a link must not take the folder it points
+// at with it. `dir` comes from the tree, which has the entry already.
 async function removePath(abs, on, dir, link) {
   if (windows(on)) {
-    // FileSystem.DeleteFile / DeleteDirectory with SendToRecycleBin. A param block
-    // takes the path as a literal string (no -Path globbing), and -ErrorAction Stop
-    // makes a failure set the exit code: a .NET call alone would report success.
+        // `DeleteFile` / `DeleteDirectory` with `SendToRecycleBin`. A param block takes the path as
+        // a literal string (no globbing), and `-ErrorAction Stop` makes a failure set the exit
+        // code — a .NET call alone would report success.
     const call = dir && !link ? "DeleteDirectory" : "DeleteFile";
     const r = await exec("powershell", ["-NoProfile", "-Command",
       `& { param($p) $ErrorActionPreference='Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::${call}($p,'OnlyErrorDialogs','SendToRecycleBin') } ${psQuote(abs)}`]);
@@ -1267,17 +1199,13 @@ async function removePath(abs, on, dir, link) {
   if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot delete this");
 }
 
-// Puts an entry back from the Recycle Bin. `bin` is the path inside the bin, from
-// `removePaths`; `abs` is where it came from and where it has to go back to.
-//
-// Two measured traps shape this (spec 0055 item 3):
+// Puts an entry back from the Recycle Bin: `bin` is its path inside the bin, `abs` where it
+// came from. Two measured traps (spec 0055 item 3):
 //
 //  - The verb's **name is localised** (`还原(&E)` on a Chinese Windows), so it is reached by
-//    index 0 and never by name. `InvokeVerb("ESTORE")` — the English spelling — silently
-//    does nothing.
-//  - Restoring onto a name that is **already taken fails silently**: the file stays in the
-//    bin, the existing file is untouched, and nothing reports an error. So the conflict is
-//    checked here, before the restore, and refused with a reason.
+//    index 0, never by name — `InvokeVerb("ESTORE")` silently does nothing.
+//  - Restoring onto a taken name **fails silently**: the file stays in the bin, nothing
+//    reports an error. So the conflict is checked here and refused with a reason.
 //
 // The answer is the failure message, or null when the entry came back.
 async function restoreBinned(bin, abs, on) {
@@ -1296,16 +1224,14 @@ async function restoreBinned(bin, abs, on) {
   return null;
 }
 
-// `cmd` reads a forward slash as a switch, so `C:/a/b` is parsed as `C:` plus switches and
-// the move fails with "the system cannot find the path". Every path handed to `cmd` goes
-// through this; `exec`'s array form then quotes spaces and CJK correctly.
+// `cmd` reads a forward slash as a switch, so `C:/a/b` parses as `C:` plus switches and the
+// move fails with "the system cannot find the path". Every path given to `cmd` goes through
+// this; `exec`'s array form then quotes spaces and CJK correctly.
 const winPath = (p) => String(p).replace(/\//g, "\\");
 
-// Moves or copies one path. `cmd` rather than PowerShell: the same verbs cost 15–22 ms
-// against PowerShell's 202–220 ms just to start, and this runs once per entry in a paste.
-// The arguments go to `exec` as an array, never as one quoted `/c` string — hand quoting
-// is what broke names with a space or a CJK character (`a b.txt`, `中文 名.txt`); the
-// array form quotes them correctly.
+// Moves or copies one path with `cmd`: the verbs cost 15–22 ms against PowerShell's 202–220 ms
+// just to start. Arguments go to `exec` as an array, never one quoted `/c` string — hand
+// quoting is what broke `a b.txt` and `中文 名.txt`.
 async function movePath(from, to, on) {
   if (windows(on)) {
     const r = await exec("cmd", ["/c", "move", "/y", winPath(from), winPath(to)], { cwd: home() });
@@ -1332,14 +1258,13 @@ async function copyPath(from, to, on, dir) {
   if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot copy this");
 }
 
-// The system clipboard, as a file list. `write_to_clipboard` in the runtime is text only
-// (measured: no CF_HDROP), so the file form needs the Windows clipboard through
-// PowerShell. `effect` 2 is a cut (Preferred DropEffect), 1 a copy — the value Explorer
-// reads to decide between move and copy on Paste. One process per copy, ~300 ms, paid on
-// the gesture rather than per file.
+// The system clipboard as a file list. The runtime's `write_to_clipboard` is text only
+// (measured: no CF_HDROP), so the file form goes through PowerShell. `effect` 2 is a cut, 1 a
+// copy — the Preferred DropEffect Explorer reads on Paste. One process per copy, ~300 ms,
+// paid on the gesture rather than per file.
 //
-// Our own text goes on the text clipboard as well, so pasting into an editor gives the
-// paths. The two formats do not conflict: they are different clipboard entries.
+// Our text goes on the text clipboard too, so pasting into an editor gives the paths. The two
+// formats are different clipboard entries and do not conflict.
 function psList(paths) {
   return paths.map((p) => psQuote(winPath(p))).join(",");
 }
@@ -1398,13 +1323,12 @@ function freeName(name, taken, dir, foldCase = false) {
 }
 
 // The name a **duplicate** gets (spec 0062): `a copy.txt`, then `a copy 2.txt`. Upstream's
-// rule, and better than `freeName` for this act — a paste says "another file of this name"
-// (`a (2).txt`), a duplicate says "this file, again" (`a copy.txt`). Two words, two acts.
+// rule, and better than `freeName` here — a paste says "another file of this name"
+// (`a (2).txt`), a duplicate says "this file, again".
 //
-// `copy` is stripped and re-counted so names do not grow: `a copy.txt` duplicates to
-// `a copy 2.txt`, never `a copy copy.txt`. `dot > 0` is what keeps a leading dot from being
-// an extension separator — `.gitignore` becomes `.gitignore copy`, not ` copy.gitignore` —
-// and a folder passes `dir` so a name with a dot in it stays whole.
+// `copy` is stripped and re-counted so names do not grow: `a copy.txt` duplicates to `a copy
+// 2.txt`. `dot > 0` keeps a leading dot from being an extension separator (`.gitignore`
+// becomes `.gitignore copy`), and a folder passes `dir` so a dotted name stays whole.
 function copyName(name, dir) {
   const dot = dir ? -1 : name.lastIndexOf(".");
   const stem = dot > 0 ? name.slice(0, dot) : name;
@@ -1413,10 +1337,9 @@ function copyName(name, dir) {
   return again ? { stem: again[1], ext, n: Number(again[2] ?? 1) + 1 } : { stem, ext, n: 1 };
 }
 
-// The first name in that series that is free, walked upward against the **real** listing.
-// Without the walk three duplicates of one file are three attempts at `a copy.txt`, and only
-// the last one wins. `taken` holds plain names (not paths) so the caller decides how a folder
-// keys them; `foldCase` is on for Windows, where `A COPY.TXT` is the same name.
+// The first free name in that series, walked upward against the **real** listing: without the
+// walk, three duplicates are three attempts at `a copy.txt` and only the last wins. `taken`
+// holds plain names so the caller decides how a folder keys them; `foldCase` for Windows.
 function duplicateName(name, dir, taken, foldCase = false) {
   const { stem, ext, n } = copyName(name, dir);
   const has = (candidate) => taken.has(foldCase ? candidate.toLowerCase() : candidate);
@@ -1427,29 +1350,18 @@ function duplicateName(name, dir, taken, foldCase = false) {
   return `${stem} copy ${Date.now()}${ext}`;
 }
 
-// A batch of copies or moves, as **one** process (spec 0039).
+// A batch of copies or moves, as **one** process (spec 0039). Measured on 24 × 2 KB files:
+// one process per file 1291 ms, four at once 1306 ms, one process for the batch 531 ms.
+// Concurrency bought nothing — the processes only queued for the same CPU.
 //
-// The shape this replaces was one process per file, and then a version that ran four of
-// those processes at once. Both are wrong for the same reason: a paste of 24 files is 24
-// process launches, and the launch is the cost. Measured on 24 × 2 KB files through this
-// mod's own `exec`: one process per file 1291 ms, four at a time 1306 ms, **one process for
-// the batch 531 ms**. Concurrency bought nothing because the processes were only queueing
-// for the same CPU, and at four it was slower than two.
+// `entries` is `{ abs, dest, dir }`; the answer is a `Map` from `abs` to the failure message,
+// so one locked file leaves the other nine copied and says which one stayed.
 //
-// `entries` is `{ abs, dest, dir }`. The answer is a `Map` from `abs` to the failure
-// message, empty when everything went — the caller reports per path, and a batch must not
-// lose that: one locked file has to leave the other nine copied and say which one stayed.
-//
-// Two checks are done in the script rather than in JS, because both are races that JS
-// cannot win from here:
-//
-//  - `Test-Path` on the source. Without it `Copy-Item` treats a missing path as a wildcard
-//    pattern and copies nothing while reporting success — measured: a batch with one
-//    nonexistent source printed OK for it.
-//  - `Test-Path` on the destination. `Copy-Item` into an existing folder **merges** it, so
-//    a paste whose name was already taken would silently mix two folders. `freeName` already
-//    picks a free name; this is the guard for the case where something appeared between the
-//    listing and the copy.
+// Two `Test-Path` checks run in the script, because both are races JS cannot win from here:
+// on the source (`Copy-Item` treats a missing path as a wildcard and reports success —
+// measured), and on the destination (`Copy-Item` into an existing folder **merges** it, so a
+// taken name would silently mix two folders; `freeName` already picks one, this guards the
+// gap between the listing and the copy).
 async function copyPaths(entries, on) {
   const failed = new Map();
   if (!entries.length) return failed;
@@ -1494,10 +1406,10 @@ async function copyPaths(entries, on) {
   return failed;
 }
 
-// A cut, as one process: copy every entry, then remove the sources that arrived. Removing
-// only after the copy is reported OK is what keeps a failed move from losing the file — the
-// old code used `cmd move`, which is a rename and fails across volumes, and `robocopy /MOVE`
-// was measured to leave the source of a folder in place while reporting success.
+// A cut, as one process: copy every entry, then remove the sources that arrived. Removing only
+// after the copy reports OK is what keeps a failed move from losing the file — `cmd move` is a
+// rename and fails across volumes, and `robocopy /MOVE` left a folder's source in place while
+// reporting success (measured).
 async function movePaths(entries, on) {
   const failed = new Map();
   if (!entries.length) return failed;
@@ -1538,10 +1450,9 @@ async function movePaths(entries, on) {
   return failed;
 }
 
-// Reserves a free name per clipboard item, in clipboard order. Separate from the copy so a
-// name cannot be handed out twice: two files called `a.txt` from different folders must
-// land as `a.txt` and `a (2).txt`, and the second must not be planned before the first has
-// claimed its name.
+// Reserves a free name per clipboard item, in order, before the copy: a name cannot be handed
+// out twice, so two `a.txt` from different folders land as `a.txt` and `a (2).txt`, and the
+// second is not planned before the first claims its name.
 function planPaste(paths, root, into, cut, taken, foldCase = false) {
   const jobs = [];
   for (const abs of paths) {
@@ -1555,10 +1466,9 @@ function planPaste(paths, root, into, cut, taken, foldCase = false) {
   return jobs;
 }
 
-// Drops paths whose parent is also in the batch. Moving `dir` and `dir/file` in one cut
-// would have the second fail — its source left with the first — and copy a file that no
-// longer exists. The old code did not guard this: it ran one at a time and reported the
-// second as an error.
+// Drops paths whose parent is in the batch too: moving `dir` and `dir/file` would leave the
+// second's source gone with the first. The old code ran one at a time and reported it as an
+// error.
 function topMost(jobs) {
   return jobs.filter((job) => !jobs.some((other) => other !== job &&
     job.src.startsWith(other.src + "/")));
@@ -1566,14 +1476,13 @@ function topMost(jobs) {
 
 
 async function listDir(path, on) {
-  // The fast path: names and "is a directory" in a millisecond or two. `size` is left
-  // null for the size pass to fill, and `link` is false because `Dirent` does not report
-  // reparse points — a symlink shows its `↪` once that pass has run.
-  //
-  // `repo` marks a folder that holds a `.git` entry, which is what spec 0059 needs to know
-  // before it asks git anything. The name is already in the listing this call is walking, so
-  // the flag costs nothing here — but it costs a `git rev-parse` per candidate later, which
-  // is why it is recorded at all rather than guessed at.
+    // The fast path: names and "is a directory" in a millisecond or two. `size` is null for the
+    // size pass, and `link` false because `Dirent` does not report reparse points — a symlink
+    // shows its `↪` once that pass runs.
+    //
+    // `repo` marks a folder holding a `.git`, which spec 0059 needs before it asks git anything.
+    // The name is already in the listing being walked, so the flag is free here — and it saves a
+    // `git rev-parse` per candidate later, which is why it is recorded rather than guessed.
   try {
     const dirents = await readdir(path, { withFileTypes: true });
     const list = [], repos = new Set();
@@ -1587,9 +1496,9 @@ async function listDir(path, on) {
     return { entries: sortEntries(list), more: false, repo };
   } catch { /* fall through to the process paths below */ }
   if (windows(on)) {
-    // `.git` is listed here rather than filtered, so the folder's own repository state can be
-    // read from the same call; it is dropped from `entries` below. `gitMarker` on a child is
-    // its own `.git` — spec 0059's candidate list, with no extra process.
+        // `.git` is listed rather than filtered, so the folder's own repository state comes from
+        // the same call; it is dropped from `entries` below. A child's `gitMarker` is its own
+        // `.git` — spec 0059's candidate list, with no extra process.
     const r = await exec("powershell", ["-NoProfile", "-Command", `& { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Select-Object -First ${PER_FOLDER + 2} | ForEach-Object { $rp = [bool]($_.Attributes -band [IO.FileAttributes]::ReparsePoint); @{ name=$_.Name; dir=($_.PSIsContainer -and -not $rp); link=$rp; size=$(if ($_.PSIsContainer) {0} else {$_.Length}) } }) | ConvertTo-Json -Compress } ${psQuote(path)}`]);
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
     const raw = JSON.parse(r.stdout || "[]"), all = Array.isArray(raw) ? raw : [raw];
@@ -1598,9 +1507,9 @@ async function listDir(path, on) {
     if (repo) for (const e of list) if (e.dir) e.maybeRepo = true;
     return { entries: sortEntries(list), more: all.filter((e) => e.name !== ".git").length > PER_FOLDER, repo };
   }
-  // One stat call for the folder: GNU's -c, else BSD's -f. "/" can't be in a name, so it splits.
-  // `.git` is kept in the listing for the same reason as the Windows branch above: it is the
-  // folder's own repository marker, and it is dropped from `entries` after being read.
+    // One stat call for the folder: GNU's `-c`, else BSD's `-f`. "/" cannot be in a name, so it
+    // splits. `.git` is kept for the same reason as the Windows branch — it is the folder's own
+    // repository marker — and dropped from `entries` after being read.
   const script = `cd "$1" 2>/dev/null || exit 3; set --; for p in * .[!.]* ..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; set -- "$@" "$p"; [ $# -gt ${PER_FOLDER + 2} ] && break; done; [ $# -eq 0 ] && exit 0; if stat -c %s . >/dev/null 2>&1; then stat -c '%F/%s/%n' -- "$@"; else stat -f '%HT/%z/%N' -- "$@"; fi; exit 0`;
   const r = await exec("sh", ["-c", script, NAME, path], { on });
   if (r.code === 3) throw new Error("Cannot open this folder");
@@ -1618,9 +1527,43 @@ async function listDir(path, on) {
 }
 const sortEntries = (list) => list.sort((a, b) => Number(b.dir) - Number(a.dir) || collator.compare(a.name, b.name));
 
+// The project's file list, for search (spec 0029), native first (spec 0070).
+//
+// `readdir` answers in ~1 ms on a project root and the whole walk in 0.8 ms; the PowerShell
+// branch below costs 531 ms on the same tree, paid on the **first keystroke** of every query
+// and again whenever `this.index` is dropped — the difference between "type and wait half a
+// second" and "type and see".
+//
+// The two process branches are kept: `readdir` is gated by the host's `capabilities.fs.read`
+// (measured: read is granted, `mkdir` is not), and a remote folder has no local filesystem at
+// all. If the native walk answers null, the behaviour is exactly what it was before.
+async function walkNative(root, prune, depth) {
+  // An explicit stack, not recursion, so a deep tree cannot blow the stack. Same ceilings as
+  // the process branches (40,000 paths, the depth limit) and pruning **by name at any depth**
+  // — `node_modules` three levels down is still `node_modules`.
+  const dirs = new Set(), all = [], skip = new Set(prune);
+  const stack = [["", 0]];
+  try {
+    while (stack.length) {
+      const [rel, d] = stack.pop();
+      const list = await readdir(join(root, rel), { withFileTypes: true });
+      for (const e of list) {
+        if (skip.has(e.name)) continue;
+        if (all.length >= 40000) return { dirs, all };
+        const path = rel ? `${rel}/${e.name}` : e.name;
+        all.push(path);
+        if (e.isDirectory() && d < depth) { dirs.add(path); stack.push([path, d + 1]); }
+      }
+    }
+    return { dirs, all };
+  } catch { return null; }
+}
+
 async function buildIndex(root, on) {
   const atHome = root === home() || root === "/";
   const depth = atHome ? 5 : 12;
+  const native = await walkNative(root, atHome ? [...PRUNE, ...HOME_PRUNE] : PRUNE, depth);
+  if (native) return native;
   if (windows(on)) {
     const r = await exec("powershell", ["-NoProfile", "-Command", `& { param($p) $b = (Resolve-Path -LiteralPath $p).Path.TrimEnd('\\'); Get-ChildItem -LiteralPath $b -Recurse -Force -Depth ${depth} -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '[\\\\/](\\.git|node_modules|target|\\.venv|__pycache__|dist|\\.next)([\\\\/]|$)' } | Select-Object -First 40000 | ForEach-Object { $(if ($_.PSIsContainer) {'d'} else {'f'}) + ($_.FullName.Substring($b.Length + 1) -replace '\\\\', '/') } } ${psQuote(root)}`]);
     const dirs = new Set(), all = [];
@@ -1640,6 +1583,41 @@ async function buildIndex(root, on) {
     if (inDirs) dirs.add(rel);
   }
   return { dirs, all };
+}
+
+// Sizes for several folders in one process (spec 0070). PowerShell start is ~270 ms of the
+// ~655 ms a single folder used to cost, so batching is the whole win; the `Get-ChildItem` calls
+// inside are the same listings as before.
+//
+// The output is one line per file, `dir\tname\tsize\tlink`, because a tab cannot appear in a
+// file name on any platform this runs on and `ConvertTo-Json` of a nested map would need a
+// second parse pass. `link` is the reparse-point flag, which `readdir` cannot report.
+async function readSizes(root, dirs, on) {
+  const out = new Map();
+  if (!dirs.length) return out;
+  if (windows(on)) {
+    const body = dirs.map((dir) => `& { param($p) Get-ChildItem -LiteralPath $p -File -Force -ErrorAction SilentlyContinue | ForEach-Object { "{0}\`t{1}\`t{2}\`t{3}" -f ${psQuote(dir)}, $_.Name, $_.Length, ([bool]($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) } } ${psQuote(join(root, dir))}`).join("; ");
+    const r = await exec("powershell", ["-NoProfile", "-Command", body]);
+    for (const line of r.stdout.split(/\r?\n/)) {
+      const parts = line.split("\t");
+      if (parts.length < 3) continue;
+      const [dir, name, size, link] = parts;
+      if (!out.has(dir)) out.set(dir, new Map());
+      out.get(dir).set(name, { size: Number(size) || 0, link: link === "True" });
+    }
+    return out;
+  }
+  // POSIX: one `stat` per folder is still one process total, and `%s/%n` splits on the first
+  // slash because a name cannot contain one.
+  const script = `for d in "$@"; do echo "@@$d"; cd "$d" 2>/dev/null || continue; stat -c '%s/%n' -- * 2>/dev/null; done`;
+  const r = await exec("sh", ["-c", script, NAME, ...dirs.map((dir) => join(root, dir))], { on });
+  let cur = null;
+  for (const line of r.stdout.split("\n")) {
+    if (line.startsWith("@@")) { cur = line.slice(2); out.set(cur, out.get(cur) ?? new Map()); continue; }
+    const at = line.indexOf("/");
+    if (cur && at > 0) out.get(cur).set(line.slice(at + 1), { size: Number(line.slice(0, at)) || 0, link: false });
+  }
+  return out;
 }
 
 // ── git ────────────────────────────────────────────────────────────────────────────────
@@ -1668,9 +1646,9 @@ function parseStatus(stdout, git) {
     const change = xy === "??" || (xy.includes("A") && !xy.includes("D")) ? 0 : xy.includes("D") && !xy.includes("U") ? 2 : 1;
     if (xy === "??" && raw.endsWith("/")) git.untracked.add(rel);
     else git.files.set(rel, change);
-    // No per-folder tally (spec 0067): a folder row no longer draws `?:n M:n`, so counting
-    // the subtree on every status read is work nobody reads. The row's own status letter and
-    // the branch summary's totals still come from `status`/`xy`/`diff` below.
+        // No per-folder tally (spec 0067): a folder row no longer draws `?:n M:n`, so counting the
+        // subtree on every status read is work nobody reads. The row's letter and the branch
+        // summary's totals still come from `status`/`xy`/`diff` below.
     const letter = xy === "??" ? "?" : /U/.test(xy) || xy === "AA" || xy === "DD" ? "U" : ["D", "M", "R", "C", "A", "T"].find((c) => xy.includes(c)) ?? "";
     if (!letter) continue;
     git.xy.set(rel, xy);
@@ -1689,38 +1667,35 @@ function parseNumstat(stdout, git) {
 }
 
 // ── the graph in the history ──────────────────────────────────────────────────────────
-// Git Graph's left column: commits down the page, each on a lane, with a curve where a
-// lane ends and a line where it continues. The lanes are computed once per log read, not
-// per frame: `laneOf` walks the commits newest-first and keeps a table of which sha each
-// lane is waiting for.
-// The graph's geometry is VS Code Git Graph's, read from its source rather than estimated
-// from a screenshot: `src/config.ts` has `grid: { x: 16, y: 24, offsetX: 16, offsetY: 12 }`
-// and `web/graph.ts` draws the node with `r = 4`. `offsetX` is a whole lane's worth, which
-// is why their graph never touches the panel edge. Our row height stays 26 — it is shared
-// with every file row in the list, and 24 would re-densify the panel for one column.
+// Git Graph's left column: commits down the page, each on a lane, a curve where a lane ends
+// and a line where it continues. Computed once per log read, not per frame — `laneOf` walks
+// newest-first keeping a table of which sha each lane waits for.
+//
+// The geometry is VS Code Git Graph's, read from its source: `grid: { x: 16, y: 24, offsetX:
+// 16, offsetY: 12 }` and `r = 4`. `offsetX` is a whole lane, which is why their graph never
+// touches the edge. Row height stays 26 — shared with every file row, and 24 would
+// re-densify the panel for one column.
 const LANE_W = 16, NODE_R = 4;
 const LINE_W = 2, HALO_W = 4;
-// How many commits the history reads at a time, and how many more each scroll-to-end asks
-// for. `herdr-git-graph` uses 300; the extra commit past the page is what says there is
-// another page, so no second call is needed to know.
+// How many commits the history reads at a time. `herdr-git-graph` uses 300; the extra commit
+// past the page is what says there is another, so no second call is needed.
 const LOG_PAGE = 300;
 // A ref pill's text is cut here, not at the row's width: three branches on one commit
 // should stay three readable pills rather than one eating the subject.
 const REF_MAX = 22;
 
-// Git Graph's own twelve, in its order (`src/config.ts:274`), so lane 0 is the same blue
-// it starts with. Literals rather than theme keys because the point is to match a picture
-// that does not follow our theme; they are picked to survive a light theme too.
+// Git Graph's own twelve, in its order (`src/config.ts:274`), so lane 0 is the same blue.
+// Literals rather than theme keys: the point is to match a picture that does not follow our
+// theme, and they are picked to survive a light one.
 const LANE_TONES = ["#0085d9", "#d9008f", "#00d90a", "#d98500", "#a300d9", "#ff0000",
   "#00d9cc", "#e138e8", "#85d900", "#dc5b23", "#6f24d6", "#ffcc00"];
 
 // The author circle's diameter (spec 0032). 16 fits a 26px row with air above and below.
 const CHIP = 16;
 
-// The author circles' colours (spec 0032). Theme tones rather than literals, because a
-// person's colour has to survive a theme switch — the lane palette above is literal on
-// purpose (it copies a picture), but this one is a label on whatever theme is on.
-// Twelve, like the lanes, but the two lists answer different questions and may diverge.
+// The author circles' colours (spec 0032): theme tones, because a person's colour has to
+// survive a theme switch, where the lane palette above is literal on purpose. Twelve like the
+// lanes, but the two lists answer different questions and may diverge.
 const AUTHOR_TONES = ["ansi4", "ansi2", "ansi5", "ansi3", "ansi6", "ansi1",
   "ansi12", "ansi10", "ansi13", "ansi11", "ansi14", "ansi9"];
 
@@ -1730,22 +1705,20 @@ const AUTHOR_TONES = ["ansi4", "ansi2", "ansi5", "ansi3", "ansi6", "ansi1",
 // from this row down to the next, each as {from, to, kind}.
 function buildGraph(commits) {
   const lanes = [];        // lane index -> sha it is waiting for (null: free)
-  // A colour belongs to a *branch*, not to a lane — Git Graph's rule, read from its
-  // `src/graph.ts`. `colours[lane]` is the colour index of the branch riding that lane;
-  // `available[c]` is the row where colour `c`'s branch ended, so a colour is handed out
-  // again as soon as it is free. Indexing the palette by lane instead (what this did) meant
-  // a repository with several short branches walked up the twelve tones and never reused
-  // one, and a branch that moved lane was redrawn in the new lane's colour.
+    // A colour belongs to a *branch*, not a lane (Git Graph's `src/graph.ts`). `colours[lane]`
+    // is the colour of the branch riding it; `available[c]` the row where colour `c`'s branch
+    // ended, so a colour is reused as soon as it is free. Indexing the palette by lane instead
+    // meant several short branches walked up the twelve tones without reuse, and a branch that
+    // moved lane changed colour.
   const colours = [];      // lane -> colour index of the branch on it
   const freedAt = [];      // colour index -> row where its branch ended
   const inUse = [];        // colour index -> is a live branch wearing it
   const rows = [];
   const at = (sha) => lanes.indexOf(sha);
-  // The lowest colour whose last branch ended strictly above this row. `>` and not `>=`:
-  // Git Graph's `getAvailableColour()` is `startAt > availableColours[i]`, so a colour
-  // freed on a row is not handed to a branch starting on that same row. That matters at a
-  // merge — the branch ending there and the second parent starting there are adjacent on
-  // screen, and giving them one colour made two branches read as a single line.
+    // The lowest colour whose last branch ended strictly above this row. `>` not `>=` (Git
+    // Graph's `getAvailableColour()`): a colour freed on a row is not handed to a branch
+    // starting on that same row. That matters at a merge, where the branch ending and the
+    // second parent starting are adjacent — one colour made two branches read as a single line.
   const freeColour = (row) => {
     for (let i = 0; i < freedAt.length; i++) {
       if (!inUse[i] && row > freedAt[i]) { inUse[i] = true; return i; }
@@ -1776,14 +1749,13 @@ function buildGraph(commits) {
     // tip, or a branch not in the log) takes the first free lane.
     let lane = at(c.sha);
     if (lane < 0) lane = claim(c.sha, row);
-    // Edges leaving this row, and the half-lines arriving at it.
-    //
-    // Git Graph's model, which is cleaner than a separate "through" pass: for every lane
-    // the previous row left waiting, either it is *arriving* here — drawn from the top of
-    // its lane to this commit's dot, which is a straight half-line when it is the same lane
-    // and the loop's upper half when it is not — or it merely passes through, drawn top to
-    // bottom. A lane claimed *by* this row (a tip, or a merge's second parent) appears in
-    // neither: nothing is above it, and drawing it anyway put a stub over the dot.
+        // Edges leaving this row, and the half-lines arriving at it.
+        //
+        // Git Graph's model, cleaner than a separate "through" pass: a lane the previous row left
+        // waiting either *arrives* here — from the top of its lane to the dot, straight when it is
+        // the same lane and the loop's upper half when not — or merely passes through. A lane
+        // claimed *by* this row (a tip, or a merge's second parent) appears in neither; drawing it
+        // put a stub over the dot.
     const edges = [];
     for (let j = 0; j < before.length; j++) {
       const waiting = before[j];
@@ -1866,11 +1838,10 @@ function refPills(refs) {
 }
 
 // ── the author circle (spec 0032) ───────────────────────────────────────────────────────
-// A row's second column used to be the 7-character sha, which is an identifier rather than
+// The second column used to be the 7-character sha, which is an identifier rather than
 // information: nobody scans a history to read `4dec461`, and the one time it is wanted is a
-// right-click menu, not a column every row pays for. The author is what the row is actually
-// asked — "whose work is this?" — and initials make one person's commits findable without
-// reading the name.
+// right-click menu. The author is what the row is asked — "whose work is this?" — and
+// initials make one person's commits findable without reading the name.
 
 // A stable small integer for a string. FNV-1a: one multiply and one xor per byte, so a
 // 300-row history costs nothing, and it spreads names better than summing char codes (which
@@ -1913,10 +1884,10 @@ const gwOf = (g) => (Math.max(1, g?.width ?? 1) + 1) * LANE_W + 4;
 const toneOf = (colour) => LANE_TONES[(colour ?? 0) % LANE_TONES.length];
 
 // ── the Changes view ───────────────────────────────────────────────────────────────────
-// A file's two status letters, as git writes them: X is the index, Y the working tree.
-// "M " is staged, " M" is not, "MM" is both, "??" is untracked, "UU" is a conflict.
-// There are no group names any more: the letter and the colour say which side a row is
-// on, and a header row to repeat that was the thing a narrow panel could least spare.
+// A file's two status letters as git writes them: X the index, Y the working tree. `M ` is
+// staged, ` M` is not, `MM` both, `??` untracked, `UU` a conflict. There are no group names:
+// the letter and the colour say which side a row is on, and a header repeating them was what
+// a narrow panel could least spare.
 
 // What the Changes view keeps: the diff of the row it is showing, the commit message
 // being typed, the log (or one commit's files), and any error. Kept apart from `git`,
@@ -1972,16 +1943,14 @@ const TREE_SHARE = 0.4;
 // still a file; past that the bar stops instead of letting one side vanish.
 const HALF_MIN = 120;
 
-// Whether a window-space point lands on the text, as data rather than as a closure so the
-// two layouts can be tested without a window (spec 0068).
+// Whether a window-space point lands on the text — data rather than a closure, so both
+// layouts can be tested without a window (spec 0068).
 //
 // `box` is `{ x, y, w, h, wide, split }`: the file half's origin and size in window px,
-// whether the panel drew two columns, and the tree's share when it did not. The tab strip,
-// the find bar, the notice, the Markdown commands and the change line are all *above or
-// below* the text inside the file half, and none of them is a place a drag should select
-// from — but treating them as text is harmless (a press there selects nothing anyway),
-// while treating text as chrome is the bug this exists to fix. So the whole file half
-// counts, and the test is only about which half that is.
+// whether two columns were drawn, and the tree's share when they were not. The strip, find
+// bar, notice, Markdown commands and change line are all inside the file half; counting them
+// as text is harmless (a press there selects nothing), while counting text as chrome is the
+// bug. So the whole file half counts, and the test is only which half it is.
 function inTextArea(x, y, box) {
   if (!box || !box.w || !box.h) return false;
   if (x < box.x || x >= box.x + box.w) return false;
@@ -1990,13 +1959,13 @@ function inTextArea(x, y, box) {
   return y >= box.y + box.split;
 }
 
-// The diff, line by line, numbered. `git diff` output is hunks of context, "-" and "+"
-// lines; the numbers restart at each @@ and count each side separately. The rows the
-// panel draws are these, so a frame only touches what is on screen.
+// The diff, line by line, numbered. `git diff` is hunks of context, `-` and `+` lines whose
+// numbers restart at each `@@`; the rows the panel draws are these, so a frame only touches
+// what is on screen.
 //
-// Both sides are numbered: a context line exists in the old file and the new one, and a
-// two-column view shows each number in its own pane. `o` is the old-side number, `n` the
-// new-side one; a "-" line has only `o`, a "+" line only `n`.
+// Both sides are numbered because a context line exists in both files and a two-column view
+// shows each number in its own pane: `o` old, `n` new; a `-` line has only `o`, a `+` only
+// `n`.
 function diffRows(lines) {
   let old = 0, next = 0;
   return lines.map((line) => {
@@ -2016,17 +1985,13 @@ function diffRows(lines) {
 const diffTint = (t, kind) => (kind === "+" ? t.ansi2 : kind === "-" ? t.ansi1 : null);
 
 // The character ranges that differ between two lines of a paired row, as `[[from, to], …]`
-// offsets into each text. Used to tint the changed characters inside a changed line, the
-// way VS Code's diff editor does.
+// into each text — the tint inside a changed line, as VS Code's diff editor draws it.
 //
-// A plain LCS over characters, but only over the part that actually differs: the common
-// prefix and suffix are trimmed first, so `const a = f(x, y)` vs `const a = g(x, y)` costs a
-// table over one character instead of two hundred. Without the trim a 278-row diff measured
-// 14 ms and its worst case 29 ms — enough to blow a frame budget when `render` ran it, which
-// is what reported "This view could not be re-rendered / interrupted".
-//
-// What remains is capped at `INLINE_MAX` a side. Past that the row keeps only its whole-line
-// tint, which is all a very long line shows anyway.
+// A plain LCS, but only over the part that differs: the common prefix and suffix are trimmed
+// first, so `f(x, y)` vs `g(x, y)` costs a table over one character, not two hundred. Without
+// the trim a 278-row diff measured 14 ms, worst case 29 ms — enough to blow a frame budget in
+// `render`, which is what reported "This view could not be re-rendered / interrupted". What
+// remains is capped at `INLINE_MAX` a side; past that the row keeps its whole-line tint.
 const INLINE_MAX = 400;
 // A whole-diff budget, not just a per-line one. Even with the prefix/suffix trim, a diff made
 // of many fully-rewritten long lines costs a table each; 100 such pairs measured 35 ms, which
@@ -2088,9 +2053,7 @@ function inlineDiff(a, b) {
 // row, and whichever side is longer gets blank partners. Everything else goes to both
 // sides. Runs once per diff, not per frame.
 //
-// The two sides get their own longest-line measure: a pane is as wide as its own longest
-// line needs, not as wide as the other side's, so a diff whose new side is long does not
-// also widen the old side.
+// Each side gets its own longest-line measure, so a long new side does not widen the old.
 function diffSides(rows) {
   const left = [], right = [];
   // Pairs still allowed to be compared character by character. Decremented per paired row,
@@ -2122,14 +2085,13 @@ function diffSides(rows) {
   return { left, right, leftLongest: widest(left), rightLongest: widest(right) };
 }
 
-// The Changes view's file rows, one per (file, section). "MM" is two different diffs —
-// the index's and the working tree's — so it yields two rows, each carrying its own
-// `section`, which is what `showDiff()` and `gitAct()` dispatch on. `key` keeps the
-// `section:path` form for the same reason.
+// The Changes view's file rows, one per (file, section). `MM` is two diffs — the index's and
+// the working tree's — so it yields two rows, each with its own `section`, which is what
+// `showDiff()` and `gitAct()` dispatch on; `key` keeps the `section:path` form for the same
+// reason.
 //
-// There are no section headers any more: the row's colour says which side it is on
-// (green = in the index, yellow = not), and a 24px header to say what the letter and the
-// colour already say was the thing the panel could least spare.
+// No section headers: the colour says which side (green in the index, yellow not), and a
+// 24px header repeating what letter and colour already say was the least spareable space.
 function changeRows(git) {
   const out = [];
   for (const [rel, xy] of git.xy) for (const id of sectionsOf(xy)) {
@@ -2141,14 +2103,14 @@ function changeRows(git) {
 
 // How many paths are new, modified and deleted, as `[new, modified, deleted]` (spec 0067).
 //
-// The branch row draws `n modified · n new · n deleted`, and it used to read this off
-// `git.counts.get("")` — the root of a per-folder tally that every status read filled for
-// rows that no longer draw it. The same numbers come from `files` alone: each entry is the
-// `change` class `parseStatus` assigned, `0` new, `1` modified, `2` deleted.
+// The branch row draws `n modified · n new · n deleted` and used to read it off
+// `git.counts.get("")`, the root of a per-folder tally filled for rows that no longer draw
+// it. The same numbers come from `files`: each entry is the `change` class `parseStatus`
+// assigned — `0` new, `1` modified, `2` deleted.
 //
-// A pure function rather than a loop in `summary()` because the ordering is the whole
-// contract: swap two and the branch row says "2 new" for two deleted files, which looks
-// like a git problem rather than a counting one.
+// Pure rather than a loop in `summary()` because the ordering is the contract: swap two and
+// the row says "2 new" for two deleted files, which looks like a git problem, not a counting
+// one.
 function statusTally(git) {
   const out = [0, 0, 0];
   for (const kind of git?.files?.values() ?? []) if (kind >= 0 && kind <= 2) out[kind]++;
@@ -2157,15 +2119,13 @@ function statusTally(git) {
 
 // The working tree as a tree, the way Git Graph's commit details draws its files.
 //
-// A flat list of paths splits a folder's files apart — `docs/a.md`, `docs/b.md` and a file
-// in `docs/` that sorts between them — and repeats the directory on every row, which is
-// what pushed the file name off the right edge of a 620px panel. In a tree the directory
-// is the row above, so a file row is just its name.
+// A flat path list splits a folder's files apart and repeats the directory on every row,
+// which pushed the file name off a 620px panel. In a tree the directory is the row above, so
+// a file row is just its name.
 //
-// A chain of folders that each hold one folder and no files collapses into one row
-// (`docs/specs`), which is Git Graph's `compactFolders` default and what keeps a deep
-// repository readable. `closed` is the set of collapsed folders; a folder row folds by
-// click, Enter or Space.
+// A chain of folders holding one folder and no files collapses into one row (`docs/specs`) —
+// Git Graph's `compactFolders` default. `closed` is the set of folded folders; a folder row
+// folds by click, Enter or Space.
 function workTree(files, closed) {
   const root = { dirs: new Map(), files: [] };
   for (const f of files) {
@@ -2216,15 +2176,13 @@ function workTree(files, closed) {
 }
 
 // Rewrites a nested checkout's marks from its own paths (`in.txt`) to tree paths
-// (`inner/in.txt`), because that is what a row asks for (spec 0059).
+// (`inner/in.txt`), which is what a row asks for (spec 0059).
 //
-// Every map is re-keyed, not just `status`: `diff` and `xy` are read per row too, and
-// `ignored`/`untracked` are read by the ancestor walk — a half-re-keyed object would show a
-// badge but no line counts, which is the kind of inconsistency that reads as a rendering bug.
-//
-// `counts` has no reader since spec 0067 and is re-keyed anyway: this function's contract is
-// "every map a row reads", and dropping one entry is how the next reader gets a map keyed in
-// the other coordinate system.
+// Every map is re-keyed, not just `status`: `diff` and `xy` are read per row, and
+// `ignored`/`untracked` by the ancestor walk, so a half-re-keyed object would show a badge
+// with no line counts — an inconsistency that reads as a rendering bug. `counts` has no
+// reader since 0067 and is re-keyed anyway: the contract is "every map a row reads", and one
+// missing entry is how the next reader gets a map in the other coordinate system.
 function rekeyMarks(g, base) {
   const move = (map) => {
     const out = new Map();
@@ -2251,23 +2209,16 @@ async function openExternal(abs) {
 }
 
 // ── external apps (spec 0057) ─────────────────────────────────────────────────────────
-// Opens the containing folder with the file selected. On Windows this cannot go through
-// `exec`'s array form (spec 0036): that quotes each argument as a whole, so
-// `/select,C:\a b\c.txt` becomes `"/select,C:\a b\c.txt"` — one token Explorer does not parse
-// as a switch plus a path, and it opens nothing at all. What the person then sees is whatever
-// Explorer window was already in front, which for most people is Documents. Measured with a
-// COM window walk: the whole-token-quoted form opens no window, for a path with a space and
-// for one without; `/select,"<path>"` with only the path quoted opens the folder.
+// Opens the containing folder with the file selected. Not through `exec`'s array form (spec
+// 0036): it quotes each argument as a whole, so `/select,C:\a b\c.txt` becomes one token
+// Explorer does not parse and opens nothing (measured with a COM window walk — it fails with
+// and without a space). `Start-Process` takes the argument list as one string, so the switch
+// and the quoted path can be built separately; it costs a PowerShell start (~200 ms), which
+// is invisible next to a window opening.
 //
-// `Start-Process` takes the argument list as one string, so `/select,` and the quoted path can
-// be built separately. It costs a PowerShell start (~200 ms, `RECIPE.md`), which is invisible
-// next to a window opening.
-//
-// The PowerShell string is single-quoted, so `$` and a backtick in a path are already literal
-// and must **not** be escaped — the only thing that needs doubling is an apostrophe, which is
-// how a single-quoted PowerShell string escapes itself. Escaping `$` with a backtick here was
-// wrong: inside single quotes a backtick is literal, so a file named `cost$5.txt` came out as
-// ``cost`$5.txt`` and Explorer opened nothing. Measured with that exact name.
+// The PowerShell string is single-quoted, so `$` and a backtick are literal and must **not**
+// be escaped — only an apostrophe doubles. Escaping `$` with a backtick turned `cost$5.txt`
+// into ``cost`$5.txt`` and Explorer opened nothing (measured).
 async function revealExternal(abs) {
   const platform = window()?.platform;
   const win = String(abs).replace(/\//g, "\\");
@@ -2387,15 +2338,14 @@ export default class FileTree extends View {
     cx.notify();
   }
 
-  // Whether a point on the panel is in the text (spec 0068). The point must be the panel's
-  // **local** position, not `e.position`: `this.width` is the panel's own size, and comparing
-  // a window coordinate against it is how the first build failed — a right-click at window
-  // x=2050 was measured against a 728px panel and never counted as text.
-  //
-  // Both numbers are window px, so no zoom division is needed; they are only compared to
-  // each other. The split is recomputed from the same numbers `render` uses instead of
-  // calling `treePx()`, which *writes* `this.bodyH` as a side effect — a press handler has no
-  // business changing layout state.
+    // Whether a point on the panel is in the text (spec 0068). It must be the panel's **local**
+    // position, not `e.position`: `this.width` is the panel's own size, and comparing a window
+    // coordinate against it is how the first build failed — a right-click at window x=2050
+    // measured against a 728px panel never counted as text.
+    //
+    // Both numbers are window px, so no zoom division is needed. The split is recomputed from
+    // the numbers `render` uses rather than calling `treePx()`, which *writes* `this.bodyH` — a
+    // press handler has no business changing layout state.
   textRegion(p) {
     if (!this.file) return false;
     const wide = this.width / (settings().zoom ?? 1) >= SPLIT_MIN;
@@ -2492,23 +2442,16 @@ export default class FileTree extends View {
     // closed. Rebuilt per mount rather than carried: it holds document objects and a dialog
     // that belonged to the previous mount.
     this.closing = null;
-    // Open files (spec 0028). `docs` is strip order, `active` the id of the one shown. The
-    // fields the rest of the view reads — `code`, `base`, `dirty`, `file`, `fileRev`, `md`,
-    // `img`, `fileError` — are accessors onto the active document.
+    // Open files (spec 0028). `docs` is strip order, `active` the id of the one shown; the
+    // fields the rest of the view reads (`code`, `base`, `dirty`, `file`, `fileRev`, `md`,
+    // `img`, `fileError`) are accessors onto the active document.
     //
-    // The host mounts the panel twice at start, about 1.5 s apart (measured: `mounts=38994 ;
-    // 40469`). A second mount is the same panel being attached again, not a different one, so
-    // the documents are carried across instead of being emptied — an image opened during that
-    // window was read, drawn, and then dropped by the second mount (spec 0035).
-    //
-    // Only the documents are kept. Focus handles, scroll handles and input states are bound
-    // to the mount that made them and are rebuilt below; a stale handle is worse than a new
-    // one. `EditorState` is *not* rebuilt, which is the point: the caret, the selection and
-    // the undo history are still there.
-    //
-    // **A re-mount is a new `this`.** Measured: four mounts in one start, each logging `NEW`.
-    // So the documents cannot live on the view — the next mount's `this.docs` is simply
-    // `undefined`. They live on `globalThis`, keyed by this mod, and each mount picks them up.
+    // The host mounts the panel twice at start, ~1.5 s apart (measured), and **a re-mount is a
+    // new `this`** (measured: four mounts in one start). So the documents live on `globalThis`,
+    // keyed by this mod, and are carried across rather than emptied — an image opened in that
+    // window was read, drawn and dropped by the second mount (spec 0035). `EditorState` is not
+    // rebuilt, which is the point: the caret, selection and undo history survive. Focus and
+    // scroll handles *are* rebuilt below, because they are bound to the mount that made them.
     const carried = globalThis.__filetreeDocs;
     const again = Array.isArray(carried);
     // A fresh id per mount, so `rehydrate` can tell an editor this mount built from one an
@@ -2788,22 +2731,16 @@ export default class FileTree extends View {
     if (!keepDocs) this.closePreview();
   }
   current(ctx) { return this.ctx === ctx; }
-  // Which folder the panel shows, and when a change of folder throws the open documents away
+  // Which folder the panel shows, and when a change of folder throws the documents away
   // (spec 0035).
   //
-  // `wanted()` answers `null` for a folder the app does not know yet: for the first second or
-  // two after a start, `focused()` is not ready, so `location()` alternates between `null` and
-  // the real folder. Treating `null` as a folder made every one of those flips a folder
-  // change, and `reset()` closes with `this.docs = []` — so a file opened during that window
-  // was drawn once and then dropped. Measured: five resets in one start, after the image had
-  // already been assigned. An image is what made it visible, because `stageImage` runs a
-  // PowerShell process and a copy (~400 ms) and so spans a flip; a text file is read in
-  // milliseconds and usually lands between them, which is why the same bug looked like
-  // "an image flashes away".
-  //
-  // `null` therefore means "no answer yet", not "nowhere": a missing answer is waited out,
-  // not acted on. A folder that goes away (its terminal closed) is the same case and keeps
-  // what is on screen, which is better than going blank.
+  // `null` means "no answer yet", not "nowhere": for the first second or two after a start
+  // `focused()` is not ready and `location()` alternates between `null` and the real folder.
+  // Treating `null` as a folder made every flip a folder change, and `reset()` empties
+  // `this.docs` — measured, five resets in one start, so a file opened in that window was
+  // drawn once and dropped. An image made it visible because `stageImage` spans a flip
+  // (~400 ms); a text file lands between them, which is why it read as "an image flashes
+  // away". A folder that goes away is the same case and keeps what is on screen.
   sync(cx) {
     const { root, on } = this.wanted();
     if (root === this.root && on === this.on) return;
@@ -2855,12 +2792,13 @@ export default class FileTree extends View {
         if (!this.current(ctx)) return;
         this.error = null;
         this.watch(cx);
-        // The Changes view needs the two status letters, which the tree's read drops;
-        // only ask for them when that view is the one on screen. The log is re-read with
-        // it, every time: guarding on `!chg.log` read it once per session, so a commit made
-        // in a terminal never reached the History fold while the Working tree fold beside
-        // it kept updating. One `git log -n 201` costs what the `git status` next to it does.
-        if (this.view === "changes") { this.readChanges(cx); this.readLog(cx); }
+        // The Changes view reads the `git` this pass just produced (spec 0070) — it used to
+        // run its own second `status` here, which is the whole reason a refresh in that view
+        // cost seven processes. Only the log is a read of its own, and it is re-read every
+        // time: guarding on `!chg.log` read it once per session, so a commit made in a
+        // terminal never reached the History fold while the Working tree fold beside it kept
+        // updating. One `git log -n 201` costs what the `status` next to it does.
+        if (this.view === "changes") { this.applyChanges(); this.readLog(cx); }
       } catch (e) { if (this.current(ctx)) this.error = String(e?.message ?? e); }
       finally {
         if (this.current(ctx)) {
@@ -2901,15 +2839,14 @@ export default class FileTree extends View {
     for (const [rel, hit] of found) this.repos.set(rel, hit);
   }
 
-  // Which marks a row belongs to: the nearest ancestor that is a checkout, else the outermost
-  // one (spec 0059). A walk up the path against `repos` is a handful of `Map` lookups — the
-  // alternative, a map of every path to its repository, is a pass over the whole tree per
-  // refresh for the same answer.
-  //
-  // `null` is a real answer here: "asked, not a repository". It stops the walk, because a
-  // folder git said no about cannot contain the row — the walk is by ancestor, and that
-  // ancestor is not a checkout. A missing key means "not asked yet" and is skipped, so a
-  // folded candidate shows the outer marks until it is expanded.
+    // Which marks a row belongs to: the nearest ancestor that is a checkout, else the outermost
+    // (spec 0059). A walk up the path against `repos` is a handful of `Map` lookups; the
+    // alternative, a map of every path to its repository, is a pass over the whole tree per
+    // refresh for the same answer.
+    //
+    // `null` is a real answer — "asked, not a repository" — and stops the walk, because that
+    // ancestor is not a checkout. A missing key means "not asked yet" and is skipped, so a
+    // folded candidate shows the outer marks until expanded.
   marksFor(rel) {
     for (let r = rel; r; r = dirOf(r)) {
       const hit = this.nested.get(r);
@@ -2930,20 +2867,29 @@ export default class FileTree extends View {
   async readGit(ctx) {
     const g = (args) => exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
     const git = emptyGit();
-    // Two calls at once, not one after another. `status` does not need the toplevel to run,
-    // and neither does the toplevel need `status`: the only thing between them is the order
-    // they used to be awaited in. Measured on a real repository through this mod's own
-    // `exec`: 189–323 ms serial against 74–81 ms together.
-    //
-    // The two `rev-parse`s merge into one call because they ask the same binary about the
-    // same repository. `--show-toplevel --show-prefix --verify -q HEAD` answers the first
-    // two in argument order and the resolved HEAD last, so line 0 is the toplevel, line 1
-    // the prefix, and a third line exists only when there is a commit. It exits non-zero
-    // when HEAD does not resolve *and still prints the toplevel* — measured on an empty
-    // repository — so the exit code cannot be the test; the presence of the third line is.
+        // Two calls at once, not one after another: `status` does not need the toplevel, and the
+        // toplevel does not need `status` — only the order they used to be awaited in. Measured
+        // through this mod's own `exec`: 189–323 ms serial against 74–81 ms together.
+        //
+        // The two `rev-parse`s merge into one because they ask the same binary about the same
+        // repository. `--show-toplevel --show-prefix --verify -q HEAD` answers the first two in
+        // argument order and HEAD last, so line 0 is the toplevel, line 1 the prefix, and a third
+        // line exists only when there is a commit. It exits non-zero when HEAD does not resolve
+        // *and still prints the toplevel* (measured on an empty repository), so the exit code
+        // cannot be the test — the third line is.
     const [top, status] = await Promise.all([
       g(["rev-parse", "--show-toplevel", "--show-prefix", "--verify", "-q", "HEAD"]).catch(() => null),
-      g(["status", "--porcelain=v1", "-z", "-b", "--no-renames", "--untracked-files=normal", "--ignored=traditional", "--", "."]).catch(() => null),
+      // `-uall --ignored=matching` is the merge (spec 0070): the tree used `-unormal
+      // --ignored=traditional` and the Changes view ran a **second** `status` with `-uall`.
+      // Measured with 5,000 untracked files and an ignored `node_modules`: 43.6 ms against
+      // 48.7 + 41.2, with a cheaper parse.
+      //
+      // `-uall` because the Changes list needs one row per untracked file; the tree only looks
+      // status up for paths in `entries`, so extra records change no row. `--ignored=matching`
+      // is 0055's closed argument, reopened by the case 0055 named: the modes differ **only at
+      // `-uall`**, where `traditional` lists every file in `node_modules` (measured 4,301
+      // lines) and `matching` answers one directory line — which is what `isIgnored` walks to.
+      g(["status", "--porcelain=v1", "-z", "-b", "--no-renames", "--untracked-files=all", "--ignored=matching", "--", "."]).catch(() => null),
     ]);
     // A missing repository fails both, and `git` says so on the first line of neither — the
     // toplevel is empty when it is not one, which is what `git.top` already meant.
@@ -2956,6 +2902,16 @@ export default class FileTree extends View {
       if (head.trim()) {
         const numstat = await g(["diff", "HEAD", "--numstat", "-z", "--no-renames", "--", "."]);
         if (numstat.code === 0) parseNumstat(numstat.stdout, git);
+      } else {
+        // No commit yet: staged and unstaged both count, as the stock panel does. This lived
+        // in `readChanges` and had to move here when the two reads merged (spec 0070) — the
+        // Changes view on a freshly `git init`'d folder still shows line counts.
+        const [cached, plain] = await Promise.all([
+          g(["diff", "--cached", "--numstat", "-z", "--no-renames"]),
+          g(["diff", "--numstat", "-z", "--no-renames"]),
+        ]);
+        if (cached.code === 0) parseNumstat(cached.stdout, git);
+        if (plain.code === 0) parseNumstat(plain.stdout, git);
       }
     }
     // The nested checkouts, in the same pass and in parallel (spec 0059). One `status` per
@@ -3087,11 +3043,10 @@ export default class FileTree extends View {
     }
   }
 
-  // Puts the disk's text into a document without losing more than it has to (spec 0043).
-  // A clean document has nothing unsaved, so its text is replaced outright and the caret is
-  // put back where it was, clamped to the new length. This is not `afterProgrammaticEdit`:
-  // that writes a draft, and a document that just took the disk's own content has nothing to
-  // draft.
+    // Puts the disk's text into a document without losing more than it has to (spec 0043). A
+    // clean document has nothing unsaved, so the text is replaced outright and the caret put
+    // back, clamped to the new length. Not `afterProgrammaticEdit`: that writes a draft, and a
+    // document that just took the disk's own content has nothing to draft.
   takeDiskText(doc, text, isMd, cx) {
     // The same rules `openDoc` applies, and for the same reasons: a truncated read and a
     // folder on another machine cannot be written back, and `base === null` is how the rest
@@ -3169,14 +3124,12 @@ export default class FileTree extends View {
         catch { this.folders.delete(d); }
         finally { this.pending.delete(d); }
       }));
-      // The task's own `cx`, not the caller's. This callback runs after an `await`, and a
-      // `Context` "is valid only for the call that produced it": the caller's `cx` is dead
-      // by now, and anything that uses it — `cx.timer.after` in particular — throws
-      // "cx is no longer valid: it was captured during an earlier call and used later".
-      // That is why a newly created file opened with its editor never focused: the throw
-      // happened inside `focusEditorSoon`, before its first timer, and `open`'s spawn
-      // swallowed it. `then` therefore receives the async context, and every caller that
-      // schedules work must use that one.
+            // The task's own `cx`, not the caller's: this callback runs after an `await`, and a
+            // `Context` "is valid only for the call that produced it" — anything using the dead one
+            // throws "cx is no longer valid". That is why a newly created file opened with its
+            // editor never focused: the throw happened inside `focusEditorSoon` and `open`'s spawn
+            // swallowed it. So `then` receives the async context, and callers that schedule work
+            // must use it.
       if (this.current(ctx)) then?.(cx);
       cx.notify();
     });
@@ -3188,8 +3141,10 @@ export default class FileTree extends View {
   search(query, cx) {
     this.query = query;
     const q = query.trim().toLowerCase();
-    // Only the tree searches disk; the Changes list filters its own rows.
-    if (!q || this.view !== "tree") { this.hits = null; cx.notify(); return; }
+    // Only the tree searches disk; the Changes list filters its own rows. No folder is a
+    // third case: `buildIndex(null)` would walk `null`, and a panel that has not been given
+    // one yet is not a panel with no matches.
+    if (!q || this.view !== "tree" || !this.root) { this.hits = null; cx.notify(); return; }
     const seq = ++this.searchSeq, ctx = this.ctx;
     this.searching = true;
     cx.spawn(async (cx) => {
@@ -3290,16 +3245,14 @@ export default class FileTree extends View {
   }
 
   // ── Changes ─────────────────────────────────────────────────────────────────────────
-  // The rows the Changes view draws, filtered by the search box. A section header stays
-  // only while something under it matches.
+    // The rows the Changes view draws, filtered by the search box.
   changeRowsFiltered(q) {
-    // The history and the working tree are two folds of one list, not two modes: a commit
-    // is read while the changes stay in sight. A fold's header is always a row, so the
-    // list is never empty, and folding is a filter on this array rather than a re-render.
-    //
-    // The working tree comes first. It is what the tab is opened for — the commit box is
-    // below it — and the history is what you scroll past to get there. Git Graph draws its
-    // working tree as a row on top of HEAD for the same reason.
+        // The history and the working tree are two folds of one list, not two modes: a commit is
+        // read while the changes stay in sight. A fold's header is always a row, so the list is
+        // never empty, and folding filters this array rather than re-rendering.
+        //
+        // The working tree comes first — it is what the tab is opened for, and the commit box is
+        // below it. Git Graph draws it as a row on top of HEAD for the same reason.
     const out = [];
     const log = this.chg.log, commit = this.chg.commit;
     // One commit opened: the History fold holds its files instead of the log, so its own
@@ -3355,54 +3308,36 @@ export default class FileTree extends View {
   // Re-reads the working tree's status for the Changes view. The tree's own read is
   // cheap and skips ignored files; this one needs both status letters and the untracked
   // list whole, so it is a second `git status` with the flags that give them.
+  // The Changes view's own read. Since spec 0070 it is **not** a second `git status`:
+  // `readGit` asks for `-uall --ignored=matching`, which answers both views, so this calls
+  // that one read and then only applies the answer. A refresh in this view used to cost seven
+  // processes (two of them the same `status`); it now costs four.
+  //
+  // The `cx.spawn` stays: callers use `then` as "the data is here now" — the stage/unstage
+  // path rebuilds the marks in it — and running it synchronously would reorder a notify
+  // against a selection rebuild.
   readChanges(cx, then) {
     if (!this.root) return;
     const ctx = this.ctx;
     cx.spawn(async (cx) => {
       try {
-        const g = (args) => exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
-        // Same shape as `readGit`, for the same reason: `status` and the merged `rev-parse`
-        // answer different questions and are started together. See `readGit` for why the
-        // merged call's exit code cannot be the test and its third line is.
-        const [top, status] = await Promise.all([
-          g(["rev-parse", "--show-toplevel", "--show-prefix", "--verify", "-q", "HEAD"]).catch(() => null),
-          g(["status", "--porcelain=v1", "-z", "-b", "--no-renames", "--untracked-files=all"]).catch(() => null),
-        ]);
+        await this.readGit(ctx);
         if (!this.current(ctx)) return;
-        if (!top || !top.stdout.trim()) { this.chg = { ...emptyChg(), error: "Not a git repository" }; return; }
-        // The prefix matters: `status` prints paths relative to the panel's folder and
-        // `diff` relative to the repo root, so both are stripped to the panel's folder.
-        const [dir, prefix = "", head = ""] = top.stdout.split("\n");
-        const root = dir.trim();
-        if (!this.current(ctx)) return;
-        if (!status || status.code !== 0) throw new Error(((status?.stderr || status?.stdout) ?? "").trim());
-        const git = emptyGit();
-        git.top = root; git.prefix = prefix.trim();
-        parseStatus(status.stdout, git);
-        if (head.trim()) {
-          // `diff HEAD` waits for HEAD: on a repository with no commit it fails outright.
-          const numstat = await g(["diff", "HEAD", "--numstat", "-z", "--no-renames"]);
-          if (numstat.code === 0) parseNumstat(numstat.stdout, git);
-        } else {
-          // No commit yet: staged and unstaged both count, as the stock panel does. These
-          // two are independent of each other, so they go out together.
-          const [cached, plain] = await Promise.all([
-            g(["diff", "--cached", "--numstat", "-z", "--no-renames"]),
-            g(["diff", "--numstat", "-z", "--no-renames"]),
-          ]);
-          if (cached.code === 0) parseNumstat(cached.stdout, git);
-          if (plain.code === 0) parseNumstat(plain.stdout, git);
-        }
-        if (!this.current(ctx)) return;
-        // The Changes view reads from `this.git`: the same shape the tree uses, so the
-        // summary row above the list keeps working unchanged.
-        this.git = git;
-        this.chg = { ...this.chg, error: null };
+        this.applyChanges();
         if (then) then();
       } catch (e) {
         if (this.current(ctx)) this.chg = { ...this.chg, error: String(e?.message ?? e) };
       } finally { if (this.current(ctx)) cx.notify(); }
     });
+  }
+
+  // Puts `this.git` in front of the Changes view: nothing is read here, so a caller that
+  // already holds a fresh `git` (the refresh pass, which reads once for both views) can use
+  // it without paying for the read again.
+  applyChanges() {
+    if (!this.git.top) { this.chg = { ...emptyChg(), error: "Not a git repository" }; return false; }
+    this.chg = { ...this.chg, error: null };
+    return true;
   }
 
   // Shows one row's diff below the list. A staged row diffs the index, an unstaged one
@@ -3454,15 +3389,13 @@ export default class FileTree extends View {
     return keys.map((k) => byKey.get(k)).filter(Boolean);
   }
 
-  // The rows a given action can actually act on. The selection is not the plan: an
-  // untracked file is a legal mark but `git restore --staged` on it fails with
-  // "pathspec did not match any file(s) known to git", so marking one modification and
-  // one new file — the ordinary case — lit the error strip for a failure that was not
-  // the user's fault. A fully staged row likewise has nothing to add.
-  //
-  // A file that is both (`MM`) has two rows with two keys, so this keeps the index half
-  // for `unstage` and the working-tree half for `stage` — which is what the two rows
-  // meant all along.
+    // The rows a given action can actually act on. The selection is not the plan: an untracked
+    // file is a legal mark but `git restore --staged` on it fails with "pathspec did not match
+    // any file(s) known to git", so one modification plus one new file lit the error strip for
+    // a failure that was not the user's. A fully staged row likewise has nothing to add.
+    //
+    // A file that is both (`MM`) has two rows with two keys: the index half for `unstage`, the
+    // working-tree half for `stage`.
   actTargets(kind) {
     const targets = this.changeTargets();
     if (kind === "stage") return targets.filter((r) => r.section === "changed" || r.section === "conflict");
@@ -3510,16 +3443,14 @@ export default class FileTree extends View {
       const n = targets.length - failed.length;
       if (n) notify({ title: kind === "stage" ? `Staged ${n}` : `Unstaged ${n}`, body: targets.slice(0, 3).map((r) => r.rel).join(", "), level: "info", timeout: 1600 });
       this.readChanges(cx, () => {
-        // A row's key is `section:path`, and staging moves the file from `changed:` to
-        // `staged:` — so every marked key goes stale the moment the action lands, and the
-        // selection reads as lost. The cursor was remapped here and `marks` was not, which
-        // is why marking three files, staging them and pressing commit looked like only
-        // some of them were committed.
-        //
-        // The set follows the file, not the key: a marked path stays marked on whichever
-        // side it now sits. Only the side the action produced is kept, so staging a file
-        // that was also modified leaves the working-tree row unmarked — it is a different
-        // change and was not part of the action.
+                // A row's key is `section:path`, and staging moves the file from `changed:` to
+                // `staged:` — so every marked key goes stale the moment the action lands and the
+                // selection reads as lost. The cursor was remapped and `marks` was not, which is why
+                // marking three files, staging and committing looked like only some were committed.
+                //
+                // The set follows the file, not the key, and only the side the action produced is
+                // kept: staging a file that was also modified leaves the working-tree row unmarked —
+                // it is a different change and was not part of the action.
         const want = new Map(targets.map((r) => [r.rel, kind === "stage" ? "staged" : "changed"]));
         const next = new Set();
         for (const row of this.rows()) {
@@ -3562,16 +3493,15 @@ export default class FileTree extends View {
     });
   }
 
-  // The history: `git log` for the branch, one row per commit, newest first.
-  // The history, one page at a time.
-  //
-  // `--branches --tags` are always read: an unmerged branch is exactly what a graph is
-  // for, and reading only HEAD is a commit list. Remotes are a toggle because a busy
-  // remote can double the list. `--all` is deliberately not used, because it also walks
-  // private refs of other tools (refs/t3/checkpoints/*) and those show as orphan rows.
-  //
-  // `-n limit + 1`: the commit past the page is how `hasMore` is known without a second
-  // call. `%D` is NUL-free and comma-space separated, so it survives the unit separator.
+    // The history, one page at a time.
+    //
+    // `--branches --tags` are always read: an unmerged branch is what a graph is for, and HEAD
+    // alone is a commit list. Remotes are a toggle because a busy remote can double the list.
+    // `--all` is deliberately not used — it walks other tools' private refs
+    // (`refs/t3/checkpoints/*`) and those show as orphan rows.
+    //
+    // `-n limit + 1`: the commit past the page is how `hasMore` is known without a second call.
+    // `%D` is NUL-free and comma-space separated, so it survives the unit separator.
   readLog(cx) {
     if (!this.root) return;
     const ctx = this.ctx, limit = this.logLimit ?? LOG_PAGE, scope = this.logScope ?? { all: false };
@@ -3606,13 +3536,11 @@ export default class FileTree extends View {
     this.readLog(cx);
   }
 
-  // One commit's files and their diff, in the same list the working tree uses.
-  // One commit's files, its diff, and who wrote it.
-  //
-  // Three reads go out together: the file names, their line counts, and the header. The
-  // header is `-s` (no patch), so it costs an object lookup beside the two that matter.
-  // `%B` is the raw message, subject and body both; `%P` is the full parent shas, which
-  // the detail block does not draw but keeps for anything that later wants them.
+    // One commit's files, its diff, and who wrote it.
+    //
+    // Three reads go out together: the names, the line counts, and the header. The header is
+    // `-s` (no patch), so it costs an object lookup beside the two that matter. `%B` is the raw
+    // message; `%P` the full parent shas, kept though the detail block does not draw them.
   showCommit(sha, cx) {
     if (!sha || !this.root) return;
     const ctx = this.ctx;
@@ -3807,14 +3735,12 @@ export default class FileTree extends View {
       open.headAt = now;
       this.readHead(open, cx);
     }
-    // A text menu row was pressed (spec 0068). `copy` reads the selection *now*, not when
-    // the popup opened: one code path serves the menu and any future chord, and a copy taken
-    // at press time cannot be the one from a document that has since been closed.
-    //
-    // Read from `tick`, not from `render`: the popup is a second copy of the mod, and this
-    // branch has to run once when its answer arrives. In `render` it would run on *every*
-    // frame, and the `cx.notify()` a selection change needs is refused there — the host
-    // reports "This view could not be re-rendered" and the panel keeps the old drawing.
+        // A text menu row was pressed (spec 0068). `copy` reads the selection *now*, not when the
+        // popup opened, so one path serves the menu and any future chord.
+        //
+        // Read from `tick`, not `render`: the popup is a second copy of the mod, so this runs once
+        // when its answer arrives. In `render` it would run every frame, and the `cx.notify()` a
+        // selection change needs is refused there ("This view could not be re-rendered").
     const txt = shared(`${NAME}.textmenu`);
     if (txt && txt.n !== this.seenTextMenu) {
       this.seenTextMenu = txt.n;
@@ -3833,62 +3759,57 @@ export default class FileTree extends View {
     if (dirty) cx.notify();
   }
 
-  // ── sizes ────────────────────────────────────────────────────────────────────────────
-  // Two different things share the `Σ` toggle and must not share a pass:
-  //
-  // * A **file**'s size is a number the listing did not carry (the native `readdir` gives
-  //   names only). One process per folder fills it for every file in that folder at once,
-  //   because `Get-ChildItem` is already iterating them.
-  // * A **folder**'s size is a recursive total, which is a different question and on
-  //   Windows has no `du` at all. That stays Unix-only, as upstream had it.
-  //
-  // Both run off the click path: the names are on screen before either starts.
+    // ── sizes ────────────────────────────────────────────────────────────────────────────
+    // Two things share the `Σ` toggle and must not share a pass:
+    //
+    // * A **file**'s size is what the listing did not carry (`readdir` gives names only). One
+    //   process fills it for every file in a folder, since `Get-ChildItem` already iterates them.
+    // * A **folder**'s size is a recursive total, a different question, and Windows has no `du`
+    //   at all — so that stays Unix-only, as upstream had it.
+    //
+    // Both run off the click path: the names are on screen before either starts.
   pumpSizes(cx) {
     this.pumpFileSizes(cx);
     this.pumpDirSizes(cx);
   }
 
-  // One process per open folder that has a file row on screen, not one per row. The
-  // results land on the entries already in `this.entries`, so a re-render shows them.
+  // File sizes, when Σ is on (spec 0070). One process for every folder that needs them, not
+  // one per folder: a PowerShell start is ~270 ms of the 655 ms a folder cost, so ten expanded
+  // folders was 6.5 s of mostly process startup. The listings themselves are the same work.
+  //
+  // Only folders not already in `sizedDirs` are asked, so the steady state is zero processes. A
+  // folder whose read fails is dropped from `sizedDirs` again, so the next pass retries it
+  // rather than leaving its rows blank forever.
   pumpFileSizes(cx) {
     const ctx = this.ctx;
-    const wanted = new Set();
+    const wanted = [];
     for (const rel of this.visible) {
       const dir = dirOf(rel);
       const list = this.entries.get(dir);
       if (!list?.some((e) => !e.dir && e.size === null)) continue;
-      if (this.sizedDirs.has(dir)) continue;
-      wanted.add(dir);
+      if (this.sizedDirs.has(dir) || wanted.includes(dir)) continue;
+      wanted.push(dir);
     }
-    for (const dir of wanted) {
-      this.sizedDirs.add(dir);
-      cx.spawn(async (cx) => {
-        try {
-          const abs = join(ctx.root, dir);
-          const r = windows(this.on)
-            ? await exec("powershell", ["-NoProfile", "-Command", `& { param($p) @(Get-ChildItem -LiteralPath $p -File -Force -ErrorAction Stop | ForEach-Object { @{ n = $_.Name; s = $_.Length; l = [bool]($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } }) | ConvertTo-Json -Compress } ${psQuote(abs)}`])
-            : await exec("sh", ["-c", `cd "$1" || exit 3; stat -c '%s/%n' -- * 2>/dev/null; exit 0`, NAME, abs], { on: ctx.on });
-          if (!this.current(ctx)) return;
-          const byName = new Map();
-          if (windows(this.on)) {
-            const raw = JSON.parse(r.stdout || "[]"), arr = Array.isArray(raw) ? raw : [raw];
-            for (const it of arr) if (it?.n) byName.set(it.n, { size: Number(it.s) || 0, link: Boolean(it.l) });
-          } else {
-            for (const line of r.stdout.split("\n")) {
-              const at = line.indexOf("/");
-              if (at > 0) byName.set(line.slice(at + 1), { size: Number(line.slice(0, at)) || 0, link: false });
-            }
-          }
-          const list = this.entries.get(dir);
-          if (!list) return;
-          for (const e of list) {
-            const hit = byName.get(e.name);
-            if (hit && e.size === null) { e.size = hit.size; if (hit.link) e.link = true; }
-          }
-        } catch { /* sizes are optional: a row without one is still a row */ }
-        finally { cx.notify(); }
-      });
-    }
+    if (!wanted.length) return;
+    for (const dir of wanted) this.sizedDirs.add(dir);
+    cx.spawn(async (cx) => {
+      let byDir;
+      try { byDir = await readSizes(ctx.root, wanted, ctx.on); }
+      catch {
+        for (const dir of wanted) this.sizedDirs.delete(dir);
+        return;
+      }
+      if (!this.current(ctx)) return;
+      for (const [dir, byName] of byDir) {
+        const list = this.entries.get(dir);
+        if (!list) continue;
+        for (const e of list) {
+          const hit = byName.get(e.name);
+          if (hit && e.size === null) { e.size = hit.size; if (hit.link) e.link = true; }
+        }
+      }
+      cx.notify();
+    });
   }
 
   // A folder's own recursive size. Unix only: Windows has no `du`, and the native listing
@@ -3935,13 +3856,12 @@ export default class FileTree extends View {
       this.draftSeq = (this.draftSeq ?? 0) + 1;
       draftDrop(this.root, this.on, d.rel);
     } else {
-      // The draft belongs to `d`, so it is written while `d` is still the active document.
-      //
-      // The previous `active` is **saved and put back**, not set to `null` (spec 0038).
-      // Closing a background tab used to leave `active = null` while its siblings were still
-      // open: `doc()` then answered `null`, so the panel drew no editor at all and the next
-      // close had no document to pick from. Measured: `active=null docs=1` for five seconds
-      // until something else redrew.
+            // The draft belongs to `d`, so it is written while `d` is still active.
+            //
+            // The previous `active` is **saved and put back**, not set to `null` (spec 0038):
+            // closing a background tab used to leave `active = null` with its siblings still open,
+            // so `doc()` answered `null`, the panel drew no editor, and the next close had nothing
+            // to pick from. Measured: `active=null docs=1` for five seconds.
       const wasActive = this.active === d.id;
       const prev = this.active;
       if (!wasActive) this.active = d.id;
@@ -3962,19 +3882,14 @@ export default class FileTree extends View {
     this.find.matches = []; this.find.at = -1; this.find.error = null; this.find.count = 0;
   }
 
-  // A close the person asked for, on a file with unsaved work: ask first, in the same
-  // three-answer shape `file-editor` uses. Clean files close at once — a dialog on every
-  // second Esc would be a tax, not a guard.
+  // A close the person asked for, on a file with unsaved work: ask first, in `file-editor`'s
+  // three-answer shape. Clean files close at once — a dialog on every second Esc is a tax.
   //
-  // `try` / `catch` / `rethrow` rather than a plain sequence (spec 0036). The close runs
-  // first and the notify second, so anything that throws in between used to cost a frame:
-  // the tab was already gone from `docs` but the panel kept drawing it until some timer
-  // redrew. The throw is re-raised after the notify so it still reaches the host's log — it
-  // is a real bug and should be visible.
-  //
-  // **Not `finally`.** `cx.notify()` inside a `finally` that itself throws would replace the
-  // original exception, and the one thing worth reading in the log is the first throw, not
-  // the one the cleanup caused.
+  // `try` / `catch` / `rethrow`, not a plain sequence (spec 0036): a throw between the close
+  // and the notify used to cost a frame — the tab was gone from `docs` but still drawn — so
+  // the notify runs first and the throw is re-raised after it, to reach the host's log.
+  // **Not `finally`**: a notify inside one that throws would replace the original exception,
+  // and the first throw is the one worth reading.
   requestClose(cx) {
     const d = this.doc();
     if (!d) return this.closeAndNotify(cx);
@@ -3991,15 +3906,14 @@ export default class FileTree extends View {
     cx.notify();
   }
 
-  // ── a run of closes (spec 0042) ───────────────────────────────────────────────────────
-  // A dialog is answered through `shared(NAME.answer)` on a **later frame**, so "close the
-  // next one" cannot be a `for` loop: it would ask about every dirty tab at once, stacking
-  // dialogs. This is a state machine that closes every clean tab in one pass and then asks
-  // about one dirty tab per frame, re-entering from `takeAnswer`.
-  //
-  // `Cancel` drops the rest of the run. That is 0028's ordering and `file-editor`'s, and it
-  // is the one that does not lose work to a mis-click: a sweep that kept going after a
-  // Cancel would close the files the person just said not to.
+    // ── a run of closes (spec 0042) ───────────────────────────────────────────────────────
+    // A dialog is answered through `shared(NAME.answer)` on a **later frame**, so "close the
+    // next one" cannot be a `for` loop — it would ask about every dirty tab at once, stacking
+    // dialogs. This closes every clean tab in one pass, then one dirty tab per frame,
+    // re-entering from `takeAnswer`.
+    //
+    // `Cancel` drops the rest: a sweep that kept going would close the files the person just
+    // said not to.
   beginClose(docs, cx) {
     const files = docs.filter(Boolean);
     if (!files.length) return;
@@ -4074,12 +3988,12 @@ export default class FileTree extends View {
     if (draftWrite(this.root, this.on, rel, text, this.base)) draftPrune();
   }
 
-  // A keystroke changed the text: remember the path and restart the 400 ms window. The
-  // write itself happens in `flushDraft`, so a burst of typing is one `setItem`.
-  //
-  // `cx.timer.after` cannot be cancelled, so each keystroke bumps `draftSeq` and the timer
-  // compares it: only the last one to fire still matches, and the earlier ones return. A
-  // one-shot that re-checks, because there is no cancel to call.
+    // A keystroke changed the text: remember the path and restart the 400 ms window, so a burst
+    // of typing is one `setItem` in `flushDraft`.
+    //
+    // `cx.timer.after` cannot be cancelled, so each keystroke bumps `draftSeq` and the timer
+    // compares it: only the last to fire still matches. A one-shot that re-checks, because there
+    // is no cancel to call.
   queueDraft(cx) {
     if (!this.file || !this.code || this.base === null) return;
     this.draftAt = this.file;
@@ -4100,27 +4014,24 @@ export default class FileTree extends View {
     return { text: d.text, conflict: true, theirs: disk };
   }
 
-  // inRender: called while drawing (a request from another mod), where notify is refused.
-  // asText: show a Markdown file's source in the editor instead of rendering it.
-  // rev: read the file as it was at that commit instead of from disk. `git show <sha>:<rel>`
-  //   is the only way to see a version that may have been renamed or deleted since, and
-  //   there is nothing on disk to write it back to, so the preview stays read-only.
-  // temporary: a single click's tab, reused by the next single click (spec 0042).
-  //
-  // Opening a file that is already in the strip **switches to it** rather than reading it
-  // again (spec 0028): the second read would throw away a live `EditorState` and the undo
-  // history with it.
+    // inRender: called while drawing (a request from another mod), where notify is refused.
+    // asText: show a Markdown file's source in the editor instead of rendering it.
+    // rev: read the file as it was at that commit — `git show <sha>:<rel>` is the only way to
+    //   see a version since renamed or deleted, and there is nothing on disk to write back to,
+    //   so the preview stays read-only.
+    // temporary: a single click's tab, reused by the next single click (spec 0042).
+    //
+    // Opening a file already in the strip **switches to it** (spec 0028): a second read would
+    // throw away a live `EditorState` and the undo history with it.
   show(rel, cx, inRender = false, asText = false, rev = null, temporary = false) {
     const id = FileTree.idOf(this.on, rel);
     const have = this.docs.find((d) => d.id === id);
-    // Reopening the file already in the strip switches to it instead of reading it again:
-    // a second read would throw away a live `EditorState` and the undo history with it.
-    // The exception is a Markdown file shown as rendered text, where `asText` asks for the
-    // editor that the rendered view never built.
-    //
-    // A double-click on a tab that is already open still makes it permanent, which is the
-    // other half of the single-click rule: looking at a file and keeping it are the same
-    // gesture on the tab.
+        // Reopening a file already in the strip switches to it: a second read would throw away a
+        // live `EditorState` and the undo history. The exception is a Markdown file shown as
+        // rendered text, where `asText` asks for the editor the rendered view never built.
+        //
+        // A double-click on an open tab still makes it permanent — the other half of the
+        // single-click rule: looking at a file and keeping it are the same gesture on the tab.
     if (have && !rev && (!asText || have.code)) {
       if (!temporary) have.temporary = false;
       this.activate(id, cx);
@@ -4171,13 +4082,11 @@ export default class FileTree extends View {
     if (!inRender) cx.notify();
   }
 
-  // Makes an already-open document the shown one. The editor state is kept, so the caret,
-  // the selection and the undo history survive a switch.
-  //
-  // It does **not** clear `temporary` (spec 0042). Switching to a tab is not working in it:
-  // a single click on a file row opens a preview tab, and clicking that tab — or stepping
-  // onto it with `‹` — is still only looking. Only an edit, a pin, or a double-click on the
-  // title makes it permanent.
+    // Makes an already-open document the shown one, keeping its editor state — the caret, the
+    // selection and the undo history survive a switch.
+    //
+    // It does **not** clear `temporary` (spec 0042): switching to a tab is not working in it.
+    // Only an edit, a pin, or a double-click on the title makes it permanent.
   activate(id, cx) {
     const d = this.docs.find((x) => x.id === id);
     if (!d || this.active === id) return;
@@ -4193,7 +4102,7 @@ export default class FileTree extends View {
     // Bring it into view: with more tabs than fit, activating one off the right edge used
     // to leave the strip showing the tabs before it (spec 0042).
     this.tabScrollTo = id;
-    if (this.findOpen) this.search(cx, false);
+    if (this.findOpen) this.searchFile(cx, false);
     cx.notify();
   }
 
@@ -4205,13 +4114,13 @@ export default class FileTree extends View {
     try { state.value(); return true; } catch { return false; }
   }
 
-  // Builds one document's editor from `text`, and remembers that text on the document so a
-  // later mount can rebuild it (spec 0040). `base` is the disk snapshot and cannot stand in
-  // for this: the whole point of a dirty document is that the two differ.
-  //
-  // Everything that decides how the text *looks* is an argument here rather than a call
-  // afterwards, so a re-mount rebuilds with the same options and there is one place to look
-  // when a file reads wrong (spec 0041).
+    // Builds one document's editor from `text` and remembers the text so a later mount can
+    // rebuild it (spec 0040). `base` cannot stand in: the point of a dirty document is that the
+    // two differ.
+    //
+    // Everything deciding how the text *looks* is an argument here rather than a call
+    // afterwards, so a re-mount rebuilds with the same options and there is one place to look
+    // when a file reads wrong (spec 0041).
   buildEditor(doc, text) {
     const ext = doc.rel.includes(".") ? doc.rel.split(".").pop().toLowerCase() : "txt";
     const t = theme();
@@ -4285,33 +4194,24 @@ export default class FileTree extends View {
     return doc.code;
   }
 
-  // A re-mount is a new `this` and a **new set of native states**, and the states a carried
-  // document holds were made by the previous script instance, so they are gone.
+  // A re-mount is a new `this` and a new set of native states; a carried document's states
+  // were made by the previous script instance, so they are gone.
   //
-  // **Do not ask whether they are still alive.** That was the first attempt and it was
-  // wrong, because the host mounts the new view *before* it tears down the old one:
-  //
-  //     MOUNT-START #2   docs=[a.txt:alive, b.txt:alive, c.txt:alive]   ← init, still alive
-  //     REHYDRATE-IN #2  docs=[a.txt:alive, …]                          ← so it skipped them
-  //     RENDER #2        code=DEAD docs=[a.txt:DEAD, …]                 ← 3 ms later, all dead
-  //
-  // The release happens between `init` and the first `render`, so a liveness check at `init`
-  // answers yes for states that are about to die. The only sound question is **who built
-  // this state**, and a state that survives a mount is by definition not one this mount
-  // built. `doc.editor` is stamped with the mount id that created the editor, so every
+  // **Do not ask whether they are still alive.** The host mounts the new view *before* it
+  // tears down the old one, so a liveness check at `init` answers yes for states that die
+  // between `init` and the first `render` (measured: `alive` at init, `DEAD` 3 ms later).
+  // The sound question is who built the state: `doc.editor` carries the mount id, so every
   // document from an earlier mount is rebuilt unconditionally.
   //
-  // The undo history, the caret and the selection are gone with the old state — nothing can
-  // read them back, since `selected_range()` throws on a released one too. The text is not,
-  // which is the part that would be work lost.
+  // The undo history, caret and selection go with the old state (`selected_range()` throws on
+  // a released one). The text does not, which is the part that would be work lost.
   rehydrate(cx) {
     for (const doc of this.docs) {
-      // An image, a rendered Markdown page, and a document that failed to open have no text
-      // editor to rebuild. **But a document whose file was deleted while it was open does
-      // have one** — it has an editor and text and only gained an error (spec 0043). Skipping
-      // it would leave `doc.code` pointing at a state the previous mount released, which is
-      // the crash spec 0040 exists to prevent. So the skip is narrowed to "nothing was ever
-      // read", which is the case it was written for.
+            // An image, a rendered page and a document that failed to open have no editor to
+            // rebuild. **But one whose file was deleted while open does** — it has an editor and
+            // text and only gained an error (spec 0043); skipping it would leave `doc.code` on a
+            // released state, the crash spec 0040 exists to prevent. So the skip narrows to
+            // "nothing was ever read".
       const empty = !doc.code && typeof doc.text !== "string";
       if (doc.img || doc.md !== null || (doc.error && empty)) continue;
       if (doc.editor === this.mountId) continue;
@@ -4324,12 +4224,11 @@ export default class FileTree extends View {
     }
   }
 
-  // Reads one document's text and builds its editor, markdown view or image.
-  //
-  // A document that is not the active one still gets its editor built: opening three files
-  // in a row must leave three usable tabs, and a tab that never built its state shows
-  // "Loading file…" forever when it is switched to. Only the *notification* is gated on
-  // being active — the work is not.
+    // Reads one document's text and builds its editor, markdown view or image.
+    //
+    // A document that is not active still gets its editor built: opening three files must leave
+    // three usable tabs, and one that never built its state shows "Loading file…" forever when
+    // switched to. Only the *notification* is gated on being active.
   openDoc(doc, cx, asText, rev) {
     const rel = doc.rel, ctx = this.ctx;
     const live = () => this.docs.includes(doc) && this.current(ctx);
@@ -4402,31 +4301,25 @@ export default class FileTree extends View {
     });
   }
 
-  // Takes the keyboard for the editor, retrying until the editor's **own** focus event
-  // fires. `code.focus()` is silent when the Editor element is not in the render tree yet
-  // (right after a dialog overlay closes, or right after the state was built), and a
-  // single call therefore fails on a fast machine and works on a slow one — measured:
-  // nothing at +300 ms, working at +1100 ms. The retry uses the event as its signal
-  // instead of a guessed delay: `editing` is cleared before each try, so only a real focus
-  // can set it again.
-  //
-  // `editing` is never set optimistically. It gates `key()`, so a true value the editor did
-  // not earn swallows every keystroke while nothing receives them — the "new file opens but
-  // typing does nothing" report (issue #1 follow-up).
+    // Takes the keyboard for the editor, retrying until the editor's **own** focus event fires.
+    // `code.focus()` is silent when the Editor is not in the render tree yet (right after an
+    // overlay closes, or right after the state was built), so one call fails on a fast machine
+    // and works on a slow one — measured: nothing at +300 ms, working at +1100 ms. The retry
+    // uses the event as its signal: `editing` is cleared before each try, so only a real focus
+    // sets it again.
+    //
+    // `editing` is never set optimistically — it gates `key()`, so a value the editor did not
+    // earn swallows every keystroke (the "new file opens but typing does nothing" report).
   focusEditorSoon(cx, tries = 15) {
     if (!this.code) return;
     // Two steps, not one. Closing a dialog overlay leaves the *window* with no focus owner
-    // at all — measured: `handle.is_focused()` stayed false for as long as it was watched,
-    // and `code.focus()` in that state does nothing. `handle.focus()` puts the keyboard back
-    // on the panel; only then can the editor take it.
+    // (measured: `handle.is_focused()` stayed false), and `code.focus()` in that state does
+    // nothing. `handle.focus()` puts the keyboard back on the panel; only then can the editor
+    // take it. They cannot share a tick — called one after the other the editor stayed
+    // unfocused, with one frame between them it took on the first try.
     //
-    // They cannot share a tick. Called one after the other, the editor stayed unfocused and
-    // `editing` stayed false; with one frame between them it took on the first try. So the
-    // panel is restored now, and the editor is asked on the next frame.
-    //
-    // `editing` is never set here — only the editor's own `focus` event sets it. It gates
-    // `key()`, so a true value the editor did not earn swallows every keystroke while
-    // nothing receives them.
+    // `editing` is never set here: only the editor's own `focus` event sets it, because it
+    // gates `key()` and a value the editor did not earn swallows every keystroke.
     this.handle.focus();
     this.editing = false;
     cx.timer.after(40, (cx) => {
@@ -4469,15 +4362,13 @@ export default class FileTree extends View {
     cx.notify();
   }
 
-  // Saves one document, active or not, and calls `after` once the write has landed. Split
-  // from `save` because a close run (spec 0042) has to save a tab that is not the one on
-  // screen, and a save that only knew about `this.doc()` would write the wrong file.
-  //
-  // **`after` is handed the task's own `cx`, never the caller's.** The write is an `await`,
-  // so the `cx` this was called with is dead by the time it lands — a `Context` "is valid
-  // only for the call that produced it", and using it later throws `cx is no longer valid`.
-  // The close guard hit exactly that: Save in the unsaved-changes dialog called
-  // `advanceClose(cx)` with the render frame's context and threw instead of closing the tab.
+    // Saves one document, active or not, and calls `after` once the write lands. Split from
+    // `save` because a close run (spec 0042) saves a tab that is not on screen, and a save that
+    // only knew `this.doc()` would write the wrong file.
+    //
+    // **`after` gets the task's own `cx`.** The write is an `await`, so the caller's context is
+    // dead by the time it lands, and using it throws `cx is no longer valid` — which is exactly
+    // how Save in the unsaved-changes dialog failed to close its tab.
   saveTab(d, cx, after) {
     if (!d) return;
     if (d.base === null) {
@@ -4520,13 +4411,12 @@ export default class FileTree extends View {
     });
   }
 
-  // Double-click and Enter: config.json's "open". "preview" shows it here; "" the default
-  // app; anything else is a command with {path} and {dir}, run without a shell.
-  //
-  // `temporary` comes from a single click (spec 0042). It only ever applies to the case that
-  // opens here: handing the file to another program is not a preview, and a single click
-  // that silently launched an editor would be a trap in a list you browse with the pointer.
-  // So with `open` set to an external command, one click still only moves the cursor.
+    // Double-click and Enter: config.json's "open". "preview" shows it here; "" the default
+    // app; anything else a command with {path} and {dir}, run without a shell.
+    //
+    // `temporary` comes from a single click (spec 0042) and only applies to the case that opens
+    // here: handing a file to another program is not a preview, and a click that silently
+    // launched an editor would be a trap in a list you browse with the pointer.
   openFile(rel, cx, temporary = false) {
     const how = String(this.config.open ?? "preview").trim(), abs = join(this.root, rel);
     if (how === "preview" || this.on) { this.show(rel, cx, false, false, null, temporary); return; }
@@ -4551,11 +4441,10 @@ export default class FileTree extends View {
   openTextMenu() {
     const d = this.doc();
     if (!d) return;
-    // Snapshot the selection **now** (spec 0068). Opening the popup takes the keyboard, and
-    // a `TextView` that loses the keyboard reports `on_selection_change(null)` — so a menu
-    // that read the live selection would find it gone by the time it was drawn, and `Copy`
-    // would be dim on a selection the person could still see highlighted. The snapshot is
-    // also what `Copy` acts on, so the text copied is the text that was highlighted.
+        // Snapshot the selection **now** (spec 0068): opening the popup takes the keyboard, and a
+        // `TextView` that loses it reports `on_selection_change(null)`, so a menu reading the live
+        // selection would find it gone and `Copy` would be dim on text still visibly highlighted.
+        // The snapshot is also what `Copy` acts on.
     const picked = this.selectedText();
     const menu = { text: true, hasSel: Boolean(picked), picked, source: Boolean(d.code) };
     const rows = this.menuRows(menu).length;
@@ -4593,15 +4482,13 @@ export default class FileTree extends View {
     });
   }
 
-  // The Changes view's right-click, modelled on VS Code Git Graph's commit-details menu.
-  // It is deliberately *not* the Files menu: on a commit row `rel` is a sha, so "New file
-  // here" would create a folder named after a hash. Only reading, staging and the two
-  // clipboard items are offered — no checkout, branch, reset or cherry-pick (ADR 0007
-  // scopes this panel to reading and to stage/unstage/discard/commit).
-  //
-  // The items are plain data with an `act` name, not closures: a popup is a second copy of
-  // this mod and `props()` carries data, so the press goes back through `shared()` the way
-  // the Files menu's Preview does, and `gitMenuAct()` performs it on the panel.
+    // The Changes view's right-click, modelled on Git Graph's commit-details menu. Deliberately
+    // *not* the Files menu: on a commit row `rel` is a sha, so "New file here" would make a
+    // folder named after a hash. Only reading, staging and the two clipboard items — no
+    // checkout, branch, reset or cherry-pick (ADR 0007 scopes this panel).
+    //
+    // The items are data with an `act` name, not closures: a popup is a second copy of this mod
+    // and `props()` carries data, so the press returns through `shared()`.
   openGitMenu(row) {
     if (!row || row.header || row.fold || row.more || row.folder) return;
     const short = (sha) => String(sha ?? "").slice(0, 7);
@@ -4714,12 +4601,12 @@ export default class FileTree extends View {
     this.refresh(cx);
   }
 
-  // Opens the New file / New folder dialog. A folder in the tree puts the new thing
-  // inside it; a file (or nothing) puts it beside, in that folder's parent. With a
-  // file open in the editor the new thing goes in that file's folder.
-  //
-  // Refused while the open file has unsaved edits: creating opens the new file and
-  // replaces this one, which would drop the edits without a word.
+    // Opens the New file / New folder dialog. A folder in the tree puts the new thing inside
+    // it; a file (or nothing) beside it, in that folder's parent; with a file open in the
+    // editor, in that file's folder.
+    //
+    // Refused while the open file has unsaved edits: creating opens the new file and replaces
+    // this one, dropping the edits without a word.
   newThing(kind, cx) {
     if (!this.root) return;
     // Unsaved text is no longer a reason to refuse: creating a file closes this one, and
@@ -4738,12 +4625,12 @@ export default class FileTree extends View {
     });
   }
 
-  // A virtual list's rows can't hold handlers, so the list reports the row and
-  // a second press on the same row within 450 ms is the double-click.
-  //
-  // `mods` is the modifiers held when the press landed, captured by the list's own
-  // on_mouse_down because on_item_click does not carry them. Ctrl (or Cmd) toggles one
-  // row, Shift takes the range from the anchor, a plain press clears the set.
+    // A virtual list's rows cannot hold handlers, so the list reports the row and a second
+    // press on the same row within 450 ms is the double-click.
+    //
+    // `mods` is the modifiers held when the press landed, captured by the list's own
+    // `on_mouse_down` because `on_item_click` does not carry them. Ctrl toggles one row, Shift
+    // takes the range from the anchor, a plain press clears the set.
   press(key, cx, mods = {}) {
     const rows = this.rows();
     const r = rows.find((x) => keyOf(x) === key);
@@ -4814,13 +4701,12 @@ export default class FileTree extends View {
       return;
     }
     if (r.e.dir) { if (this.hits) this.jump(cx); else if (!double && !toggle && !range) this.toggle(rel, cx); }
-    // A plain single click opens the file as a **temporary** tab, and a double click keeps
-    // it (spec 0042). A click that is part of a multi-select is a selection gesture and
-    // opens nothing, which is why `!toggle && !range` is checked first.
-    //
-    // A single click never hands the file to an external program: `openFile` decides
-    // whether this file opens here at all, and a click that silently launched an editor
-    // would be a trap in a list you browse with the pointer.
+        // A single click opens the file as a **temporary** tab, a double click keeps it (spec
+        // 0042). A click that is part of a multi-select opens nothing, which is why `!toggle &&
+        // !range` is checked first.
+        //
+        // A single click never hands the file to another program: `openFile` decides whether it
+        // opens here at all.
     else if (!toggle && !range) this.openFile(rel, cx, !double);
     cx.notify();
   }
@@ -4949,11 +4835,11 @@ export default class FileTree extends View {
     });
   }
 
-  // Does this path have a change the Changes view would draw a diff for (spec 0063)? The
-  // badge on the row comes from the nearest checkout, but the **diff** comes from the outer
-  // `git`, which is what `changeRows(this.git)` walks — so the condition is asked of the same
-  // object `openDiff` will read. Asking `marksFor` instead offered the row for a file inside a
-  // nested checkout and then said "no changes" after the click.
+    // Does this path have a change the Changes view would draw a diff for (spec 0063)? The
+    // badge comes from the nearest checkout, but the **diff** comes from the outer `git` that
+    // `changeRows(this.git)` walks, so the condition is asked of the same object `openDiff`
+    // reads. Asking `marksFor` offered the row for a file in a nested checkout and then said
+    // "no changes".
   hasChange(rel) {
     if (!rel || !this.git?.xy) return false;
     return this.git.xy.has(rel);
@@ -4980,13 +4866,11 @@ export default class FileTree extends View {
     cx.notify();
   }
 
-  // Opens every folder on the way to the open file, puts the cursor on it and scrolls to it
-  // (spec 0065). The other direction of the same fact the left bar shows: the bar says where
-  // the editor's file is, this takes you there.
-  //
-  // A commit's version reveals nothing: `fileRev` means the text came from `git show`, the
-  // path may not exist on disk, and there is no row to land on. Moving the cursor to a file
-  // that is not there would be worse than doing nothing.
+    // Opens every folder on the way to the open file, puts the cursor on it and scrolls to it
+    // (spec 0065) — the other direction of what the left bar shows.
+    //
+    // A commit's version reveals nothing: `fileRev` means the text came from `git show`, the
+    // path may not exist, and there is no row to land on.
   revealFile(rel, cx) {
     const target = rel ?? this.file;
     if (!target || (rel === undefined && this.fileRev)) return;
@@ -5001,15 +4885,14 @@ export default class FileTree extends View {
     else cx.notify();
   }
 
-  // ── what a dialog copy reports (spec 0066) ───────────────────────────────────────────
-  // A rename and a delete both run in a **second copy** of this mod — `openOverlay({ mod: MOD,
-  // kind: "dialog" })` — so their `setUndo` filled that copy's `globalThis` and this panel's
-  // slot stayed null. `Ctrl+Z` then answered "Nothing to undo" every time, for both acts.
-  //
-  // The record therefore travels on the message that already reports the change, and these
-  // two install it here, in the copy that owns the key. Kept as methods rather than inline in
-  // `render` so the cross-copy shape can be tested: the panel's `globalThis` is not the one
-  // that made the record, and that difference is the whole bug.
+    // ── what a dialog copy reports (spec 0066) ───────────────────────────────────────────
+    // A rename and a delete both run in a **second copy** of this mod, so their `setUndo` filled
+    // that copy's `globalThis` and this panel's slot stayed null — `Ctrl+Z` answered "Nothing to
+    // undo" every time.
+    //
+    // The record therefore travels on the message that already reports the change, and these
+    // install it in the copy that owns the key. Methods rather than inline in `render`, so the
+    // cross-copy shape can be tested: that difference is the whole bug.
 
   // A rename finished: install its undo, then re-key the path everywhere it is held so the
   // tree, the marks and an open editor all follow it.
@@ -5028,15 +4911,12 @@ export default class FileTree extends View {
     if (rels && (!Array.isArray(rels) || rels.length)) this.forget(rels, cx);
   }
 
-  // Paste reads the clipboard now, not when Cut was pressed: the clipboard belongs to the
-  // desktop, so what is in it at this moment is the truth. A cut is consumed by pasting —
-  // the list is rewritten as a copy — so a second paste does not move what is gone.
-  // Files brought in from outside: `Add Files…` (the system picker) and a drop from
-  // Explorer both land here, because they are the same act with a different source — one
-  // reads a dialog, the other reads a drag (spec 0055 item 2).
-  //
-  // Local only: the picker answers paths on *this* machine, and copying them to another one
-  // is a different feature. Upstream refuses it the same way.
+    // Paste reads the clipboard now, not when Cut was pressed: it belongs to the desktop, so
+    // what is in it at this moment is the truth. A cut is consumed by pasting — the list is
+    // rewritten as a copy — so a second paste does not move what is gone.
+    //
+    // `Add Files…` and a drop from Explorer land here too: the same act from a different source
+    // (spec 0055 item 2). Local only — the picker answers paths on *this* machine.
   bringIn(paths, into, cx) {
     if (!paths?.length) return; // cancelled: say nothing
     if (this.on) {
@@ -5111,15 +4991,14 @@ export default class FileTree extends View {
         notify({ title: "Not from this folder", body: "Paste moves files inside the folder this panel shows", level: "warning", timeout: 4000 });
         return;
       }
-      // The names already in the target folder, read from disk rather than from `rows()`:
-      // `rows()` is built from the cached listing, which does not yet know about a file the
-      // previous paste in this same loop just wrote. `listDir` is the same reader the tree
-      // uses, so a remote folder and a folder too big for `readdir` behave the same way.
-      //
-      // A failure here is reported and the paste stops. It used to be swallowed, and an
-      // empty `taken` then made `freeName` return the original name — so the paste collided
-      // with what was already in the folder, and the failure read as "a file of that name
-      // already exists" rather than "the folder could not be read".
+            // The names already in the target, read from disk rather than `rows()`: that is built
+            // from the cached listing, which does not know about a file the previous paste in this
+            // same loop just wrote. `listDir` is the tree's own reader, so a remote folder behaves
+            // the same way.
+            //
+            // A failure is reported and the paste stops. Swallowed, an empty `taken` made `freeName`
+            // return the original name, so the paste collided and the failure read as "a file of
+            // that name already exists" rather than "the folder could not be read".
       const taken = new Set();
       const foldCase = windows(null);
       try {
@@ -5223,11 +5102,10 @@ export default class FileTree extends View {
     this.open(ancestors(rel), cx, (acx) => {
       this.scrollTo = rel;
       if (kind !== "file") return;
-      // A file this code just created is empty, so there is nothing to read and nothing to
-      // preview: build the editor around that empty text and focus it. Going through
-      // `show()` read the file asynchronously and, for a `.md`, rendered Markdown — an
-      // empty file then had neither a body nor a code pane, so the panel fell through to
-      // "Loading file…" (issue #1). `base: ""` makes it immediately editable and savable.
+            // A file this code just created is empty: build the editor around that empty text and
+            // focus it. `show()` read it asynchronously and, for a `.md`, rendered Markdown — so an
+            // empty file had neither a body nor a code pane and the panel fell through to "Loading
+            // file…" (issue #1). `base: ""` makes it immediately editable and savable.
       const id = FileTree.idOf(this.on, rel);
       const old = this.docs.find((d) => d.id === id);
       if (old) this.closeDoc(old, false);
@@ -5259,12 +5137,12 @@ export default class FileTree extends View {
       cx.stop_propagation();
       return;
     }
-    // Tabs (spec 0028). `Ctrl+W` closes the active one; a dirty tab goes through the guard,
-    // so it never loses work silently.
-    //
-    // `Ctrl+Tab` / `Ctrl+PageUp` / `Ctrl+PageDown` are **not** handled here: the app binds
-    // all three globally (`tab.next` / `tab.prev`), so they never arrive. Stepping the strip
-    // is `filetree-pro.next` / `.prev` in keys.json, arriving through `nextCommand`.
+        // Tabs (spec 0028). `Ctrl+W` closes the active one; a dirty tab goes through the guard, so
+        // it never loses work silently.
+        //
+        // `Ctrl+Tab` / `Ctrl+PageUp` / `Ctrl+PageDown` are **not** handled here — the app binds
+        // all three globally (`tab.next` / `tab.prev`) and they never arrive. Stepping the strip
+        // is `filetree-pro.next` / `.prev` in keys.json, through `nextCommand`.
     if (ctrl && k === "w" && this.file) {
       this.requestClose(cx);
       cx.stop_propagation();
@@ -5299,20 +5177,19 @@ export default class FileTree extends View {
       cx.stop_propagation();
       return;
     }
-    // Editing commands (spec 0044). **Above the `editing` bail** — the editor has the keyboard
-    // when these are pressed, and that branch returns before anything below it is reached.
-    //
-    // `Ctrl+/` comments, `Ctrl+B`/`Ctrl+I`/`` Ctrl+` `` wrap in Markdown, `Ctrl+Shift+D`
-    // duplicates the lines. Move-line is not here: every arrow chord is consumed by the
-    // editor before a mod sees it (measured — see the spec).
+        // Editing commands (spec 0044), **above the `editing` bail** — the editor has the keyboard
+        // here and that branch returns before anything below it.
+        //
+        // `Ctrl+/` comments, `Ctrl+B`/`Ctrl+I`/`` Ctrl+` `` wrap in Markdown, `Ctrl+Shift+D`
+        // duplicates. Move-line is absent: every arrow chord is consumed by the editor before a
+        // mod sees it (measured — see the spec).
     if (ctrl && this.file && this.editing) {
       const shiftKey = Boolean(e.modifiers?.shift);
       const altKey = Boolean(e.modifiers?.alt);
-      // The chords spec 0054 added are matched on `keystroke`, not on `key`. `Ctrl+Shift+7`
-      // reports `key` as `&` on a US layout and `7` on a German one; the chord is the same
-      // thing on both, and it is the spelling a key binding uses. `cmd` is how the host spells
-      // the platform modifier everywhere, so it is folded into `ctrl` here — the same
-      // equivalence the `ctrl` flag above already makes.
+            // The chords 0054 added match on `keystroke`, not `key`: `Ctrl+Shift+7` reports `&` on a
+            // US layout and `7` on a German one, while the chord is the same on both and is the
+            // spelling a key binding uses. `cmd` is the host's spelling of the platform modifier, so
+            // it folds into `ctrl`.
       const stroke = String(e.keystroke ?? "").replace(/^cmd-/, "ctrl-");
       const name = k === "/" ? "comment"
         : k === "d" && shiftKey ? "duplicate"
@@ -5361,15 +5238,14 @@ export default class FileTree extends View {
     if (this.commitTyping) return;
     // The editor has the keyboard: it types, we only watch for leaving it.
     if (this.file && this.editing) {
-      // A pair opener typed over a selection wraps it (spec 0060 item 3). This runs on
-      // `key_char` **before the editor inserts the character** — the same place `file-editor`
-      // does it, and it stops the event so the character is never typed twice. Without this
-      // the wrap was inferred after the fact from the two texts, which could not tell a
-      // deletion from a replacement and turned `- [ ]` into `[[[[[ ]]]]]`.
-      //
-      // The failure mode is safe: if the host has already collapsed the selection by the time
-      // this runs, `surroundPair` answers null and the keystroke falls through to the editor —
-      // exactly today's behaviour, minus the corruption.
+            // A pair opener typed over a selection wraps it (spec 0060 item 3). Runs on `key_char`
+            // **before the editor inserts the character** — `file-editor`'s place — and stops the
+            // event so it is not typed twice. Inferring it after the fact could not tell a deletion
+            // from a replacement and turned `- [ ]` into `[[[[[ ]]]]]`.
+            //
+            // The failure is safe: if the host has already collapsed the selection, `surroundPair`
+            // answers null and the keystroke falls through — today's behaviour, minus the
+            // corruption.
       if (!this.findOpen && this.code) {
         const ch = e.key_char;
         if (typeof ch === "string" && ch.length === 1 && !ctrl && !e.modifiers?.alt && !e.modifiers?.platform) {
@@ -5385,22 +5261,15 @@ export default class FileTree extends View {
     }
     const shift = e.modifiers?.shift;
     if (this.file) {
-      // `Esc` and `←` no longer close the file (spec 0031). With the tree on screen there is
-      // nothing to "go back" to, and a key that threw the file away would put the tab strip
-      // out of reach again — which is the bug this spec exists to fix.
+      // `Esc` and `←` no longer close the file (spec 0031): the tree is on screen, there is
+      // nothing to "go back" to, and throwing the file away put the tab strip out of reach.
+      // They fall through to the tree's own `Esc` / `←` below. Closing is `Ctrl+W` or the
+      // tab's `×`, both through 0027's guard; the editor, handled above, blurs on `Esc`.
       //
-      // So they fall through to the tree's own `Esc` / `←` below: clear the marks, step up a
-      // folder. Closing is `Ctrl+W` or the tab's `×`, both of which still go through 0027's
-      // guard. The editor, when it has the keyboard, is handled above and `Esc` blurs it —
-      // which is how the keyboard gets back to the tree.
-      //
-      // A keyboard that is on neither — `editing` false but the editor still holding focus —
-      // is the state right after a click in the file half. `handle.focus()` is what makes
-      // `Esc` mean "the tree has it now", so it is asked for explicitly.
-      //
-      // Everything the tree already binds belongs to the tree, because the tree is on screen
-      // and its cursor is what the next `Enter` opens. Only the keys with no tree meaning
-      // stay with the file, and only in the Files view, where `r` is not "refresh".
+      // A keyboard on neither — `editing` false but the editor focused, the state right after
+      // a click in the file half — gets an explicit `handle.focus()`, so `Esc` means "the tree
+      // has it now". Everything the tree already binds belongs to the tree, because its
+      // cursor is what the next `Enter` opens.
       if (k === "escape") this.handle.focus();
       // Wrapping is about looking at the file, not writing it, so unlike `e` / `r` / `o` it
       // does not ask for `base !== null`: a commit's version and a read-only file wrap too.
@@ -5529,12 +5398,12 @@ export default class FileTree extends View {
       .when(folded, (el) => el.child(div().flex_none().text_color(t.dim).child("folded")));
   }
 
-  // A commit's header: subject, author and age, the body when there is one, and the
-  // totals. Not selectable — it is a label for the files below it.
-  //
-  // The body is capped by a fixed height rather than a line count: the API has no
-  // `line_clamp`, and `max_h` in pixels is the same promise with a number this file
-  // already knows (11px text, 1.5 line height).
+    // A commit's header: subject, author, age, the body when there is one, and the totals — a
+    // label for the files below it, not selectable.
+    //
+    // The body is capped by a fixed height, not a line count: there is no `line_clamp`, and
+    // `max_h` in pixels is the same promise with a number this file knows (11px, 1.5 line
+    // height).
   // A commit's header: subject, author and age, the body when there is one, and the
   // totals. A strip above the list rather than a row inside it: `v_virtual_list` places
   // every row at one height, so a three-line block in the list overlapped the file row
@@ -5616,11 +5485,10 @@ export default class FileTree extends View {
         .when(r.del > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`−${r.del}`)))
         .child(div().w(12).flex_none().text_right().text_size(11).font_semibold().text_color(color).child(r.letter));
     }
-    // A file in the working tree's tree. Its indent matches a folder's at the same depth,
-    // and it keeps a `chevron`-wide empty slot where a folder draws its arrow, so the icons
-    // of a folder and a file beside it line up instead of the file's sitting 15px left.
-    // The staged dot goes *in* that slot: outside it, marking a file would shift its icon
-    // and the "MM" pair would no longer be the same row twice.
+        // A file in the working tree's tree. Its indent matches a folder's at the same depth, and
+        // it keeps a `chevron`-wide empty slot where a folder draws its arrow, so the icons line
+        // up. The staged dot goes *in* that slot: outside it, marking a file would shift its icon
+        // and the "MM" pair would no longer be the same row twice.
     return h_flex().id(`ft-${r.key}`).h(22).flex_none().pl(6 + (r.depth ?? 0) * 14).pr(10).gap(5).items_center().rounded(R).cursor_pointer()
       .when(marked && !selected, (el) => el.bg(alpha(t.accent, 0.18)))
       .when(selected || open, (el) => el.bg(t.selected)).when(!selected && !marked && !open, (el) => el.hover((s) => s.bg(t.hover)))
@@ -5634,20 +5502,17 @@ export default class FileTree extends View {
       .child(div().w(12).flex_none().text_right().text_size(11).font_semibold().text_color(color).child(r.letter));
   }
 
-  // A commit in the log: the short sha, the subject, and who and when.
-  // A commit in the log, with the lane graph on its left. The graph is painted as paths
-  // under the text, so the row is a plain h_flex with an absolute layer behind it.
-  // One ref as a pill. The checked-out branch is filled with the lane colour so "where am
-  // I" reads at a glance; a tag takes `ansi3`; a remote folded onto its branch is a second
-  // segment inside the same pill, which is how Git Graph shows `main origin/main`.
-  // A commit's author as initials in a circle (spec 0032). The tone comes from a hash of the
-  // name, so one person is the same colour in every repository and every session — a colour
-  // that changed per render would be decoration rather than a label.
+  // A commit in the log, with the lane graph painted as paths under the text, so the row is
+  // a plain h_flex with an absolute layer behind it.
   //
-  // The fill is the tone at 19% and the letters are the tone itself, not a solid circle with
-  // contrasting text: a solid fill needs a second decision per theme (which foreground on
-  // which background), and at 16px that decision is the difference between readable and
-  // muddy on half the palettes.
+  // A ref is a pill: the checked-out branch filled with its lane colour, a tag `ansi3`, and a
+  // remote folded onto its branch as a second segment (Git Graph's `main origin/main`).
+  //
+  // The author is initials in a circle (spec 0032), tinted from a hash of the name so one
+  // person is one colour in every repository and session. The fill is the tone at 19% with
+  // the letters in the tone itself, not a solid circle with contrasting text: a solid fill
+  // needs a per-theme foreground decision, and at 16px that is the difference between
+  // readable and muddy on half the palettes.
   authorChip(name, t) {
     const tone = t[AUTHOR_TONES[hash(String(name ?? "")) % AUTHOR_TONES.length]] ?? t.accent;
     return div().flex_none().w(CHIP).h(CHIP).rounded(CHIP / 2).bg(alpha(tone, 0.19))
@@ -5683,11 +5548,10 @@ export default class FileTree extends View {
     const pills = c.refs?.length ? refPills(c.refs) : [];
     const lane = toneOf(row?.colour ?? 0);
     const merge = (c.parents?.length ?? 0) > 1;
-    // "You are here": the row HEAD sits on is tinted in its own lane colour, so it reads
-    // as part of the line rather than as a highlight from somewhere else. The pill alone
-    // was not enough — in 300 rows a small pill is easy to lose, and folding the History
-    // fold hid it entirely. Detached HEAD counts: `parseRefs` emits a `detached` ref for a
-    // bare `HEAD`, and that is still the commit you are on.
+        // "You are here": the row HEAD sits on is tinted in its own lane colour, so it reads as
+        // part of the line. The pill alone was not enough — in 300 rows it is easy to lose, and
+        // folding History hid it entirely. Detached HEAD counts: `parseRefs` emits a `detached`
+        // ref for a bare `HEAD`, and that is still the commit you are on.
     const here = pills.some((p) => p.head) || c.refs?.some((x) => x.kind === "detached");
     return h_flex().id(`ft-${r.key}`).h(ROW).flex_none().pr(10).gap(6).items_center().rounded(R).cursor_pointer()
       .tooltip(c.sha ? `${c.sha} · ${c.author ?? ""}` : "")
@@ -5712,17 +5576,16 @@ export default class FileTree extends View {
       .when(this.width > 300, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(c.when ?? "")));
   }
 
-  // The lane picture for one row. Drawn with plain boxes rather than `paint_path`: the
-  // path API is not legal inside a virtual list's renderer (it is called twice per frame,
-  // once to measure, once to place), and a rejected call there drops every row silently.
-  //
-  // Every segment is painted twice, the way Git Graph does it: a background-coloured halo
-  // 4px wide, then the 2px colour on top. Where two lines cross, the halo cuts a gap so the
-  // upper one reads as passing over. A merge's curve is a stack of short segments whose x
-  // follows `t²(3-2t)`, the ease-in-out that keeps the join with the straight parts flat.
-  //
-  // `here` is HEAD, not "is a merge": Git Graph rings `isCurrent` and fills everything else
-  // (`web/graph.ts`), so a merge is read from its curve rather than from its dot.
+    // The lane picture for one row, in plain boxes: `paint_path` is not legal inside a virtual
+    // list's renderer (it is called twice per frame, to measure and to place) and a rejected
+    // call there drops every row silently.
+    //
+    // Every segment is painted twice, as Git Graph does: a background-coloured halo 4px wide,
+    // then the 2px colour. Where lines cross the halo cuts a gap, so the upper one reads as
+    // passing over. A merge's curve is a stack of segments whose x follows `t²(3-2t)`.
+    //
+    // `here` is HEAD, not "is a merge": Git Graph rings `isCurrent` and fills everything else,
+    // so a merge is read from its curve rather than its dot.
   laneGraph(row, g, t, here) {
     const out = [], mid = ROW / 2, STEPS = 24;
     // A segment is a halo box and a colour box, both centred on `x`. The height is padded
@@ -5732,14 +5595,12 @@ export default class FileTree extends View {
     const PAD_JOIN = 0.5;
     const haloBox = (x, y, h) => div().absolute().top(y - PAD_JOIN).left(x - HALO_W / 2).w(HALO_W).h(h + PAD_JOIN * 2).bg(t.background);
     const inkBox = (x, y, h, color) => div().absolute().top(y - PAD_JOIN).left(x - LINE_W / 2).w(LINE_W).h(h + PAD_JOIN * 2).bg(color);
-    // A straight run has no self-overlap, so halo-then-ink is correct for it. A curve does:
-    // its 24 segments overlap, and pushing each segment's own halo immediately before its
-    // own ink made the *next* halo paint over the previous ink. The ink box is only
-    // ~1.7px tall and the next halo starts 0.5px below it, so each segment survived as a
-    // sliver — the curve read as a dotted staircase, and green merge curves (2px on a dark
-    // panel) were nearly invisible. So a curve collects both lists and pushes all halos
-    // before any ink. Order *between* edges is untouched: a later edge's halo still paints
-    // over an earlier edge's ink, which is the gap that makes a crossing readable.
+    // A straight run has no self-overlap, so halo-then-ink is correct for it. A curve's 24
+    // segments do overlap, and a halo pushed before its own ink let the *next* halo paint over
+    // the previous ink: the ink box is ~1.7px and the next halo starts 0.5px below it, so each
+    // segment survived as a sliver — a dotted staircase, with green merge curves nearly
+    // invisible. A curve therefore pushes all its halos before any of its ink. Order *between*
+    // edges is untouched, which is the gap that makes a crossing readable.
     const seg = (x, y, h, color) => { out.push(haloBox(x, y, h)); out.push(inkBox(x, y, h, color)); };
     const curve = (x1, y1, x2, y2, color) => {
       const ease = (u) => u * u * (3 - 2 * u), hs = (y2 - y1) / STEPS;
@@ -5752,16 +5613,15 @@ export default class FileTree extends View {
     };
     // Lines through the row: each lane still waiting for something, in its branch's colour.
     for (const p of row.through) seg(laneX(p.lane), 0, ROW, toneOf(p.colour));
-    // Edges leaving this row, and the half-lines arriving at it.
-    //
-    //   arrive  0 → mid   from the top of its lane into the dot. Same lane: a straight
-    //                     half-line (the first parent coming down). Different lane: the
-    //                     loop's upper half, where a branch bends into the commit it joins.
-    //   down    mid → ROW  the first parent continuing on this lane
-    //   merge   mid → ROW  another parent taking a lane of its own
-    //
-    // Each edge carries the colour of the branch it belongs to — the branch ending, for an
-    // arrive; the branch starting, for a merge — so a branch is one colour from tip to join.
+        // Edges leaving this row, and the half-lines arriving at it:
+        //
+        //   arrive  0 → mid   top of its lane into the dot (same lane: straight; different lane:
+        //                     the loop's upper half, a branch bending into the commit it joins)
+        //   down    mid → ROW  the first parent continuing on this lane
+        //   merge   mid → ROW  another parent taking a lane of its own
+        //
+        // Each edge carries its branch's colour — the ending branch for an arrive, the starting
+        // one for a merge — so a branch is one colour from tip to join.
     for (const e of row.edges) {
       const x1 = laneX(e.from), x2 = laneX(e.to);
       const color = toneOf(e.colour);
@@ -5786,13 +5646,12 @@ export default class FileTree extends View {
     return div().absolute().top(0).left(0).w(gwOf(g)).h(ROW).children(out);
   }
 
-  // The diff under the list: hunk headers, then the lines, each side tinted. A fixed row
-  // height and a virtual list, so a 1,500-line diff costs what a 20-line one does.
+  // The diff under the list: hunk headers, then the lines, each side tinted. Fixed row height
+  // and a virtual list, so a 1,500-line diff costs what a 20-line one does.
   //
-  // Two layouts share the panel. A wide one draws two columns, old left and new right,
-  // the way VS Code's diff editor does; a narrow one keeps the unified view, because two
-  // panes in a 460px panel leave ~200px each and truncate every line twice. `this.width`
-  // is the panel's own width, already tracked by `render`'s `on_size_change`.
+  // A wide panel draws two columns, old left and new right, as VS Code's diff editor does; a
+  // narrow one stays unified, because two panes in a 460px panel leave ~200px each and truncate
+  // every line twice. `this.width` is the panel's own width, tracked by `render`.
   diffPanel(t, R) {
     // Two sources share the panel: the working tree's diff and a commit's.
     const c = this.chg.commit;
@@ -5801,11 +5660,10 @@ export default class FileTree extends View {
     const size = settings().font_size ?? 12, h = Math.ceil(size * 1.65);
     const gutter = Math.max(3, String(Math.max(0, ...d.diff.map((r) => r.number ?? r.o ?? r.n ?? 0))).length);
     const split = this.width >= SPLIT_MIN;
-    // Paired **once per diff**, not once per frame: `render` runs on every notify and the
-    // pairing runs an O(n·m) LCS on each changed pair. Doing that inside `render` stalled
-    // the frame and the view was interrupted ("This view could not be re-rendered").
-    // `this.sides` is keyed by the diff's identity, so a repaint reuses it and a new diff
-    // replaces it.
+        // Paired **once per diff**, not per frame: the pairing runs an O(n·m) LCS on each changed
+        // pair, and doing it inside `render` stalled the frame ("This view could not be
+        // re-rendered"). `this.sides` is keyed by the diff's identity, so a repaint reuses it and
+        // a new diff replaces it.
     const sides = split ? this.diffSidesFor(d) : null;
     const longest = sides ? Math.max(sides.leftLongest, sides.rightLongest)
       : d.diff.reduce((n, r) => Math.max(n, r.text.length), 0);
@@ -5815,13 +5673,12 @@ export default class FileTree extends View {
     // the 1px divider; when that exceeds the panel the horizontal bar has somewhere to go
     // and the pane keeps its full line instead of truncating it.
     const charW = size * 0.62, gutterW = Math.ceil(gutter * charW) + 12;
-    // Each pane is half the panel wide — that is what keeps both columns on screen — but the
-    // *content* inside it is as wide as that side's longest line needs. The pane clips, and
-    // its own bar scrolls the content sideways. So `paneW` is the window, `needL` / `needR`
-    // are what may be behind it.
-    //
-    // `this.width` comes from `on_size_change`, which reports window px; `w()` takes layout
-    // px, so the zoom is divided out before any of this is used as a size.
+        // Each pane is half the panel wide, which keeps both columns on screen; the *content* is
+        // as wide as that side's longest line, clipped by the pane and scrolled by its own bar.
+        // So `paneW` is the window and `needL`/`needR` what may be behind it.
+        //
+        // `this.width` is window px from `on_size_change`; `w()` takes layout px, so the zoom is
+        // divided out before it is used as a size.
     const zoom = settings().zoom ?? 1;
     const panelW = this.width / zoom;
     const paneW = Math.max(80, (panelW - 1) / 2);
@@ -5846,54 +5703,41 @@ export default class FileTree extends View {
           cx.notify();
         }).child("×")))
       .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
-        // Both bars must be *siblings* of the scroller, never its children. A `Scrollbar`
-        // "has no size or position of its own — it fills the element it is put in"
-        // (`gpui-kit.d.ts`), so a bar written inside `ft-diff-x` becomes part of the
-        // scrolled content and translates with it: the vertical bar then slid left as the
-        // content scrolled right, and dragging the horizontal bar dragged it along. That
-        // was one missing `)` — the scroller's `.child(...)` used to run past both bars.
-        // While they were inside it, giving either one a box of its own made the whole
-        // panel blank, because a full-size box laid out as scrollable content has nothing
-        // to measure against.
+        // Both bars must be *siblings* of the scroller, never its children: a `Scrollbar`
+        // "fills the element it is put in" (`gpui-kit.d.ts`), so a bar inside `ft-diff-x`
+        // becomes scrolled content and translates with it — the vertical bar slid left as the
+        // content scrolled right. One missing `)` put them there.
         //
-        // The list is given the width it needs rather than being asked to fill its
-        // parent and be at least `need` wide. `v_virtual_list` takes its width from its
-        // content and reports that back as the viewport, so a `w_full()` + `min_w()`
-        // wrapper gave content == viewport and nothing to scroll; measured 814 against a
-        // 444px panel with an 88-character longest line. An explicit width overflows the
-        // scroll area and the bar has somewhere to go.
+        // The list is given the width it needs rather than told to fill its parent and be at
+        // least `need` wide: `v_virtual_list` takes its width from its content and reports it
+        // back as the viewport, so `w_full()` + `min_w()` gave content == viewport and
+        // nothing to scroll (measured 814 against a 444px panel).
         .child(div().id("ft-diff-x").size_full().overflow_x_scroll().track_scroll(this.diffX)
             .child(div().w(needW).h_full()
-              // The wheel stops here, before it reaches `ft-diff-x`. That scroller owns
-              // horizontal wheel scrolling for its children, so without this one turn
-              // moved both axes: the list scrolled down and the content slid sideways.
-              // `stop_propagation` only blocks the handlers *above* this element, so the
-              // list below still scrolls vertically; sideways movement is the bar's job.
+                  // The wheel stops here, before `ft-diff-x`, which owns horizontal wheel scrolling for its
+                  // children: without this one turn moved both axes. `stop_propagation` only blocks handlers
+                  // *above* this element, so the list still scrolls vertically; sideways is the bar's job.
               .on_scroll_wheel((_e, cx) => cx.stop_propagation())
               .child(v_virtual_list("ft-diff", count, h, (i) => String(i), (range) => (split
                 ? sides.left.slice(range.start, range.end).map((l, k) => this.splitRow(l, sides.right[range.start + k], t, size, h, gutter, paneW, needL, needR))
                 : d.diff.slice(range.start, range.end).map((r) => this.unifiedRow(r, t, size, h, gutter))
               )).track_scroll(this.diffScroll).size_full())))
-        // The vertical bar's thumb is measured against `scroll_size`, not against its own
-        // box: `v_virtual_list` paints only the rows on screen, so a bar that asked it for
-        // the content height got the viewport back and drew a thumb covering the whole
-        // track — which is why the vertical bar could not be found at all. The height here
-        // is the row count times the row height, the number the list itself is built from.
-        //
-        // `inset_0` is right for it: it sits on the panel, which is what it measures.
+                // The thumb is measured against `scroll_size`, not its own box: `v_virtual_list`
+                // paints only the rows on screen, so a bar that asked it for the content height got
+                // the viewport back and drew a thumb covering the whole track. The height here is the
+                // row count times the row height — the number the list itself is built from.
+                // `inset_0` is right: it sits on the panel, which is what it measures.
         .child(Scrollbar.vertical("ft-diff").viewport_from_layout()
           .scroll_size(1, count * h).absolute().inset_0())
         // The horizontal bar belongs to the unified view: there it is one pane and one
         // scroller, so `ft-diff-x` really does overflow. In split mode the content is one
         // panel wide and the two per-pane bars below do the work instead.
         .when(!split, (el) => el.child(
-          // A bar of its own rather than `overflow_x_scrollbar()`'s: that one follows the
-          // theme and defaults to showing only while scrolling, which is indistinguishable
-          // from having no bar. `always` is the point — the area was scrollable and the bar
-          // could not be found. The two halves match by name, and the area must be a plain
-          // `overflow_x_scroll`; an `overflow_x_scrollbar` paints its own and shares nothing.
-          // Stopping `BAR` short of the right keeps the two strips from overlapping in the
-          // corner.
+                    // A bar of its own rather than `overflow_x_scrollbar()`'s: that one follows the
+                    // theme and shows only while scrolling, indistinguishable from having none. The two
+                    // halves match by name, so the area must be a plain `overflow_x_scroll` — an
+                    // `overflow_x_scrollbar` paints its own and shares nothing. Stopping `BAR` short of
+                    // the right keeps the two strips from overlapping in the corner.
           Scrollbar.horizontal("ft-diff-x").mode("always")
             .absolute().left(0).right(BAR).bottom(0).h(BAR))))
       // One bar per pane in split mode, in a footer strip of their own so they cannot cover
@@ -5925,16 +5769,14 @@ export default class FileTree extends View {
       .child(div().flex_1().min_w(0).truncate().text_color(r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : t.foreground).child(r.text));
   }
 
-  // One row of the two-column view: the old side, a divider, the new side. Each pane has
-  // its own gutter and its own tint, so a removal is red on the left and an addition
-  // green on the right — the same row, which is what makes a replaced line read as one
-  // change rather than two unrelated ones.
+  // One row of the two-column view: old side, divider, new side. Each pane has its own gutter
+  // and tint, so a removal is red on the left and an addition green on the right — the same
+  // row, which is what makes a replaced line read as one change.
   //
-  // A pane is a fixed-width clip holding content that may be wider, shifted left by that
-  // pane's own offset. One offset per pane, applied to every row, so the pane scrolls as a
-  // whole — the same way the vertical list moves all rows together. Two panes with two
-  // offsets is the only way to keep both columns on screen *and* let either one reveal a
-  // long line; a single shared scroller would slide one pane off to show the other.
+  // A pane is a fixed-width clip holding possibly wider content, shifted by its own offset. One
+  // offset per pane applied to every row, so the pane scrolls as a whole. Two offsets are the
+  // only way to keep both columns on screen *and* let either reveal a long line; one shared
+  // scroller would slide a pane off to show the other.
   splitRow(l, g, t, size, h, gutter, paneW, needL, needR) {
     const head = (r) => r && r.kind === "@";
     if (head(l) || head(g)) {
@@ -5969,13 +5811,13 @@ export default class FileTree extends View {
       .child(pane(g, needR, this.paneX.right));
   }
 
-  // The two bars under the panes, one per pane, drawn only when that pane overflows. Not
-  // `Scrollbar`: that pairs with a scroll area by name, and there is no area here — the
-  // offset is script state. A thumb is a dozen lines and keeps the panes independent.
-  //
-  // A press anywhere on a track jumps the thumb there and starts a drag; the move is
-  // followed on the panel root, because `on_mouse_move` only fires while its own element is
-  // hovered and the pointer leaves the bar immediately.
+    // The two bars under the panes, one each, drawn only when that pane overflows. Not
+    // `Scrollbar`: that pairs with a scroll area by name and there is none here — the offset is
+    // script state.
+    //
+    // A press on a track jumps the thumb there and starts a drag; the move is followed on the
+    // panel root, because `on_mouse_move` only fires while its own element is hovered and the
+    // pointer leaves the bar immediately.
   paneBars(t, paneW, needL, needR) {
     const maxL = Math.max(0, needL - paneW), maxR = Math.max(0, needR - paneW);
     if (!maxL && !maxR) return null;
@@ -6540,18 +6382,14 @@ export default class FileTree extends View {
     const win = windows(ctx.on);
     let bytes = null, mtime = Date.now(), w = 0, h = 0;
     if (win) {
-      // `cmd`'s `%~zI` needs `%I` to survive the shell, and it does not reliably through
-      // `exec`'s argument form. PowerShell's one-liner is a process either way and answers
-      // both numbers without a quoting trap.
+      // `cmd`'s `%~zI` does not survive `exec`'s argument form; PowerShell's one-liner is a
+      // process either way and has no quoting trap.
       //
-      // Width and height ride along in the **same** process (spec 0060): the pane has to scale
-      // the picture itself, because `max_w_full`/`max_h_full` clamp the box and not the texture,
-      // and a second PowerShell start would double the wait. Measured: 105 ms for `Get-Item`
-      // alone, 139 ms with `System.Drawing` opening the image — 34 ms for the two numbers.
-      //
-      // `System.Drawing` cannot decode WebP or AVIF and throws; the `try` answers `0 0` and the
-      // pane falls back to the old constraints. That is the same behaviour those formats have
-      // today, so nothing regresses.
+      // Width and height ride in the **same** process (spec 0060), because the pane scales the
+      // picture itself and a second start would double the wait. Measured: 105 ms for
+      // `Get-Item`, 139 ms with `System.Drawing` opening the image — 34 ms for the numbers.
+      // `System.Drawing` cannot decode WebP or AVIF and throws; the `try` answers `0 0` and
+      // the pane falls back to the percentage constraints those formats always had.
       const r = await exec("powershell", ["-NoProfile", "-Command",
         `& { param($p) $f = Get-Item -LiteralPath $p -Force; $iw = 0; $ih = 0; try { Add-Type -AssemblyName System.Drawing; $im = [System.Drawing.Image]::FromFile($f.FullName); $iw = $im.Width; $ih = $im.Height; $im.Dispose() } catch {}; "$($f.Length) $($f.LastWriteTimeUtc.ToString('o')) $iw $ih" } ${psQuote(winPath(abs))}`],
         { cwd: home() });
@@ -6582,15 +6420,13 @@ export default class FileTree extends View {
     return { src: `mods/${MOD}/data/preview/${name}`, bytes: Number.isFinite(bytes) ? bytes : null, w, h };
   }
 
-  // An image, centred and scaled to fit, on the panel's own background (spec 0030). Under
-  // it one line: the size, the bytes, and the path — the numbers the panel actually knows,
-  // and nothing guessed.
+  // An image, centred and scaled to fit, on the panel's own background (spec 0030). Under it
+  // one line: the size, the bytes, the path — nothing guessed.
   //
-  // **Sized by hand** (spec 0060). There is no `object_fit` on `NativeElement` (checked: not
-  // in `gpui-kit.d.ts`), and `max_w_full`/`max_h_full` clamp the element's box without
-  // clamping the texture: measured on screen, the empty box was right, then the picture
-  // arrived larger than it and covered the tab strip, `×` included. `file-editor` measures the
-  // viewport and sets explicit pixel sizes; this does the same.
+  // **Sized by hand** (spec 0060). `NativeElement` has no `object_fit` (not in
+  // `gpui-kit.d.ts`), and `max_w_full`/`max_h_full` clamp the box but not the texture: the
+  // empty box was right, then the picture arrived larger and covered the tab strip and its
+  // `×`. `file-editor` measures the viewport and sets explicit pixels; so does this.
   //
   // Two numbers come from the host: the viewport, from `on_size_change` on the frame — which
   // **needs a stable `id`** or it never fires (RECIPE) — and the image's own size, from
@@ -6683,16 +6519,16 @@ export default class FileTree extends View {
       .child(arrow("ft-change-next", "›", 1));
   }
 
-  // ── the change ruler (spec 0052) ───────────────────────────────────────────────────────
-  // A strip on the right edge of the file half, one bar per change, placed by fraction of the
-  // file. It is a **map**, not a margin and not a scrollbar: the host gives a mod no scroll
-  // position and no way to draw beside a line, so the strip draws the whole file's height and
-  // lets the pane clip it. That still answers "the changes are all in the last third", and
-  // every bar is a click target that lands the same way the arrows do.
-  //
-  // Hidden in exactly the cases the change line hides itself for (`head === null`: no git, a
-  // remote folder, a commit's own version, an image, a rendered page) plus "the marks are not
-  // worked out yet", so the two never disagree about whether there is a baseline.
+    // ── the change ruler (spec 0052) ───────────────────────────────────────────────────────
+    // A strip on the right edge of the file half, one bar per change, placed by fraction of the
+    // file. A **map**, not a margin or a scrollbar: the host gives a mod no scroll position and
+    // no way to draw beside a line, so the strip draws the whole file's height and the pane
+    // clips it. That still answers "the changes are all in the last third", and every bar is a
+    // click target that lands the way the arrows do.
+    //
+    // Hidden in exactly the cases the change line hides for (`head === null`: no git, remote, a
+    // commit's version, an image, a rendered page) plus "marks not worked out yet", so the two
+    // never disagree about whether there is a baseline.
   changeRuler(t) {
     const d = this.doc();
     if (!d?.code || d.head === null) return null;
@@ -6700,13 +6536,12 @@ export default class FileTree extends View {
     if (!marks?.length) return null;
     const lines = d.marks.lines;
     const tone = { added: t.ansi2, changed: t.ansi4, deleted: t.ansi1 };
-    // A column of fixed pixel rows: a spacer of `gap` px, then a `MARK` px bar, repeated.
-    //
-    // Three other layouts were tried on this host and all failed, measured rather than assumed:
-    // `top("4.5%")` on an `absolute` child drew one bar out of three; `flex_grow` on a
-    // spacer/bar column drew one; `h(0) + flex_grow(1)` cells drew one. What is left is
-    // arithmetic this file does itself — every offset is an integer pixel from the strip's own
-    // `RULER_H`, so no percentage has to resolve and no parent has to be measured.
+        // A column of fixed pixel rows: a spacer of `gap` px, then a `MARK` px bar, repeated.
+        //
+        // Three other layouts were tried and all drew one bar out of three (measured):
+        // `top("4.5%")` on an `absolute` child, `flex_grow` on a spacer/bar column, and `h(0) +
+        // flex_grow(1)` cells. What is left is arithmetic done here — every offset an integer
+        // pixel from `RULER_H`, so no percentage resolves and no parent is measured.
     const out = [];
     let at = 0;
     for (const m of marks) {
@@ -6740,29 +6575,26 @@ export default class FileTree extends View {
   }
 
 
-  // `Ctrl+F` opens the bar; `Ctrl+Alt+F` also shows the replacement row. The bar lives under
-  // the file header, the same place `file-editor` puts it.
-  // ── find and replace in the open file (spec 0029) ────────────────────────────────────
-  // `Ctrl+F` opens the bar; `Ctrl+Alt+F` also shows the replacement row. The bar lives under
-  // the file header, the same place `file-editor` puts it.
+    // ── find and replace in the open file (spec 0029) ────────────────────────────────────
+    // `Ctrl+F` opens the bar; `Ctrl+Alt+F` also shows the replacement row. The bar lives under
+    // the file header, where `file-editor` puts it.
   openFind(cx, replace = false) {
     if (!this.code) return;
     this.findOpen = true;
     if (replace) this.findReplace = true;
     this.ensureFindInputs(cx);
-    this.search(cx, false);
+    this.searchFile(cx, false);
     this.focusFindSoon(cx);
     cx.notify();
   }
 
-  // Takes the keyboard for the find bar, retrying until the input's **own** focus event sets
-  // `findTyping` (spec 0069). The same two-step as `focusEditorSoon`, for the same measured
-  // reason: closing an overlay leaves the window with no focus owner, and a `focus()` in that
-  // state is silently dropped.
-  //
-  // This is not cosmetic. `findTyping` is both the retry's success signal and the guard in
-  // `key()`; a bar whose input never got the keyboard therefore did not merely ignore the
-  // typing — the letters reached the panel and ran tree commands, and `d` deleted the file.
+    // Takes the keyboard for the find bar, retrying until the input's **own** focus event sets
+    // `findTyping` (spec 0069) — `focusEditorSoon`'s two-step, for the same measured reason:
+    // closing an overlay leaves the window with no focus owner and a `focus()` is dropped.
+    //
+    // Not cosmetic: `findTyping` is both the retry's success signal and the guard in `key()`. A
+    // bar whose input never got the keyboard did not merely ignore the typing — the letters
+    // reached the panel and ran tree commands, and `d` deleted the file.
   focusFindSoon(cx, tries = 10) {
     if (!this.findOpen || !this.findInput) return;
     // Asked straight away first: from `Ctrl+F` the panel already has the keyboard, so the
@@ -6792,7 +6624,7 @@ export default class FileTree extends View {
     if (this.findInput) return;
     this.findInput = InputState.new({ placeholder: "Find in file" });
     this.replaceInput = InputState.new({ placeholder: "Replace with" });
-    this.findInput.on("change", (_e, cx) => { this.find.query = this.findInput.value(); this.search(cx, false); cx.notify(); });
+    this.findInput.on("change", (_e, cx) => { this.find.query = this.findInput.value(); this.searchFile(cx, false); cx.notify(); });
     this.findInput.on("focus", (_e, cx) => { this.findTyping = true; cx.notify(); });
     this.findInput.on("blur", (_e, cx) => { this.findTyping = false; cx.notify(); });
     this.findInput.on("submit", (_e, cx) => { this.step(1, cx); });
@@ -6805,7 +6637,13 @@ export default class FileTree extends View {
   // Every match in the document's text, as `{start, end}`. A literal query is escaped unless
   // regex is on, so `a.b` finds `a.b` and not `axb`. An invalid pattern is not a dialog: the
   // count says `bad pattern` and the arrows do nothing, which is what every editor does.
-  search(cx, keep = true) {
+  //
+  // **`searchFile`, not `search`** (spec 0071). This was `search`, and so was the tree's
+  // filter box — the second definition replaced the first on the class, so every keystroke in
+  // the filter box ran *this* method with a string where `cx` belongs and returned early. The
+  // filter box never filtered, on any version up to `8390cbd`. The name now says which text
+  // it searches.
+  searchFile(cx, keep = true) {
     const f = this.find, text = this.code?.value();
     f.error = null; f.matches = []; f.count = 0;
     if (!text || !f.query) { if (!keep) f.at = -1; cx.notify(); return; }
@@ -6835,11 +6673,10 @@ export default class FileTree extends View {
     this.selectMatch(cx, false);
   }
 
-  // Selects match `at`. There is no way to scroll an `Editor` to a range — `EditorState` has
-  // no `reveal` and `ScrollHandle.scroll_to_item` works only on scroll areas and virtual
-  // lists — so the match is selected and the count says where it is. A match far down the
-  // file stays off screen until the person scrolls; that is stated in the spec rather than
-  // papered over.
+    // Selects match `at`. There is no way to scroll an `Editor` to a range — no `reveal`, and
+    // `ScrollHandle.scroll_to_item` works only on scroll areas and virtual lists — so the match
+    // is selected and the count says where it is. A match far down stays off screen until the
+    // person scrolls; the spec says so rather than papering over it.
   selectMatch(cx, notify = true) {
     const f = this.find, m = f.matches[f.at];
     if (!m || !this.code) return;
@@ -6870,18 +6707,14 @@ export default class FileTree extends View {
     this.selectMatch(cx);
   }
 
-  // `Ctrl+G` / `Ctrl+Shift+G` (spec 0051): step the find matches from the keyboard, through
-  // `keys.json` → `nextCommand`, so it works whether or not the find bar has the keyboard.
+  // `Ctrl+G` / `Ctrl+Shift+G` (spec 0051): step the find matches through `keys.json` →
+  // `nextCommand`, so it works whether or not the find bar has the keyboard.
   //
-  // Two cases, because they are different questions:
-  //
-  // - **The bar is open.** `step` is exactly what its arrows do: move `at` by one, wrapping.
-  // - **The bar is closed.** `openFind` re-searches (the text may have changed since the query
-  //   was typed) and selects the first match at or after the cursor — which *is* "the next
-  //   match", so nothing more is done going forward. Going back steps once from there, because
-  //   the match `search` picked is the first one ahead and the one before it is the first one
-  //   behind. Stepping unconditionally would skip a match going forward, which is what a first
-  //   attempt at this did.
+  // Bar open: `step`, exactly what the arrows do. Bar closed: `openFind` re-searches (the text
+  // may have changed) and selects the first match at or after the cursor — which *is* "the
+  // next match". Going back steps once from there, because `search` picked the first match
+  // ahead and the one before it is the first behind; stepping unconditionally would skip one
+  // going forward, which is what the first attempt did.
   stepFind(dir, cx) {
     if (!this.find.query) return;
     if (this.findOpen) { this.step(dir, cx); return; }
@@ -6899,7 +6732,7 @@ export default class FileTree extends View {
     this.afterProgrammaticEdit(cx);
     // The text moved, so the match list is stale: rebuild around the new cursor.
     const after = m.start + f.to.length;
-    this.search(cx, false);
+    this.searchFile(cx, false);
     const next = f.matches.findIndex((x) => x.start >= after);
     f.at = next < 0 ? 0 : next;
     this.selectMatch(cx);
@@ -6920,13 +6753,12 @@ export default class FileTree extends View {
     this.queueDraft(cx);
   }
 
-  // Applies one command's answer (spec 0044). `set_value` is a single replacement, so the
-  // whole command is one undo step; the caret is put back explicitly because `set_value`
-  // does not keep it.
-  //
-  // `afterProgrammaticEdit` is not optional: `set_value` raises no `change` event, so without
-  // it `doc.text` and `doc.dirty` would still describe the old text and the next save would
-  // write a stale copy (spec 0040).
+    // Applies one command's answer (spec 0044). `set_value` is a single replacement, so the
+    // command is one undo step; the caret is put back explicitly because `set_value` keeps it.
+    //
+    // `afterProgrammaticEdit` is not optional: `set_value` raises no `change` event, so without
+    // it `doc.text` and `doc.dirty` would describe the old text and the next save would write a
+    // stale copy (spec 0040).
   applyEdit(edit, cx) {
     const d = this.doc();
     if (!edit || !d || !d.code) return false;
@@ -6949,13 +6781,13 @@ export default class FileTree extends View {
     return true;
   }
 
-  // Opens the web address under the caret (spec 0054). A command rather than a
-  // `Ctrl`+click: the editor owns its mouse events, so a click never reaches a mod — but a
-  // chord does. `open_url` itself refuses anything that is not an absolute `http`/`https`
-  // URL with a host, which is the second guard after `urlAt`'s.
-  //
-  // No `cx.notify()`: opening a browser changes nothing on this panel, and a re-render here
-  // would repaint the whole tree to say so.
+    // Opens the web address under the caret (spec 0054) as a command rather than a `Ctrl`+click:
+    // the editor owns its mouse events, so a click never reaches a mod, but a chord does.
+    // `open_url` refuses anything that is not an absolute `http`/`https` URL with a host — the
+    // second guard after `urlAt`'s.
+    //
+    // No `cx.notify()`: opening a browser changes nothing here, and a re-render would repaint
+    // the whole tree to say so.
   openLink(cx) {
     const d = this.doc();
     if (!d?.code) return false;
@@ -6994,13 +6826,11 @@ export default class FileTree extends View {
 
   // ── what changed against HEAD (spec 0047) ────────────────────────────────────────────
   // Reads the last commit's text for a document and compares it with what is on screen. The
-  // baseline is `git show HEAD:<rel>`: `exec` is local, so a remote folder has none, and a
-  // file `HEAD` does not have (a new one) answers an empty string — which is what `git diff`
-  // says about it too.
+  // baseline is `git show HEAD:<rel>`: `exec` is local, so a remote folder has none, and a file
+  // HEAD does not have answers an empty string — what `git diff` says about it too.
   //
-  // Called once when a file opens, then at most every `HEAD_EVERY` ms, and the comparison is
-  // redone `MARK_AFTER` ms after the last keystroke. Both are what keeps this from being a
-  // process per key.
+  // Called once when a file opens, then at most every `HEAD_EVERY` ms, and the comparison redone
+  // `MARK_AFTER` ms after the last keystroke — which keeps this from being a process per key.
   readHead(doc, cx) {
     const ctx = this.ctx;
     if (!ctx || !doc?.code) return;
@@ -7103,18 +6933,16 @@ export default class FileTree extends View {
     this.code.set_selected_range({ start: 0, end: text.length });
     this.code.replace(out);
     this.afterProgrammaticEdit(cx);
-    this.search(cx, false);
+    this.searchFile(cx, false);
     cx.notify();
   }
 
-  // One row: the query, the count, the toggles, the arrows. `Ctrl+F` again closes it; `Esc`
-  // closes it and puts the keyboard back in the text.
-  // A row of Markdown commands above the text (spec 0054). `file-editor` has the same nine
-  // buttons in the same order, and they exist because a chord nobody knows is not a feature:
-  // a person who has not read the keys table will not find bold.
-  //
-  // Shown only for a Markdown file that can be edited. A read-only one gets no row, because
-  // every button in it would do nothing — and a row of dead buttons is worse than none.
+    // A row of Markdown commands above the text (spec 0054): `file-editor`'s same nine buttons in
+    // the same order, because a chord nobody knows is not a feature — someone who has not read
+    // the keys table will not find bold.
+    //
+    // Shown only for a Markdown file that can be edited; a read-only one gets no row, since
+    // every button in it would do nothing.
   mdBar(t, R) {
     const d = this.doc();
     if (!d?.code || d.base === null) return null;
@@ -7138,7 +6966,7 @@ export default class FileTree extends View {
     const toggle = (id, label, on, tip, act) => h_flex().id(id).h(20).px(5).items_center().rounded(4).cursor_pointer().text_size(11)
       .when(on, (el) => el.bg(alpha(t.accent, 0.22)).text_color(t.foreground))
       .when(!on, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-      .tooltip(tip).on_click((_e, cx) => { act(); this.search(cx, false); cx.notify(); }).child(label);
+      .tooltip(tip).on_click((_e, cx) => { act(); this.searchFile(cx, false); cx.notify(); }).child(label);
     const arrow = (id, label, tip, act) => h_flex().id(id).h(20).w(20).items_center().justify_center().rounded(4).cursor_pointer().text_size(11)
       .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
       .on_click((_e, cx) => { act(cx); cx.stop_propagation(); }).child(label);
@@ -7165,12 +6993,11 @@ export default class FileTree extends View {
           .text_color(t.foreground).hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.replaceAll(cx); cx.stop_propagation(); }).child("All"))));
   }
 
-  // A line about the file on screen (spec 0043): it changed on disk, or it is gone. Sits in
-  // the same slot as the find bar, so it never covers the text and never moves it.
-  //
-  // A bar rather than a dialog: the text under it is unsaved work, and a modal box would
-  // interrupt typing — possibly in another tab — to say something the person can read when
-  // they get here.
+    // A line about the file on screen (spec 0043): it changed on disk, or is gone. The find
+    // bar's slot, so it never covers or moves the text.
+    //
+    // A bar, not a dialog: the text under it is unsaved work, and a modal box would interrupt
+    // typing — possibly in another tab.
   noticeBar(t, R) {
     const d = this.doc();
     if (!d || !d.notice) return null;
@@ -7196,11 +7023,10 @@ export default class FileTree extends View {
   // `×` on the active tab. Names truncate in the middle, because a file's extension and the
   // end of its folder are what tell two similar paths apart.
   tabStrip(t, R) {
-    // Drawn whenever a document is open, not only when there are two (spec 0033). With one
-    // tab it is the only visible way to close the file: 0031 changed the header's back arrow
-    // to "put the keyboard on the tree", so `Ctrl+W` was the only route left and it is on no
-    // button. Drawing it for one tab also keeps the file half from shrinking by 26px the
-    // moment a second tab opens.
+        // Drawn whenever a document is open, not only when there are two (spec 0033). With one
+        // tab it is the only visible way to close the file: 0031 made the header's back arrow put
+        // the keyboard on the tree, so `Ctrl+W` was the only route left and it is on no button.
+        // It also keeps the file half from shrinking 26px the moment a second tab opens.
     if (!this.docs.length) return null;
     // A tab that just became active has to be in sight. With more tabs than fit, stepping
     // with `›` would otherwise walk off the right edge with nothing visibly changing.
@@ -7217,18 +7043,14 @@ export default class FileTree extends View {
       .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
       .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); })
       .on_click((_e, cx) => { cx.stop_propagation(); this.stepTab(dir, cx); }).child(label);
-    // The arrows are the way to step the strip. `Ctrl+Tab` is bound globally to `tab.next`,
-    // so a keyboard shortcut here would need a key nobody asked for — and the tabs
-    // themselves are already clickable. With one tab there is nowhere to step, so they are
-    // not drawn at all: a button that cannot act is worse than no button.
+    // The arrows are how the strip is stepped: `Ctrl+Tab` is bound globally to `tab.next`, so
+    // a chord here would need a key nobody asked for. With one tab there is nowhere to step,
+    // so they are not drawn — a button that cannot act is worse than none.
     //
-    // `overflow_x_scroll` rather than `overflow_hidden`: tabs are `flex_none` and up to
-    // 150px, so a 320px panel shows about four and the fifth used to be unreachable — cut
-    // off with no scrollbar, no arrow that could get there, and no way to know it existed.
-    // The tabs scroll inside their own row and the arrows sit **outside** it (spec 0042).
-    // In one row the arrows scrolled away with the tabs, so the one control that could reach
-    // a clipped tab was itself clipped. The outer row is fixed width; the inner one takes
-    // what is left and scrolls.
+    // `overflow_x_scroll`, not `overflow_hidden`: tabs are up to 150px, so a 320px panel shows
+    // about four and the fifth used to be unreachable. The tabs scroll inside their own row
+    // and the arrows sit **outside** it (spec 0042) — in one row the arrows scrolled away too,
+    // so the only control that could reach a clipped tab was itself clipped.
     return h_flex().id("ft-tabs").flex_none().h(26).px(4).gap(2).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .child(h_flex().id("ft-tabs-row").flex_1().min_w(0).h_full().gap(2).items_center()
         .overflow_x_scroll().track_scroll(this.tabX)
@@ -7244,13 +7066,10 @@ export default class FileTree extends View {
             .on_size_change((size) => { this.tabW.set(d.id, size.width / (settings().zoom ?? 1)); })
             .on_mouse_down("left", (e, cx) => {
               cx.stop_propagation();
-              // A drag starts here and may never move; the reorder is decided by `tabSlot`
-              // from the pointer's position, so recording the press costs nothing and a
-              // plain click still falls through to `on_click` below.
-              //
-              // `tabDragged` is cleared on every press: it says "the previous gesture moved
-              // a tab", and the click that may follow a drag must not also activate
-              // whatever ended up under the pointer.
+                    // A drag starts here and may never move; `tabSlot` decides the reorder from the
+                    // pointer, so recording the press costs nothing and a plain click still falls through
+                    // to `on_click`. `tabDragged` is cleared on every press: the click that may follow a
+                    // drag must not also activate whatever ended up under the pointer.
               this.tabDragged = false;
               this.tabDrag = {
                 id: d.id,
@@ -7464,23 +7283,22 @@ export default class FileTree extends View {
   menuRows(m) {
     const rows = [];
     const add = (id, label, run) => rows.push({ id, label, run, on: true });
-    // The text menu (spec 0068): a right-click on the preview. Its rows are about the text,
-    // not about a file, so it is a branch here rather than a second renderer — the popup
-    // already knows how to draw rows, walk them from the keyboard and close first.
-    //
-    // `Copy` is dim with nothing selected rather than absent: the row is how the gesture is
-    // discovered, and a menu whose rows move under the pointer is worse than a dim one.
+        // The text menu (spec 0068): a right-click on the preview. Its rows are about the text,
+        // not a file, so it is a branch here rather than a second renderer — the popup already
+        // draws rows, walks them and closes first.
+        //
+        // `Copy` is dim with nothing selected rather than absent: the row is how the gesture is
+        // discovered, and a menu whose rows move under the pointer is worse than a dim one.
     if (m.text) {
       // `Copy` sends the snapshot taken when the menu opened, not a live read: by the time
       // the row is pressed the `TextView` has long since lost its keyboard and its
       // selection (spec 0068). The panel writes it; the popup only carries it.
       const copy = () => { if (m.hasSel) setShared(`${NAME}.textmenu`, { act: "copy", text: m.picked, n: Date.now() }); };
       rows.push({ id: "t-copy", label: "Copy", on: Boolean(m.hasSel), run: copy });
-      // `Select all` is a source-view row only. `EditorState` has `set_selected_range`, so the
-      // whole file really is selected and the selection is drawn; `TextView` has no such
-      // call, so the rendered view would have had a row that said "select all" and only
-      // recorded the text for a later copy — a row whose name does not describe it. Drag a
-      // sentence there and press Copy, which is what the row was for.
+            // `Select all` is a source-view row only. `EditorState` has `set_selected_range`, so the
+            // file really is selected and drawn; `TextView` has no such call, so the rendered view
+            // would have a row that said "select all" and only recorded text for a later copy. Drag
+            // a sentence there and press Copy — that is what the row was for.
       if (m.source) {
         add("t-all", "Select all", () => setShared(`${NAME}.textmenu`, { act: "all", n: Date.now() }));
         add("t-find", "Find…", () => setShared(`${NAME}.textmenu`, { act: "find", n: Date.now() }));
@@ -7633,13 +7451,12 @@ export default class FileTree extends View {
       // `cx.spawn` inside a frame is what 0049's `beginClose` relies on.
       if (ans.root === this.root) cx.spawn(async (acx) => { this.takeAnswer(ans, acx); });
     }
-    // A confirm copy deleted something: drop the path (and a folder's subtree) from
-    // the tree at once, then re-read so git counts and the summary follow.
-    //
-    // The undo slot arrives the same way (spec 0066): the confirm dialog is a second copy of
-    // this mod, so its `setUndo` wrote that copy's `globalThis` and this one never saw it —
-    // `Ctrl+Z` after a delete answered "Nothing to undo". One message carries the paths to
-    // drop and, once, the record to install.
+        // A confirm copy deleted something: drop the path (and a folder's subtree) from the tree
+        // at once, then re-read so git counts and the summary follow.
+        //
+        // The undo slot arrives the same way (spec 0066): the dialog is a second copy, so its
+        // `setUndo` wrote *that* copy's `globalThis`. One message carries the paths to drop and,
+        // once, the record to install.
     const gone = shared(`${NAME}.deleted`);
     if (gone && gone.n !== this.seenDeleted) {
       this.seenDeleted = gone.n;
@@ -7690,13 +7507,12 @@ export default class FileTree extends View {
       this.seenAdd = add.n;
       if (add.root === this.root) this.addFiles(add.into, cx);
     }
-    // A rename finished: re-key the path everywhere it is held, so the tree, the marks and
-    // an open editor all follow it instead of showing a path that no longer exists.
-    //
-    // The undo slot comes with it (spec 0066). The dialog is a second copy of this mod and
-    // `setUndo` writes *that copy's* `globalThis`, which this one cannot read — so a rename
-    // recorded its undo nowhere and `Ctrl+Z` answered "Nothing to undo". The record is made
-    // where the move happens and installed here, in the copy that owns the key.
+        // A rename finished: re-key the path everywhere it is held, so the tree, the marks and an
+        // open editor follow it instead of showing a path that no longer exists.
+        //
+        // The undo slot comes with it (spec 0066): the dialog is a second copy and `setUndo`
+        // writes *that* copy's `globalThis`. The record is made where the move happens and
+        // installed here, in the copy that owns the key.
     const re = shared(`${NAME}.renamed`);
     if (re && re.n !== this.seenRenamed) {
       this.seenRenamed = re.n;
@@ -7754,13 +7570,12 @@ export default class FileTree extends View {
         .child(btn("ft-del", "⌫", "Delete this file (d)", false, () => this.deleteThing([{ rel: this.file, dir: false, link: false }])))))
       .when(!this.file, (el) => el.child(this.viewTabs(t, R)));
 
-    // Tools sit beside the filter box and change with the view.
-    //
-    // The Changes view's three git buttons count what they would act on, not what is
-    // marked: a selection of one modification and one untracked file gives stage 1 and
-    // unstage 0, which is the truth about what each will do. Counted from the `rows` this
-    // render already built — calling `changeTargets()` here would rebuild the whole tree
-    // three times per frame, and `render` must stay cheap.
+        // Tools sit beside the filter box and change with the view.
+        //
+        // The Changes view's three git buttons count what they would act on, not what is marked:
+        // one modification plus one untracked file gives stage 1 and unstage 0, which is the truth
+        // about each. Counted from the `rows` this render already built — `changeTargets()` here
+        // would rebuild the tree three times per frame.
     const selKeys = this.marks.size ? this.marks : new Set(this.cursor ? [this.cursor] : []);
     const selFiles = this.view === "changes" ? rows.filter((r) => r.section && !r.commitFile && selKeys.has(r.key)) : [];
     const stageN = selFiles.filter((r) => r.section === "changed" || r.section === "conflict").length;
@@ -7774,31 +7589,26 @@ export default class FileTree extends View {
       btn("ft-size", "Σ", this.showSize ? "Hide sizes" : "Show sizes", Boolean(this.showSize), () => { this.showSize = !this.showSize; this.savePrefs(); }),
       btn("ft-collapse", "⊟", "Collapse all", false, (cx) => this.collapseAll(cx)),
     ] : this.view === "changes" ? [
-      // `✓` and `−`, not `+` and `−`. The Files view's first button is `+` for "new
-      // file", and this row's first button was `+` for "stage the selection" — same
-      // place, same glyph, opposite meanings, and neither mistake is undone by the key
-      // that made it. Only `+` collided: Files has no `−`, so unstage keeps it.
+      // `✓` and `−`, not `+` and `−`: the Files view's first button is `+` for "new file"
+      // and this row's was `+` for "stage" — same place, same glyph, opposite meanings. Only
+      // `+` collided; Files has no `−`, so unstage keeps it. `↥` was rejected on a screenshot
+      // (at 12px it renders as `↑`, the Files view's "up a folder").
       //
-      // `↥` was tried for unstage and rejected on a screenshot: at 12px it renders as
-      // `↑`, which is the Files view's "up a folder" — the same collision, moved.
-      //
-      // The count is in the tooltip and the button lights up when several rows are
-      // marked. A tooltip alone only reaches someone already hovering the button they
-      // were unsure about; the question this answers is "one file or nine?", and colour
-      // answers it without spending a pixel of the width the file name needs.
+      // The count lives in the tooltip and the button lights up when several rows are marked:
+      // the question is "one file or nine?", and colour answers it without spending a pixel of
+      // the width the file name needs.
       btn("ft-stage", "✓", `Stage ${stageN === 1 ? "the selection" : `${stageN} files`} (s)`, stageN > 1, (cx) => this.gitAct("stage", cx)),
       btn("ft-unstage", "−", `Unstage ${unstageN === 1 ? "the selection" : `${unstageN} files`} (u)`, unstageN > 1, (cx) => this.gitAct("unstage", cx)),
       btn("ft-discard", "↺", `Discard the changes in ${discardN === 1 ? "the selection" : `${discardN} files`} (x)`, discardN > 1, (cx) => this.gitAct("discard", cx)),
       btn("ft-chg-refresh", "⟳", "Re-read the working tree (r)", false, (cx) => this.readChanges(cx)),
-      // The history's scope. Text rather than a glyph: "All" says what it does, and there
-      // is no icon for "every branch" in the shipped set.
-      //
-      // There is no separate "Rmt" button. `--remotes` only adds commits reachable solely
-      // from a remote-tracking ref (someone pushed, you have not pulled), and it is
-      // additive — `git log` lists each commit once however many refs reach it. So it is
-      // always passed with `All`: a synced repository gets the same rows, an unsynced one
-      // gets the commits the narrower list hid. A button that is a no-op on every synced
-      // repository reads as broken, which is how it read.
+            // The history's scope, as text: "All" says what it does, and there is no icon for
+            // "every branch".
+            //
+            // There is no separate "Rmt" button. `--remotes` only adds commits reachable solely from
+            // a remote-tracking ref, and it is additive — `git log` lists each commit once however
+            // many refs reach it. So it always rides with `All`: a synced repository gets the same
+            // rows, an unsynced one the commits the narrower list hid. A button that is a no-op on
+            // every synced repository reads as broken.
       scopeBtn("ft-log-all", "All", "All branches, tags and remotes (a)", Boolean(this.logScope.all), (cx) => this.setLogScope({ all: !this.logScope.all }, cx)),
     ] : [
     ];
@@ -7809,14 +7619,13 @@ export default class FileTree extends View {
 
     const root = v_flex().id(NAME).size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
-      // A click anywhere in the panel that no row claims (the summary, the gaps) still
-      // puts the keyboard here, so `d` / `n` work without pressing a row first.
-      //
-      // **Except in the text** (spec 0068). A press on the text is the press that starts a
-      // selection drag, and the editor has already taken the keyboard for it; taking it back
-      // here blurs the editor, which ends its drag and is why nothing could be selected or
-      // copied. The test is a region rather than `this.editing` because this handler runs
-      // before the editor's own `focus` event can set that flag.
+            // A click no row claims (the summary, the gaps) still puts the keyboard here, so `d` /
+            // `n` work without pressing a row first.
+            //
+            // **Except in the text** (spec 0068): a press there starts a selection drag and the
+            // editor has already taken the keyboard for it; taking it back blurs the editor and ends
+            // the drag, which is why nothing could be selected or copied. The test is a region, not
+            // `this.editing`, because this handler runs before the editor's `focus` event sets it.
       .on_mouse_down("left", (e, cx) => {
         if (this.textRegion(e.local_position)) return;
         this.handle.focus();
@@ -7859,12 +7668,11 @@ export default class FileTree extends View {
     if (!this.file) return root.child(tree());
 
     const strip = this.tabStrip(t, R);
-    // The strip is the file half's own first row, not the panel's (spec 0034). It names the
-    // file, so it has to be next to it: on `root` it sat above the tree, describing something
-    // two rows below it, and in the wide layout it spanned the panel while the file it named
-    // was in one column.
-    // Built once: `noticeBar` builds elements, and calling it twice would hand the layout two
-    // copies of the same bar.
+        // The strip is the file half's own first row, not the panel's (spec 0034): it names the
+        // file, so it has to be next to it. On `root` it sat above the tree describing something
+        // two rows below, and in the wide layout it spanned the panel while the file was in one
+        // column. Built once — `noticeBar` builds elements, and twice would hand the layout two
+        // copies.
     const notice = this.noticeBar(t, R);
     // The change line is built once for the same reason `notice` is (spec 0047).
     const changes = this.changeLine(t, R);
@@ -7874,13 +7682,11 @@ export default class FileTree extends View {
     // The Markdown commands, above the text (spec 0054). Built once for the same reason as
     // `notice` and `changes`.
     const mdBar = this.mdBar(t, R);
-    // The text and its ruler share a row. The ruler has to be a sibling of the editor, not a
-    // child of the file half: `max_h("100%")` inside a column that also holds the strip, the
-    // find bar and the change line would resolve against the wrong height.
-    // The text and its ruler share a row. The ruler is a fixed-height column (see `RULER_H`)
-    // rather than a stretched box: every attempt to make it fill the text area — `h_full`,
-    // `absolute().inset_0()`, `flex_grow` cells — either collapsed to nothing or drew a single
-    // bar, so it is laid out beside the text at a height it owns.
+      // The text and its ruler share a row. The ruler is a sibling of the editor, not a child of
+      // the file half: `max_h("100%")` inside a column that also holds the strip, the find bar and
+      // the change line would resolve against the wrong height. It is a fixed-height column (see
+      // `RULER_H`), because every attempt to make it fill the text area — `h_full`,
+      // `absolute().inset_0()`, `flex_grow` cells — collapsed or drew a single bar.
     const textRow = h_flex().flex_1().min_h(0).min_w(0)
       // `text_size` as well as the state's `font_size`: the state decides the text, the
       // element decides the box it is laid out in, and `file-editor` sets both (spec 0041).
@@ -7891,20 +7697,16 @@ export default class FileTree extends View {
       // about than a visible one (spec 0041).
       : this.md !== null ? div().id("ft-md").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).child(TextView.markdown("ft-md-text", this.md).raw_html(false).selectable(true)
         // The rendered view reports its own selection, and this is the only way to hear it
-        // (spec 0068). `null` arrives when it is cleared and when it is whitespace alone —
-        // the host's rule, and the right one: copying three spaces is never what was meant.
-        //
-        // Kept on the panel rather than in the document because a selection is about what
-        // is on screen; a document restored from `globalThis.__filetreeDocs` must not carry
-        // a selection from a mount that no longer exists.
+        // (spec 0068). `null` arrives both when it is cleared and when it is whitespace alone
+        // — the host's rule, and the right one. Kept on the panel, not the document: a
+        // selection is about what is on screen, and a restored document must not carry one
+        // from a mount that no longer exists.
         .on_selection_change((sel, cx) => {
-          // A **non-empty** selection is recorded and kept (spec 0068). A `null` is ignored:
-          // the popup takes the keyboard, and a `TextView` that loses it reports `null`
-          // *before* the press handler runs — so clearing on `null` made `Copy` dim on a
-          // selection the person could still see highlighted, and pressing it copied
-          // nothing. The stale-selection risk is handled where it actually matters: the
-          // record is cleared when the document changes, and `Select all`/a new drag
-          // overwrite it.
+          // A **non-empty** selection is recorded; a `null` is ignored (spec 0068). The popup
+          // takes the keyboard and a `TextView` that loses it reports `null` *before* the
+          // press handler runs, so clearing on `null` made `Copy` dim on a selection still
+          // visible on screen. The stale risk is handled where it matters: the record is
+          // cleared when the document changes, and `Select all` or a new drag overwrites it.
           if (!sel) return;
           this.mdSel = { text: sel.text, range: sel.range ?? null };
           cx.notify();
@@ -7925,16 +7727,13 @@ export default class FileTree extends View {
       // gives way when the panel is short.
       .when(Boolean(changes), (el) => el.child(changes));
 
-    // Wide enough for two columns, so the tree goes left. Narrow — the shipped 320px panel —
-    // and two columns would be 160px each, showing neither a file name nor a line of code,
-    // so they stack instead.
-    //
-    // The threshold is in **layout** px, not window px. `this.width` is what the layout
-    // reports, and that is scaled by the zoom: on a 144 DPI screen at zoom 1.54 a 560px
-    // panel is 363 logical px, and two columns there are 181px each — the very thing the
-    // number exists to prevent. The diff's split compares window px to the same constant
-    // and has the same latent error; it is left alone here rather than quietly changing
-    // its behaviour in a spec about the tree.
+        // Wide enough for two columns, so the tree goes left. Narrow — the shipped 320px panel —
+        // and two columns would be 160px each, showing neither a name nor a line of code.
+        //
+        // The threshold is in **layout** px: `this.width` is scaled by the zoom, so on a 144 DPI
+        // screen at zoom 1.54 a 560px panel is 363 logical px and its columns 181px each — the
+        // very thing the number exists to prevent. The diff's split compares window px to the same
+        // constant and has the same latent error; it is left alone rather than quietly changed.
     const wide = this.width / (settings().zoom ?? 1) >= SPLIT_MIN;
     const bar = h_flex().id("ft-split").h(SPLIT_BAR).flex_none().w_full().items_center().justify_center()
       .bg(t.chrome).border_y(1).border_color(t.border).cursor_row_resize()
@@ -7990,11 +7789,10 @@ export default class FileTree extends View {
       : chg ? (rows.length ? null : q ? "No matches" : this.chg.error ?? (this.loading ? "Reading the working tree…" : "Clean · nothing to commit"))
       : this.searching && !rows.length ? "Searching…" : this.hits ? (rows.length ? null : "No matches") : this.loading && !rows.length ? "Loading files…" : !rows.length ? "Empty folder" : null);
     return v_flex().flex_1().min_h(0).w_full()
-      // With a file open the header describes the file, so the view switch has to live here
-      // or it is unreachable: `Esc` no longer closes the file (spec 0031), so there is no
-      // "back to the tree" that would bring the header's tabs with it. It is drawn only
-      // when a file is open, because otherwise the header already shows it and two copies
-      // of the same control in one panel is how they drift apart.
+            // With a file open the header describes the file, so the view switch has to live here or
+            // it is unreachable: `Esc` no longer closes the file (spec 0031). Drawn only when a file
+            // is open, because otherwise the header already shows it and two copies of one control
+            // is how they drift apart.
       .when(Boolean(this.file), (el) => el.child(h_flex().flex_none().px(6).pt(5).pb(1).child(this.viewTabs(t, R))))
       // The branch row is the Changes view's context: which branch, how far from its
       // upstream, and what the working tree totals. The tree already colours its rows
@@ -8021,13 +7819,10 @@ export default class FileTree extends View {
         .child(div().flex_none().text_color(t.dim).child("Esc"))))
       .when(Boolean(this.chg.commit?.meta), (el) => el.child(this.commitMeta(t) ?? div().h(0).flex_none()))
       .child(div().flex_1().min_h(0).relative().px(4)
-        // The room under the last row (spec 0064). `v_virtual_list` is `size_full`, so the
-        // empty space belongs to the list and a right-click there bubbles to this wrapper.
-        // `rowAt` says whether it really was empty: a press on a row is left to the row's own
-        // secondary-click handler, which knows which entry it was.
-        //
-        // Not in the Changes view, where the rows are git statuses and the empty room means
-        // nothing.
+                // The room under the last row (spec 0064). `v_virtual_list` is `size_full`, so the
+                // empty space belongs to the list and a right-click there bubbles to this wrapper;
+                // `rowAt` says whether it really was empty, leaving a press on a row to the row's own
+                // handler. Not in the Changes view, where the empty room means nothing.
         .when(!chg, (el) => el.on_mouse_down("right", (e, cx) => {
           const at = rowAt(e.local_position?.y ?? 0, this.scroll.offset().y, settings().zoom ?? 1, this.rows().length);
           if (at !== null) return;
@@ -8035,14 +7830,10 @@ export default class FileTree extends View {
           this.openMenu(null, true, false);
           cx.notify();
         }))
-        // on_item_click reports only (key, cx), and on_mouse_down is not wired on a
-        // virtual list, so the modifiers are taken on the wrapper: a press always
-        // precedes the click on the same row.
-        //
-        // The click *consumes* them. Without the reset, `pressMods` kept the last press's
-        // modifiers forever, so one Ctrl+click turned every later plain click into a
-        // Ctrl+click — the selection accumulated when the gesture said replace. This is
-        // the only reader, so the reset belongs here.
+                // `on_item_click` reports only (key, cx) and `on_mouse_down` is not wired on a virtual
+                // list, so the modifiers are taken on the wrapper — a press always precedes the click.
+                // The click *consumes* them: without the reset, one Ctrl+click turned every later
+                // plain click into one, so the selection accumulated when the gesture said replace.
         .on_mouse_down("left", (e, cx) => { this.pressMods = e.modifiers ?? {}; this.pressRow(e, this.rows()); })
         // The other half of the row drag (spec 0061). On the wrapper and not on a row, because
         // `v_virtual_list`'s renderer refuses handlers — the row under the pointer is
@@ -8068,11 +7859,11 @@ export default class FileTree extends View {
             const r = this.rows().find((x) => keyOf(x) === key);
             if (!r || r.header) return;
             this.cursor = key;
-            // Two views, two menus. The Files menu is about the filesystem; in Changes a
-            // commit row's `rel` is a sha, and "New file here" on it would be nonsense.
-            //
-            // Opens on the same frame as the click (spec 0067). It used to wait for the
-            // launcher probes, so the first right-click after every reload sat on a process.
+                        // Two views, two menus: in Changes a commit row's `rel` is a sha, and "New file
+                        // here" on it would be nonsense.
+                        //
+                        // Opens on the same frame as the click (spec 0067). It used to wait for the
+                        // launcher probes, so the first right-click after a reload sat on a process.
             if (this.view === "changes") this.openGitMenu(r);
             else this.openMenu(r.rel, r.e.dir, r.e.link);
             cx.notify();
@@ -8089,15 +7880,14 @@ export default class FileTree extends View {
       .when(Boolean(this.footerBar), (el) => el.child(this.footerBar));
   }
 
-  // The tree half's height, in layout px (spec 0031). 0 means "nobody has dragged it", so
-  // it is the automatic share; once dragged it is fixed, which is what stops the halves
-  // moving under the pointer. Both limits are enforced here rather than at the drag site, so
-  // a panel resized smaller than the dragged height still leaves the file its half.
-  //
-  // `used` is the chrome above the split — the panel header and the tab strip. It is passed
-  // in rather than measured: `on_size_change` on the split's own box never fired (checked
-  // with a probe: `bodyH` stayed 0 for thirty ticks while the split was plainly on screen),
-  // so the height has to come from what the render already knows.
+    // The tree half's height, in layout px (spec 0031). 0 is "nobody has dragged it" — the
+    // automatic share; once dragged it is fixed, which stops the halves moving under the
+    // pointer. Both limits are enforced here rather than at the drag site, so a panel resized
+    // smaller than the dragged height still leaves the file its half.
+    //
+    // `used` is the chrome above the split, passed in rather than measured: `on_size_change` on
+    // the split's own box never fired (probed: `bodyH` stayed 0 for thirty ticks), so the height
+    // comes from what `render` already knows.
   treePx(used = 0) {
     const room = Math.max(2 * HALF_MIN, Math.round((this.height || 700) - used));
     this.bodyH = room;
@@ -8190,15 +7980,14 @@ export default class FileTree extends View {
     });
   }
 
-  // Dragging a tab to a new slot (spec 0048). There is no `transform` on an element, so the
-  // tab cannot follow the pointer; what moves is the **order**, redrawn as the pointer crosses
-  // a neighbour's midpoint. The order on screen is therefore the real one at every moment,
-  // and releasing has nothing left to do.
-  //
-  // The pointer's place in the strip is derived, never measured: the press gives the tab's
-  // slot and how far into it the pointer went, and the movement from there is the drag. That
-  // makes the strip's own scroll offset cancel out — a drag in a scrolled strip behaves the
-  // same as one at the start.
+    // Dragging a tab to a new slot (spec 0048). There is no `transform` on an element, so the
+    // tab cannot follow the pointer; what moves is the **order**, redrawn as the pointer crosses
+    // a neighbour's midpoint — so the screen is always the real order and releasing has nothing
+    // left to do.
+    //
+    // The pointer's place in the strip is derived, never measured: the press gives the tab's
+    // slot and how far into it the pointer went. That cancels the strip's own scroll offset, so
+    // a drag in a scrolled strip behaves like one at the start.
   moveTabDrag(e, cx) {
     const d = this.tabDrag;
     if (!d) return;
@@ -8236,10 +8025,9 @@ export default class FileTree extends View {
     this.tabDrag = null; cx.notify();
   }
 
-  // The diff, with a height the person can drag. `this.diffH` is 0 until they do, and
-  // that means "automatic": the panel keeps its old `flex_1`, sharing what the list leaves.
-  // Once dragged it is a fixed height, so the list stops growing under the pointer. A
-  // double-click on the header clears it back to automatic.
+    // The diff, with a height the person can drag. `this.diffH` 0 means "automatic": the panel
+    // keeps its `flex_1` and shares what the list leaves. Once dragged it is fixed, so the list
+    // stops growing under the pointer; a double-click on the header clears it.
   // How tall the diff may be: the panel less the chrome and three list rows, so dragging
   // it tall in a small window leaves a few rows rather than none.
   clampDiffH(h) {
@@ -8313,11 +8101,10 @@ export default class FileTree extends View {
     if (!d) return;
     if (e.pressed_button === undefined) { this.paneDrag = null; cx.notify(); return; }
     const z = settings().zoom ?? 1;
-    // Driven by the pointer's travel since the press, not by its position within the bar.
-    // The press is reported relative to the bar and the move relative to the panel root, so
-    // mixing the two origins made the thumb jump or not move at all. A delta is the same in
-    // both frames. `travel` is in bar px and `max` in content px, so the ratio maps one to
-    // the other: dragging the thumb across its travel covers the whole overflow.
+        // Driven by the pointer's travel since the press, not its position within the bar: the
+        // press is relative to the bar and the move to the panel root, so mixing origins made the
+        // thumb jump or not move at all. A delta is the same in both frames. `travel` is bar px and
+        // `max` content px, so the ratio maps one to the other.
     const dx = (e.position.x - d.fromX) / z;
     const next = Math.max(0, Math.min(d.max, Math.round(d.fromOffset + (dx / d.travel) * d.max)));
     if (next !== this.paneX[d.side]) {

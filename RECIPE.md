@@ -1052,6 +1052,44 @@ its own `config.json`. No network.
   and the guard did nothing. `focusFindSoon` repeats the two-step from `focusEditorSoon`:
   `handle.focus()` now, the input's `focus()` a frame later, retried until the event arrives.
   `Ctrl+F` still asks the input directly first, so its first keystroke is not delayed.
+- **`fs/promises.readdir` works on a project root; `mkdir` does not.** Measured in 0070 with a
+  probe that wrote its answer to `shared.json`: `readdir` on `C:\Users\ltj\Desktop\exam`
+  answered 12 entries in 1 ms, while `mkdir` in the same folder failed with "outside every
+  granted write root; add its directory to capabilities.fs.write in the manifest". So read is
+  granted and write is not, and the native walk behind search needs no manifest change.
+- **A native fast path inside `try { } catch { }` can be dead and look fine.** `listDir`'s
+  `readdir` branch has always been wrapped that way, with the catch falling through to
+  PowerShell — so if the host had refused it, every folder would have quietly cost 425 ms and
+  nothing would have said so. The probe is what answered it; the code could not.
+- **"Faster" has a ceiling, and it is not the JS.** Measured in 0070: `rows()` over 60,300 rows
+  is 4.3 ms, the diff and the graph are the same order, and `collator` sorting 2,000 names is
+  2.2 ms. The time is in **process starts** — 27–35 ms per `git`, 270 ms of a PowerShell's
+  425 ms. So the wins are "fewer processes" (one status for two views, one size pass for N
+  folders) and "no process at all" (search), not "rewrite the loops". A request to make the
+  panel 100× faster can only be answered honestly by measuring first; here it was true of
+  exactly one path.
+- **`-uall --ignored=matching` is the pair that merges the two status reads.** `-unormal
+  --ignored=traditional` (the tree) and `-uall` (the Changes list) were two calls asking git
+  the same question. The merged form answers both, and the modes only differ at `-uall` — the
+  case spec 0055 named when it closed the `--ignored=matching` argument. At `-uall`,
+  `traditional` lists every file inside `node_modules` (measured 4,301 lines, and **no**
+  directory entry, which breaks `isIgnored`'s walk-up); `matching` answers one directory line.
+- **Comments in this file are not deletable padding.** Compacting the 118 longest blocks
+  removed 236 lines and no facts. Of the 203 two-line blocks checked as "restates the code",
+  every one named a measurement, a rejected alternative or a host trap. A future request to
+  "halve the file" is a request to remove features, not prose — measured in 0070 at −2.6%.
+- **Two methods with one name: the class keeps the last, silently.** `search(query, cx)` (the
+  filter box) and `search(cx, keep)` (find-in-file) both existed; the second replaced the first,
+  so every keystroke in the filter box ran the *file* search with a string where `cx` belongs
+  and threw — swallowed by the host, so the list simply never moved. `node --check` is happy
+  with both. Found only by probing a real panel in 0071, and it had been there since the first
+  version with both a filter box and a find bar. A duplicate-method scan is worth running before
+  assuming a control works.
+- **`SendInput`-injected characters do not fire the host's `Input` `change` event.**
+  `type2.ps1` (SendInput) put `spec` in the filter box while `change` never fired; the same text
+  through `PostMessage(hwnd, WM_CHAR, …)` (`typechar.ps1`) did. A real keyboard is the WM_CHAR
+  path, so this is a testing artefact — but it means "the box shows the text" is not evidence
+  that the handler ran. Probe `shared.json` when the distinction matters.
 
 ## Done when
 

@@ -353,8 +353,10 @@ const applied = ({ text, edit: e }) => {
       find: { query: opts.query ?? "", to: "", cs: false, word: false, regex: false,
         matches: [], at: -1, error: null, count: 0 },
       opened: 0, notified: 0,
-      search(cx, keep = true) { FileTree.prototype.search.call(this, cx, keep); },
-      openFind(cx, replace = false) { this.findOpen = true; this.opened++; this.search(cx, false); },
+      // `searchFile`, not `search` (spec 0071): the find bar's method was renamed because the
+      // tree's filter box had the same name and lost the definition to it.
+      searchFile(cx, keep = true) { FileTree.prototype.searchFile.call(this, cx, keep); },
+      openFind(cx, replace = false) { this.findOpen = true; this.opened++; this.searchFile(cx, false); },
       step(dir, cx) { FileTree.prototype.step.call(this, dir, cx); },
       selectMatch(cx, notify = true) { FileTree.prototype.selectMatch.call(this, cx, notify); },
       ensureFindInputs() {},
@@ -393,7 +395,7 @@ const applied = ({ text, edit: e }) => {
     // rebuilding the list would reset `at` to the cursor's match instead of moving off it.
     const t = make("alpha beta alpha", { query: "alpha" });
     t.view.findOpen = true;
-    FileTree.prototype.search.call(t.view, cx, false);
+    FileTree.prototype.searchFile.call(t.view, cx, false);
     const first = t.view.find.at;
     FileTree.prototype.stepFind.call(t.view, 1, cx);
     check("stepFind with the bar open does not re-open it", t.view.opened === 0);
@@ -404,7 +406,7 @@ const applied = ({ text, edit: e }) => {
     // Backwards wraps rather than stopping.
     const t = make("x y x y x", { query: "x" });
     t.view.findOpen = true;
-    FileTree.prototype.search.call(t.view, cx, false);
+    FileTree.prototype.searchFile.call(t.view, cx, false);
     t.view.find.at = 0;
     FileTree.prototype.stepFind.call(t.view, -1, cx);
     check("stepFind going back from the first wraps to the last",

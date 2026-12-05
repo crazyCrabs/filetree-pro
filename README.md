@@ -629,8 +629,12 @@ git chip are what it feeds; no view depends on it.
 Same as upstream, plus nothing new:
 
 - `git` (read-only: `--no-optional-locks`, no index refresh), `sh` / PowerShell
-  for listing, `find` for the search index, `du` for sizes, and
-  `open` / `xdg-open` / `Invoke-Item` to open files.
+  for listing, `du` for sizes, and `open` / `xdg-open` / `Invoke-Item` to open files.
+- The search index is walked with `readdir` in-process (a few ms); the `find` / PowerShell
+  walk is kept as the fallback for a folder the host refuses to read or one on another
+  machine. A folder listing is native for the same reason.
+- One `git status` answers both the Files and the Changes view, and one PowerShell process
+  sizes every visible folder at once.
 - New here: `mkdir` (or `[System.IO.Directory]::CreateDirectory` on Windows) to
   create folders.
 - Reads the project folder it shows, `~/.local/state/herdr-filetree/activity.jsonl`,
