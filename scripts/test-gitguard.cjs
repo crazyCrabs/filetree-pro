@@ -18,7 +18,7 @@ const vm = require("node:vm");
 const source = fs.readFileSync("mods/filetree-pro/main.js", "utf8")
   .replace(/^import .*$/gm, "")
   .replace("export default class FileTree", "class FileTree")
-  + "\nglobalThis.__ggTests = { FileTree, gitWords, busyState, BUSY_WORDS };\n";
+  + "\nglobalThis.__ggTests = { FileTree, gitWords, busyState, BUSY_WORDS, REFUSED };\n";
 
 const sandbox = {
   View: class View {}, console,
@@ -35,7 +35,7 @@ const sandbox = {
   __present: new Set(),
 };
 vm.runInNewContext(source, sandbox, { filename: "main.js" });
-const { FileTree, gitWords, busyState, BUSY_WORDS } = sandbox.__ggTests;
+const { FileTree, gitWords, busyState, BUSY_WORDS, REFUSED } = sandbox.__ggTests;
 
 let pass = 0, fail = 0;
 const check = (name, cond, extra) => {
@@ -110,10 +110,14 @@ const CONFLICT_STDERR = [
 
   console.log("── every refused state names the command that finishes it ──");
   {
-    for (const kind of ["merge", "rebase", "cherry-pick", "revert"]) {
+    for (const kind of ["rebase", "cherry-pick", "revert"]) {
       const words = BUSY_WORDS[kind];
       check(`${kind} names \`git ${kind} --continue\``, words.includes(`git ${kind} --continue`), words);
     }
+    // A merge is finished *by* committing, so it is not in the refusal table at all.
+    check("merge is not a refused state", !REFUSED.has("merge"), [...REFUSED].join(","));
+    check("it has no refusal sentence either", BUSY_WORDS.merge === undefined, String(BUSY_WORDS.merge));
+    check("the other three are refused", ["rebase", "cherry-pick", "revert"].every((k) => REFUSED.has(k)), [...REFUSED].join(","));
   }
 
   // `commit` runs inside a spawn; the same shape the other tests use.
@@ -161,9 +165,9 @@ const CONFLICT_STDERR = [
     check("`git commit` never ran", !calls.some((c) => c.includes("commit")), JSON.stringify(calls));
   }
 
-  console.log("── commit refuses while an operation is in progress ──");
+  console.log("── commit refuses while a rebase / cherry-pick / revert is in progress ──");
   {
-    for (const [marker, kind] of [["MERGE_HEAD", "merge"], ["rebase-merge", "rebase"], ["CHERRY_PICK_HEAD", "cherry-pick"], ["REVERT_HEAD", "revert"]]) {
+    for (const [marker, kind] of [["rebase-merge", "rebase"], ["CHERRY_PICK_HEAD", "cherry-pick"], ["REVERT_HEAD", "revert"]]) {
       // The marker is declared present, so `exists()` answers true for exactly that path.
       sandbox.__present = new Set([`/repo/.git/${marker}`]);
       const { calls, said } = await run((args) => {
@@ -180,6 +184,23 @@ const CONFLICT_STDERR = [
       check(`${kind}: \`git commit\` never ran`, !calls.some((c) => c.includes("commit")), JSON.stringify(calls));
       sandbox.__present = new Set();
     }
+  }
+
+  console.log("── but a merge is finished by committing, so it is allowed (spec 0076) ──");
+  {
+    // `MERGE_HEAD` survives resolving and staging the conflict — that is when a merge is
+    // committed — and `git merge --continue` is `git commit`. Refusing here blocked the
+    // correct way to end a merge.
+    sandbox.__present = new Set(["/repo/.git/MERGE_HEAD"]);
+    const { calls, said } = await run((args) => {
+      if (args.includes("symbolic-ref")) return okHead;
+      if (args.includes("rev-parse")) return { code: 0, stdout: "/repo/.git/MERGE_HEAD\n", stderr: "" };
+      if (args.includes("diff")) return staged;
+      return { code: 0, stdout: "", stderr: "" };
+    });
+    check("the commit runs", calls.some((c) => c.includes("commit")), JSON.stringify(calls));
+    check("nothing is reported", said === null, String(said));
+    sandbox.__present = new Set();
   }
 
   console.log("── commit goes through when nothing is in the way ──");

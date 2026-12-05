@@ -1149,6 +1149,20 @@ its own `config.json`. No network.
   the host still reported `visible: true` and the 10-second timer kept running (measured: the
   refresh counter went 3 → 6 over 26 s). Only `SW_MINIMIZE` (`IsIconic` true) flips it. Test the
   pause with minimisation, not with hiding.
+- **`git diff -- <path>` on an unmerged file is a *combined* diff, not a two-way one.** It prints
+  `@@@ -1,1 -1,1 +1,5 @@@` and gives every line **two** status characters, so a parser that reads
+  `@@` and `line[0]` puts the hunk header through as plain text and leaves a literal `+` inside
+  each `+` row. Diff `:2:<path>` against `:3:<path>` instead — an ordinary two-way diff. Which
+  stages exist depends on the conflict kind (`UU`/`AA` have 2+3, `UD` has 1+2, `DU` has 1+3), so
+  ask `git ls-files --unmerged` rather than deriving it from the `XY` letters.
+- **`:2:<path>` is revision syntax, not a pathspec.** `--literal-pathspecs` makes no difference
+  to it, so `a[1].txt` needs no escaping there — measured both ways. Do not add `LITERAL` to that
+  call "for consistency": it does nothing and implies the wrong reason.
+- **`MERGE_HEAD` exists while the merge is still being resolved.** It survives `git add` on the
+  resolved conflict and is cleared by the commit — so "MERGE_HEAD present" does not mean "a commit
+  would be wrong". `git merge --continue` *is* `git commit` (same two-parent commit, same cleared
+  marker). A rebase, by contrast, has `rebase-merge/` and a `git commit` there swallows the message
+  of the commit being replayed while `rebase --continue` reports success (spec 0076).
 
 ## Done when
 

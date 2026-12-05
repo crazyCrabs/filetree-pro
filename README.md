@@ -379,6 +379,11 @@ both staged and changed (`MM`) appears twice, because the two halves are differe
 the staged row has a **green dot** before its name. Picking a row shows its diff below: a
 hunk header, line numbers, `−` lines red, `+` lines green.
 
+A **conflicted** file shows our side against theirs, not git's combined diff: the two blobs
+are compared directly (`ours :2: ← → theirs :3:` above the hunk), so the line numbers are
+real and the conflict markers do not appear with an extra `+`. When one side deleted the
+file, the base is compared against the side that survived.
+
 The **working tree comes first**, above the history: it is what the tab is opened for, and
 the commit box is right below it.
 

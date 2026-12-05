@@ -1743,6 +1743,43 @@ function gitWords(stderr, stdout, fallback = "git refused") {
   return verdict ?? all[0];
 }
 
+// Which two blobs a conflicted file's diff should compare (spec 0077).
+//
+// `git diff -- <path>` on an unmerged file answers a **combined** diff: a `@@@ -1,1 -1,1 +1,5 @@@`
+// header and lines prefixed `++` / ` +` / `+ `. Our `diffRows` reads `@@` and one status
+// character, so every hunk header fell through as plain text and `++<<<<<<< HEAD` became a `+`
+// row holding a literal `+` — line numbers wrong, markers doubled (measured).
+//
+// The two sides the person is choosing between are stage 2 (ours) and stage 3 (theirs), which
+// git will diff directly as revisions. Which stages exist depends on the conflict kind:
+//
+//   UU / AA   both modified or both added   stages 2 and 3
+//   UD        deleted by them               stages 1 and 2
+//   DU        deleted by us                 stages 1 and 3
+//
+// So this reads the stages rather than guessing from the `XY` letters: `ls-files --unmerged`
+// is the answer, and it also covers `DD` (both deleted, no stages at all).
+//
+// Answers `null` when there is nothing to show — a both-deleted file has no side to compare.
+function conflictPair(stages) {
+  const has = (n) => stages.includes(n);
+  if (has(2) && has(3)) return [":2:", ":3:"];
+  if (has(1) && has(2)) return [":1:", ":2:"];
+  if (has(1) && has(3)) return [":1:", ":3:"];
+  return null;
+}
+
+// The stages `git ls-files --unmerged` reports for one path, as numbers.
+// Lines look like `100644 <sha> 2\t<path>`.
+function stagesOf(stdout, rel) {
+  const out = [];
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    const m = /^\d+ [0-9a-f]+ ([123])\t(.*)$/.exec(line);
+    if (m && m[2] === rel) out.push(Number(m[1]));
+  }
+  return out;
+}
+
 // Which operation is in progress, from the marker paths that **exist** (spec 0075).
 //
 // The caller resolves `exists()` first: it is async, and a Promise handed to a suffix test is
@@ -1752,6 +1789,14 @@ function gitWords(stderr, stdout, fallback = "git refused") {
 // Ordered by what git itself would call the state: a rebase stopped on a conflict has no
 // MERGE_HEAD, but a rebase replaying a cherry-pick has both, and the rebase is the outer
 // operation whose `--continue` the person has to run.
+//
+// **`merge` is named but not refused** (spec 0076). `MERGE_HEAD` survives resolving and staging
+// the conflict — that is exactly when a merge is committed — and `git merge --continue` *is*
+// `git commit` (it makes the same two-parent commit and clears the marker; measured). So the
+// panel committing there is the correct ending, not a shortcut. The other three are refused:
+// a `git commit` during a rebase swallows the message of the commit being replayed and
+// `git rebase --continue` then reports success over it (measured), and a cherry-pick or revert
+// commits but replaces the message git prepared for it.
 function busyState(present) {
   const has = (suffix) => present.some((p) => String(p).replace(/\\/g, "/").endsWith(suffix));
   if (has("/rebase-merge") || has("/rebase-apply")) return "rebase";
@@ -1761,10 +1806,16 @@ function busyState(present) {
   return null;
 }
 
+// The states a commit has to stop for. A merge is the one that is *finished* by committing, so
+// it is not here even though `busyState` can name it (the branch row says "merging").
+const REFUSED = new Set(["rebase", "cherry-pick", "revert"]);
+
 // The sentence for a refused commit: what is happening, and the command that finishes it.
 // The command is the point — "cannot commit" without a next step is a dead end.
+//
+// No `merge` entry: a merge is finished *by* committing (`git merge --continue` is
+// `git commit`), so there is nothing to refuse and no command to send anyone to.
 const BUSY_WORDS = {
-  merge: "A merge is in progress · run `git merge --continue`",
   rebase: "A rebase is in progress · run `git rebase --continue`",
   "cherry-pick": "A cherry-pick is in progress · run `git cherry-pick --continue`",
   revert: "A revert is in progress · run `git revert --continue`",
@@ -3501,11 +3552,39 @@ export default class FileTree extends View {
     cx.spawn(async (cx) => {
       try {
         let lines;
+        // The note that goes under the diff. Set by the conflict branch, which has to say which
+        // two stages are on screen; every other branch leaves it `null`.
+        let note = null;
         if (row.xy === "??") {
           const text = await readTextFile(join(ctx.root, rel), { on: ctx.on }).catch(() => null);
           if (text === null) lines = ["Cannot read this file (binary, too large, or unreadable)"];
           else if (text.includes("\0")) lines = ["Binary file · no text diff"];
           else lines = [`@@ -0,0 +1,${text.split("\n").length} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1200).map((l) => `+${l}`)];
+        } else if (row.section === "conflict") {
+          // A conflicted file has no meaningful `git diff -- <path>`: on an unmerged path git
+          // answers a **combined** diff (`@@@ -1,1 -1,1 +1,5 @@@`, lines prefixed `++`), and
+          // `diffRows` reads `@@` and one status character — so every hunk header fell through
+          // as plain text and `++<<<<<<< HEAD` became a `+` row with a literal `+` in it
+          // (measured). The two sides worth comparing are stage 2 (ours) and stage 3 (theirs),
+          // or the base against whichever side survived when one was deleted (spec 0077).
+          //
+          // `:2:` / `:3:` are revision syntax, not pathspecs, so `[1]` in a file name needs no
+          // `LITERAL` — measured on `a[1].txt`, same answer with and without the flag.
+          const merged = await exec("git", [...READ, "ls-files", "--unmerged", "--", rel], { cwd: ctx.root, on: ctx.on });
+          const pair = merged.code === 0 ? conflictPair(stagesOf(merged.stdout, rel)) : null;
+          if (!pair) {
+            lines = ["Both sides deleted this file · nothing left to compare"];
+          } else {
+            const r = await exec("git", [...READ, "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+              `${pair[0]}${rel}`, `${pair[1]}${rel}`], { cwd: ctx.root, on: ctx.on });
+            if (r.code !== 0) throw new Error(gitWords(r.stderr, r.stdout, "Cannot read this conflict"));
+            const all = r.stdout.replace(/\n$/, "").split("\n");
+            const at = all.findIndex((l) => l.startsWith("@@"));
+            // The header names the two blobs, not the file, so it is dropped: what a person
+            // wants is "ours on the left, theirs on the right", and the note says which is which.
+            lines = at < 0 ? ["Both sides are identical"] : all.slice(at);
+            if (at >= 0) note = `ours ${pair[0]} ← → theirs ${pair[1]}`;
+          }
         } else {
           const args = [...READ, LITERAL, "diff", ...(staged ? ["--cached"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", rel];
           const r = await exec("git", args, { cwd: ctx.root, on: ctx.on });
@@ -3516,7 +3595,8 @@ export default class FileTree extends View {
         }
         if (!this.current(ctx) || this.chg.diffOf !== row.key) return;
         const cut = lines.slice(0, 1500).map((l) => (l.length > 4000 ? l.slice(0, 4000) + "… (line truncated)" : l));
-        this.chg = { ...this.chg, diff: diffRows(cut), diffNote: lines.length > 1500 ? `First 1,500 of ${lines.length} diff lines` : null };
+        this.chg = { ...this.chg, diff: diffRows(cut),
+          diffNote: lines.length > 1500 ? `First 1,500 of ${lines.length} diff lines` : note };
         // Pair the sides here, off the frame, so the first paint of a wide diff finds them
         // ready. `diffSides()` runs an LCS per changed pair; doing it in `render` stalled the
         // frame badly enough that the view was interrupted.
@@ -3623,11 +3703,16 @@ export default class FileTree extends View {
   // Commits what is staged, or everything when nothing is: the stock panel's rule, and
   // the one people expect from a one-line box.
   //
-  // **Refuses while git is mid-operation** (spec 0075). A `git commit` during a merge makes a
-  // merge commit but replaces the message git prepared (`Merge branch 'feat'`); during a rebase
-  // it swallows the message of the commit being replayed and `git rebase --continue` then says
-  // "Successfully rebased" over it. Both measured. The panel cannot know which message the
-  // person meant, so it hands the decision back instead of guessing.
+  // **Refuses while git is mid-rebase, -cherry-pick or -revert** (spec 0075, narrowed by 0076).
+  // A `git commit` during a rebase swallows the message of the commit being replayed, and
+  // `git rebase --continue` then says "Successfully rebased" over it; during a cherry-pick or
+  // revert it commits but replaces the message git prepared. All three measured. The panel
+  // cannot know which message the person meant, so it hands the decision back.
+  //
+  // A **merge is not refused**: `MERGE_HEAD` survives resolving and staging the conflict, which
+  // is precisely when a merge gets committed, and `git merge --continue` *is* `git commit` —
+  // same two-parent commit, same cleared marker (measured). Refusing there would block the
+  // correct way to finish a merge.
   //
   // Detached HEAD is refused for a different reason: nothing would point at the new commit, and
   // this panel has no way to make a branch, so the work would look committed and then be
@@ -3654,7 +3739,7 @@ export default class FileTree extends View {
         const present = [];
         for (const p of markers) { if (await exists(p).catch(() => false)) present.push(p); }
         const busy = busyState(present);
-        if (busy) throw new Error(BUSY_WORDS[busy]);
+        if (busy && REFUSED.has(busy)) throw new Error(BUSY_WORDS[busy]);
         if (head.code !== 0) throw new Error("Detached HEAD · nothing would point at this commit · check out a branch first");
         const staged = await g(["diff", "--cached", "--name-only"]);
         const anyStaged = staged.code === 0 && staged.stdout.trim().length > 0;
