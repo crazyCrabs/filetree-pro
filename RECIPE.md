@@ -1252,3 +1252,16 @@ its own `config.json`. No network.
   1600×1000 window (client 1585×992), so PNG → screen is
   `png * 1585/2378 + 67, png * 992/1489 + 40` — not a fixed offset. Every earlier note that
   said "PNG + (101, 60)" assumed a 2400×1500 window.
+- **A pre-check on the write path ripples through every scripted test.** Adding the staleness
+  check (spec 0080) broke three suites at once: their fake `exec` answered *every* `rev-parse`
+  with the same payload, and the new question is `rev-parse --verify -q HEAD`. Answer it by
+  its arguments (`args.includes("--verify")`), not by the command name.
+- **`--verify` refuses any non-revision argument.** `git rev-parse --verify -q HEAD
+  --symbolic-full-name HEAD` exits 1 even with a valid HEAD, so the sha and the branch name
+  are two calls — measured.
+- **`this.git` can be absent in a test's `view`.** Reading `this.git.head` unguarded throws
+  there while production always has one; `this.git?.head` costs nothing and keeps the helper
+  testable on its own.
+- **Commit before a verification that resets.** `git reset --hard` while checking a
+  branch-switch case wiped the uncommitted `main.js` for spec 0080 — the edits had to be
+  rewritten from scratch. Any verification step that can move HEAD gets a commit first.

@@ -417,6 +417,17 @@ which message you meant, so it hands the decision back rather than guessing.
 when the list was empty, which is exactly when nothing had failed yet. It stays until the
 next write: a refresh does not wipe it, so a failure is still there when you look back.
 
+**The list is a snapshot, and a write checks it is still current.** The panel re-reads every
+10 seconds. In between, a `git checkout`, `reset` or rebase in a terminal makes the rows
+describe a repository that no longer exists — a stage then acts on a same-named file in
+another history, and a commit lands on a branch nobody was looking at. So before a write the
+panel asks git for HEAD's sha and compares: stage, unstage and discard care about the
+history; commit and push also check the branch, because two branches can point at one commit
+and a commit there goes to the branch you were not looking at. A mismatch is refused with
+`HEAD moved · the list was read at a1b2c3d · refresh to see the new one` — it does not
+refresh and retry, because a check that silently catches up is no check at all. `r` is the
+way forward, and it is your decision.
+
 **Fetch, Pull, Push** are the branch row's own numbers, made clickable: `↑2` pushes, `↓1`
 pulls, `⟳` fetches. The digits were already there, so the buttons cost no width. Fetch is a
 separate glyph because `↓` disappears when there is nothing to pull — and finding out whether

@@ -128,6 +128,10 @@ const CONFLICT_STDERR = [
       cursor: "", marks: new Set(), chg: { msg: "a message", busy: null, error: null },
       rows: () => [], notify() {}, readChanges() {}, current: () => true, refresh() {},
       entries: new Map(), commitInput: { set_value() {} },
+      // The list was read at this sha, and the scripted `rev-parse --verify` answers the same
+      // one — so the staleness check (spec 0080) passes and these tests stay about 0075/0076.
+      git: { top: "/repo", prefix: "", head: "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0",
+        branch: { head: "main", upstream: "", ahead: 0, behind: 0 } },
     });
     return v;
   };
@@ -147,6 +151,11 @@ const CONFLICT_STDERR = [
   async function settle() { for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r)); }
 
   const okHead = { code: 0, stdout: "refs/heads/main\n", stderr: "" };
+  // The staleness check (spec 0080) asks `rev-parse --verify -q HEAD` before the write. The
+  // scripted execs below answer every `rev-parse` with the marker list, so this question has to
+  // be recognised by its own arguments or the check would read a path as a sha.
+  const okSha = { code: 0, stdout: "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0\n", stderr: "" };
+  const isSha = (args) => args.includes("--verify");
   const noMarkers = { code: 0, stdout: "/repo/.git/MERGE_HEAD\n/repo/.git/rebase-merge\n/repo/.git/rebase-apply\n/repo/.git/CHERRY_PICK_HEAD\n/repo/.git/REVERT_HEAD\n", stderr: "" };
   const staged = { code: 0, stdout: "a.txt\n", stderr: "" };
 
@@ -156,6 +165,7 @@ const CONFLICT_STDERR = [
     // error: the commit has to stop before `git commit` runs at all.
     const { calls, said } = await run((args) => {
       if (args.includes("symbolic-ref")) return { code: 1, stdout: "", stderr: "" };
+      if (isSha(args)) return okSha;
       if (args.includes("rev-parse")) return noMarkers;
       if (args.includes("diff")) return staged;
       return { code: 0, stdout: "", stderr: "" };
@@ -194,6 +204,7 @@ const CONFLICT_STDERR = [
     sandbox.__present = new Set(["/repo/.git/MERGE_HEAD"]);
     const { calls, said } = await run((args) => {
       if (args.includes("symbolic-ref")) return okHead;
+      if (isSha(args)) return okSha;
       if (args.includes("rev-parse")) return { code: 0, stdout: "/repo/.git/MERGE_HEAD\n", stderr: "" };
       if (args.includes("diff")) return staged;
       return { code: 0, stdout: "", stderr: "" };
@@ -207,6 +218,7 @@ const CONFLICT_STDERR = [
   {
     const { calls, said } = await run((args) => {
       if (args.includes("symbolic-ref")) return okHead;
+      if (isSha(args)) return okSha;
       if (args.includes("rev-parse")) return noMarkers;
       if (args.includes("diff")) return staged;
       return { code: 0, stdout: "", stderr: "" };
@@ -223,6 +235,7 @@ const CONFLICT_STDERR = [
   {
     const { said } = await run((args) => {
       if (args.includes("symbolic-ref")) return okHead;
+      if (isSha(args)) return okSha;
       if (args.includes("rev-parse")) return noMarkers;
       if (args.includes("diff")) return staged;
       if (args.includes("commit")) return { code: 128, stdout: "U\ta.txt\n", stderr: CONFLICT_STDERR };
@@ -238,6 +251,9 @@ const CONFLICT_STDERR = [
     const calls = [];
     sandbox.exec = (cmd, args) => {
       calls.push([cmd, ...args]);
+      // The staleness check (spec 0080) asks for HEAD's sha first; this test is about the
+      // stage's own failure, so the answer has to match what the list was read at.
+      if (args.includes("--verify")) return Promise.resolve({ code: 0, stdout: "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0\n", stderr: "" });
       if (args.includes("add")) return Promise.resolve({ code: 128, stdout: "", stderr: "fatal: pathspec 'a.txt' did not match any files\n" });
       return Promise.resolve({ code: 0, stdout: "", stderr: "" });
     };

@@ -287,11 +287,16 @@ async function lockTests() {
     sandbox.setShared = (k, v) => { store.set(k, v); return null; };
     const root = path.join(os.tmpdir(), "ftnet-lock");
     const first = view(root), second = view(root);
-    first.git = second.git = { top: root, prefix: "", branch: { head: "main", upstream: "origin/main", ahead: 0, behind: 0 } };
+    // `head` and the sha answer below have to agree, or the staleness check (spec 0080)
+    // refuses both panels before the lock is reached — and the lock is what this tests.
+    const LOCK_SHA = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0";
+    first.git = second.git = { top: root, prefix: "", head: LOCK_SHA, branch: { head: "main", upstream: "origin/main", ahead: 0, behind: 0 } };
     const started = [];
     let release;
     sandbox.exec = (cmd, args) => {
       started.push(args.join(" "));
+      if (args.includes("--verify")) return Promise.resolve({ code: 0, stdout: LOCK_SHA + "\n", stderr: "" });
+      if (args.includes("symbolic-ref")) return Promise.resolve({ code: 0, stdout: "refs/heads/main\n", stderr: "" });
       if (args.includes("remote")) return Promise.resolve({ code: 0, stdout: "origin\n", stderr: "" });
       // The first command parks until the test lets it go, which is when the second one tries.
       return new Promise((r) => { release = () => r({ code: 0, stdout: "", stderr: "" }); });
@@ -326,7 +331,9 @@ const branchOf = (root) => {
 };
 const run = async (root, kind) => {
   const v = view(root);
-  v.git = { top: root, prefix: "", branch: branchOf(root) };
+  // `head` is what the staleness check compares against (spec 0080), so this test's list is
+  // read at the repository's real HEAD — otherwise every command is refused before it runs.
+  v.git = { top: root, prefix: "", head: must(root, ["rev-parse", "HEAD"]).trim(), branch: branchOf(root) };
   sandbox.exec = (cmd, args, opts) => {
     const r = spawnSync(cmd, args, { cwd: opts?.cwd ?? root, encoding: "utf8", windowsHide: true });
     return Promise.resolve({ code: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" });
@@ -414,9 +421,17 @@ const run = async (root, kind) => {
     must(solo, ["add", "-A"]);
     must(solo, ["commit", "-qm", "solo"]);
     const v = view(solo);
-    v.git = { top: solo, prefix: "", branch: branchOf(solo) };
+    v.git = { top: solo, prefix: "", head: must(solo, ["rev-parse", "HEAD"]).trim(), branch: branchOf(solo) };
     const ran = [];
-    sandbox.exec = (cmd, args) => { ran.push(args.join(" ")); return Promise.resolve({ code: 0, stdout: "", stderr: "" }); };
+    const sha = must(solo, ["rev-parse", "HEAD"]).trim();
+    sandbox.exec = (cmd, args) => {
+      ran.push(args.join(" "));
+      // The staleness check (spec 0080) runs first and must see the sha this list was read at.
+      if (args.includes("--verify")) return Promise.resolve({ code: 0, stdout: sha + "\n", stderr: "" });
+      // The branch half of the check, which this fake has to answer for the same reason.
+      if (args.includes("symbolic-ref")) return Promise.resolve({ code: 0, stdout: "refs/heads/master\n", stderr: "" });
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    };
     v.net("fetch", cx());
     for (let i = 0; i < 100 && v.chg.busy; i++) await new Promise((r) => setTimeout(r, 5));
     check("the error is the missing remote", v.chg.error === "No remote configured", String(v.chg.error));
@@ -430,7 +445,9 @@ const run = async (root, kind) => {
   {
     must(a, ["checkout", "-q", "--detach"]);
     const v = view(a);
-    v.git = { top: a, prefix: "", branch: { head: "detached", upstream: "", ahead: 0, behind: 0 } };
+    // Detached: 0075's own refusal fires before the staleness check, so `head` is the real sha.
+    v.git = { top: a, prefix: "", head: must(a, ["rev-parse", "HEAD"]).trim(),
+      branch: { head: "detached", upstream: "", ahead: 0, behind: 0 } };
     let ran = false;
     sandbox.exec = () => { ran = true; return Promise.resolve({ code: 0, stdout: "", stderr: "" }); };
     v.net("pull", cx());
