@@ -398,6 +398,17 @@ and committing commits all three.
 the stock Changes panel does. The message box is one line — a commit subject. A body
 belongs in `git commit -v` or the terminal.
 
+**It refuses while git is mid-operation.** A merge, rebase, cherry-pick or revert in
+progress, or a detached HEAD, and the Commit button answers with what to do instead —
+`run \`git rebase --continue\``. Committing during a rebase would swallow the message of
+the commit being replayed, and `git rebase --continue` would then report success over it;
+during a merge it would replace the `Merge branch '…'` git prepared. The panel cannot know
+which message you meant, so it hands the decision back rather than guessing.
+
+**When git fails, the panel says why**, in its own bar above the list — one line, git's own
+`fatal:` sentence, without the `hint:` tutorial around it. That bar used to be drawn only
+when the list was empty, which is exactly when nothing had failed yet.
+
 A branch that has a remote shows one pill with two halves: the branch, then **where** it
 is (`master | origin`). The commit you are on is **tinted in its lane colour** with a medium subject, so "where am
 I" survives a list of 300. Picking a commit shows who wrote it: subject, `author · age`,

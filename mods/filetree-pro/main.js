@@ -7,7 +7,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle, TextView } from "gpui-base";
 // Listing a folder natively: `readdir` answers in 0-2 ms where a PowerShell process costs 425,
 // 270 of it starting. It gives names and nothing else, so sizes still need a process.
-import { readdir, mkdir } from "fs/promises";
+import { readdir, mkdir, exists } from "fs/promises";
 import ICONS from "./icons.js"; // copied from the file-icons mod (mods cannot import across folders)
 import { spaces, panes, agents, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, layout, home, appHome, props, run, notify, openOverlay, closeOverlay, shared, setShared, nextCommand, keys, pickFiles } from "herdr";
 
@@ -1722,6 +1722,54 @@ function stashArgs(paths, label) {
   return ["stash", "push", "--include-untracked", "-m", `Discarded: ${label}`, "--", ...paths];
 }
 
+// Git's own words, minus the tutorial (spec 0075).
+//
+// `hint:` lines are for a person at a terminal working through a problem; in a one-line error
+// strip they are noise. Measured on `git commit` with an unresolved conflict: four lines, two
+// of them `hint:`, and the conclusion is the `fatal:` line at the bottom. So: drop the hints,
+// prefer a line that starts with `fatal:` or `error:` (git's own verdict), and fall back to
+// whatever is left rather than answering "" for a message someone can read.
+function gitWords(stderr, stdout, fallback = "git refused") {
+  const all = String(stderr || "").split(/\r?\n/).concat(String(stdout || "").split(/\r?\n/))
+    .map((l) => l.trim()).filter((l) => l && !l.startsWith("hint: "));
+  if (!all.length) return fallback;
+  // `fatal:` before `error:`, because git uses `error:` for a detail and `fatal:` for why it
+  // stopped. On the conflict commit it prints "error: … unmerged files" and then
+  // "fatal: Exiting because of an unresolved conflict" — the second is the sentence someone
+  // needs. Measured on git 2.55.0.windows.2.
+  const verdict = all.find((l) => /^fatal:/.test(l)) ?? all.find((l) => /^error:/.test(l));
+  // The prefix is git's, not the sentence's: "fatal: not a git repository" reads fine, and
+  // stripping it would make every message look like the panel's own words.
+  return verdict ?? all[0];
+}
+
+// Which operation is in progress, from the marker paths that **exist** (spec 0075).
+//
+// The caller resolves `exists()` first: it is async, and a Promise handed to a suffix test is
+// always truthy — which would have reported a merge in every repository. So this takes the
+// list of paths already known to be there, and only has to name the state.
+//
+// Ordered by what git itself would call the state: a rebase stopped on a conflict has no
+// MERGE_HEAD, but a rebase replaying a cherry-pick has both, and the rebase is the outer
+// operation whose `--continue` the person has to run.
+function busyState(present) {
+  const has = (suffix) => present.some((p) => String(p).replace(/\\/g, "/").endsWith(suffix));
+  if (has("/rebase-merge") || has("/rebase-apply")) return "rebase";
+  if (has("/CHERRY_PICK_HEAD")) return "cherry-pick";
+  if (has("/REVERT_HEAD")) return "revert";
+  if (has("/MERGE_HEAD")) return "merge";
+  return null;
+}
+
+// The sentence for a refused commit: what is happening, and the command that finishes it.
+// The command is the point — "cannot commit" without a next step is a dead end.
+const BUSY_WORDS = {
+  merge: "A merge is in progress · run `git merge --continue`",
+  rebase: "A rebase is in progress · run `git rebase --continue`",
+  "cherry-pick": "A cherry-pick is in progress · run `git cherry-pick --continue`",
+  revert: "A revert is in progress · run `git revert --continue`",
+};
+
 // ── the graph in the history ──────────────────────────────────────────────────────────
 // Git Graph's left column: commits down the page, each on a lane, a curve where a lane ends
 // and a line where it continues. Computed once per log read, not per frame — `laneOf` walks
@@ -2651,7 +2699,12 @@ export default class FileTree extends View {
         cx.notify();
       }
     });
-    cx.timer.every(10000, (cx) => this.refresh(cx));
+    // The 10-second read is a git process plus one per open folder, and it used to run whether
+    // or not anyone could see the answer. `window()?.visible` is false when the window is
+    // minimised or hidden on Windows (measured; documented as the thing to check from a timer).
+    // The one-second `tick` keeps running: it is pure JS and is what makes the panel look alive
+    // the moment the window comes back.
+    cx.timer.every(10000, (cx) => { if (window()?.visible === false) return; this.refresh(cx); });
     cx.timer.every(1000, (cx) => this.tick(cx));
   }
 
@@ -3539,7 +3592,7 @@ export default class FileTree extends View {
           // also matches `a1.txt`, so staging one staged both (measured).
           const args = kind === "stage" ? [LITERAL, "add", "--", r.rel] : [LITERAL, "reset", "-q", "--", r.rel];
           const res = await exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
-          if (res.code !== 0) failed.push(`${r.rel}: ${(res.stderr || res.stdout).trim()}`);
+          if (res.code !== 0) failed.push(`${r.rel}: ${gitWords(res.stderr, res.stdout, "git refused")}`);
         }
       } catch (e) { failed.push(String(e?.message ?? e)); }
       if (!this.current(ctx)) return;
@@ -3569,6 +3622,16 @@ export default class FileTree extends View {
 
   // Commits what is staged, or everything when nothing is: the stock panel's rule, and
   // the one people expect from a one-line box.
+  //
+  // **Refuses while git is mid-operation** (spec 0075). A `git commit` during a merge makes a
+  // merge commit but replaces the message git prepared (`Merge branch 'feat'`); during a rebase
+  // it swallows the message of the commit being replayed and `git rebase --continue` then says
+  // "Successfully rebased" over it. Both measured. The panel cannot know which message the
+  // person meant, so it hands the decision back instead of guessing.
+  //
+  // Detached HEAD is refused for a different reason: nothing would point at the new commit, and
+  // this panel has no way to make a branch, so the work would look committed and then be
+  // unreachable.
   commit(cx) {
     const msg = this.chg.msg.trim();
     if (!msg || !this.root || this.chg.busy) return;
@@ -3577,14 +3640,30 @@ export default class FileTree extends View {
     cx.spawn(async (cx) => {
       try {
         const g = (args) => exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
+        // One process for both questions: `symbolic-ref` answers whether HEAD is a branch, and
+        // `--git-path` names the four markers of an operation in progress. `--path-format=
+        // absolute` because the panel is not necessarily at the repository root, and in a
+        // linked worktree the answer is under `.git/worktrees/<name>/`, not `.git/` (measured).
+        const head = await g(["symbolic-ref", "-q", "HEAD"]);
+        const paths = await g(["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD",
+          "--git-path", "rebase-merge", "--git-path", "rebase-apply",
+          "--git-path", "CHERRY_PICK_HEAD", "--git-path", "REVERT_HEAD"]);
+        // `exists()` is async, so the paths are resolved before `busyState` sees them. Handing
+        // it the function would have made every repository look busy: a Promise is truthy.
+        const markers = paths.code === 0 ? paths.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
+        const present = [];
+        for (const p of markers) { if (await exists(p).catch(() => false)) present.push(p); }
+        const busy = busyState(present);
+        if (busy) throw new Error(BUSY_WORDS[busy]);
+        if (head.code !== 0) throw new Error("Detached HEAD · nothing would point at this commit · check out a branch first");
         const staged = await g(["diff", "--cached", "--name-only"]);
         const anyStaged = staged.code === 0 && staged.stdout.trim().length > 0;
         if (!anyStaged) {
           const add = await g(["add", "-A"]);
-          if (add.code !== 0) throw new Error((add.stderr || add.stdout).trim());
+          if (add.code !== 0) throw new Error(gitWords(add.stderr, add.stdout, "Cannot stage the changes"));
         }
         const r = await g(["commit", "-m", msg]);
-        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        if (r.code !== 0) throw new Error(gitWords(r.stderr, r.stdout, "Cannot commit"));
         if (!this.current(ctx)) return;
         this.chg = { ...this.chg, msg: "", busy: null, diffOf: null, diff: [] };
         // The message has been used; the stored copy would otherwise come back on the next
@@ -7955,8 +8034,16 @@ export default class FileTree extends View {
     // The breadcrumb is only for a commit now: the log is a fold in this view, so it no
     // longer needs a way back.
     const crumb = !chg ? null : this.chg.commit ? `commit ${this.chg.commit.sha.slice(0, 7)}` : null;
-    const note = this.error || (!this.root ? "No folder"
-      : chg ? (rows.length ? null : q ? "No matches" : this.chg.error ?? (this.loading ? "Reading the working tree…" : "Clean · nothing to commit"))
+    // Two different messages that used to share one slot (spec 0075). `note` is the
+    // placeholder for an empty list ("Clean", "No matches"); `err` is what git said when a
+    // read or a write failed. They shared `chg.error ?? (…)`, and the shared expression was
+    // gated on `rows.length ? null`, so **any change at all hid every error** — which is
+    // exactly when someone presses stage or commit. The error now has its own bar, drawn
+    // above the list whether or not there are rows.
+    const err = chg ? this.chg.error : this.error;
+    const errTone = tones(t).red;
+    const note = (!this.root ? "No folder"
+      : chg ? (rows.length ? null : q ? "No matches" : (this.loading ? "Reading the working tree…" : "Clean · nothing to commit"))
       : this.searching && !rows.length ? "Searching…" : this.hits ? (rows.length ? null : "No matches") : this.loading && !rows.length ? "Loading files…" : !rows.length ? "Empty folder" : null);
     return v_flex().flex_1().min_h(0).w_full()
             // With a file open the header describes the file, so the view switch has to live here or
@@ -7988,6 +8075,12 @@ export default class FileTree extends View {
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(crumb))
         .child(div().flex_none().text_color(t.dim).child("Esc"))))
       .when(Boolean(this.chg.commit?.meta), (el) => el.child(this.commitMeta(t) ?? div().h(0).flex_none()))
+            // The error bar (spec 0075). Its own row, above the list, so a change on screen
+            // cannot hide it — the old single `note` was gated on `rows.length ? null` and
+            // therefore never appeared in the one view where a write can fail.
+      .when(Boolean(err), (el) => el.child(h_flex().flex_none().mx(6).mb(4).px(8).py(4).gap(6).items_center().rounded(R)
+        .bg(alpha(errTone, 0.14)).border_1().border_color(alpha(errTone, 0.45))
+        .child(div().flex_1().min_w(0).text_size(11).text_color(t.foreground).child(String(err)))))
       .child(div().flex_1().min_h(0).relative().px(4)
                 // The room under the last row (spec 0064). `v_virtual_list` is `size_full`, so the
                 // empty space belongs to the list and a right-click there bubbles to this wrapper;

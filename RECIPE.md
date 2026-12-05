@@ -1130,6 +1130,25 @@ its own `config.json`. No network.
 - **Two `setShared` calls in the same millisecond carry the same `n`.** The panel acts only
   when `n` changes, so a batch that published one message per path lost all but the first — and
   the undo record rode on the last one. Publish one message for the batch.
+- **`fs/promises`'s `exists()` returns a Promise, so it is always truthy.** Passing it into a
+  synchronous test (`paths.some((p) => exists(p))`) answers "yes" for every path, so every
+  repository looked like it had a merge in progress. Resolve it with `await` first; spec 0075's
+  `busyState` takes the paths already known to exist and is synchronous for that reason.
+- **`git commit` mid-rebase silently replaces the message of the commit being replayed.** The
+  panel committed during a rebase, then `git rebase --continue` answered "Successfully rebased"
+  — the original subject was gone from the history with no error anywhere. During a merge the
+  same command keeps the commit but replaces `Merge branch '…'`. Both are why the commit box
+  now refuses instead of guessing (spec 0075).
+- **`git rev-parse --path-format=absolute --git-path …` answers several markers in one call**,
+  and in a linked worktree it names `.git/worktrees/<name>/…`, not the main repository's
+  `.git/`. Do not build those paths by hand: `--git-path` already knows where they are.
+- **`git commit`'s conflict message is four lines and two of them are `hint:`.** The sentence
+  that matters is the `fatal:` at the bottom; `error:` above it is a detail. Filter `hint:` and
+  prefer `fatal:` over `error:` — the other order shows the wrong half of the same message.
+- **`ShowWindow(SW_HIDE)` does not make `window()?.visible` false.** Hidden but not minimised,
+  the host still reported `visible: true` and the 10-second timer kept running (measured: the
+  refresh counter went 3 → 6 over 26 s). Only `SW_MINIMIZE` (`IsIconic` true) flips it. Test the
+  pause with minimisation, not with hiding.
 
 ## Done when
 
