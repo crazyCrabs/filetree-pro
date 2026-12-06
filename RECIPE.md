@@ -299,52 +299,51 @@ screenshot — `mhutchie/vscode-git-graph` publishes them:
 
 | | value | where |
 |---|---|---|
-| lane pitch | 16 | `src/config.ts:279` `grid.x` |
+| lane pitch | 16 | `src/config.ts`, `grid.x` |
 | first lane offset | 16 | same line, `grid.offsetX` |
+| row height | 24 | same line, `grid.y`; ours stays 26, a row is shared with the file rows |
+| bend | 0.8 × the fall | `web/graph.ts` `Branch.draw`, `d = config.grid.y * 0.8` |
 | node radius | 4 | `web/graph.ts`, `circle.setAttribute('r', '4')` |
 | line width | 2 | `web/styles/main.css`, `path.line` |
 | halo width | 4 | same file, `path.shadow` |
-| colours | 12, `#0085d9` first | `src/config.ts:274` |
+| colours | 12, `#0085d9` first | `src/config.ts` |
 
 `laneX()` is `lane * LANE_W + LANE_W`, not `+ LANE_W / 2`: `offsetX: 16` is a **whole
 lane's worth** of lead-in, which is why Git Graph's graph never touches the panel edge.
-`ROW` stays 26 rather than their 24 — it is shared with every file row.
 
-**The ring means HEAD, not merge.** Git Graph rings `isCurrent` and fills everything else
-(`if (this.isCurrent) { class 'current'; stroke } else { fill }`). We had it on
-`edges.length > 1`, so every merge got a ring and the checked-out commit did not. A merge
-is read from its curve now, which is where Git Graph reads it from. The ring is
-`border_2` with the panel background inside; a filled node gets `border_1` in the
-background at 0.75, Git Graph's halo.
+**A band belongs to the row below it** (spec 0083). A row may not paint under its own dot:
+the next row's background is painted afterwards and covers it — and the selected row's is a
+solid colour. So the 26px from the previous dot to this one is drawn by the **later** row,
+overflowing upwards. That is what gives a bend a full row; drawn inside its own row it gets
+13px, and 13px for a one-lane jump is a bent wire, not an S. `buildGraph` gives each row
+`bands: [{from, to, colour}]`, `from` being the lane the segment comes from: the merge the
+row above used to claim this lane, the lane arriving into this row's dot, or the lane itself
+when it only passes.
 
-**Every segment is painted twice** — a 4px background-coloured box, then the 2px colour —
-so two crossing lines show a gap in the lower one instead of blending. It doubles the
-element count per row and is still cheaper than a path call that silently fails.
+**A curve's halo eats the lane it leaves.** The curve is tangent-vertical at its start, so
+its first samples sit inside the 4px halo of the vertical it branches from; painting the
+vertical first cut a **4.7px notch** right under the dot (measured), and that dot belongs to
+the row above, so nothing here could cover it. The order that works: the vertical a curve
+**branches from** lays down its halo before the curves and only its ink after them; every
+other vertical is painted whole after the curves, so a crossing still cuts its gap into the
+line passing over.
 
-**`through` comes from a snapshot, not from the live lanes.** A lane this row *claims* (a
-branch tip, or a merge's second parent) has nothing above it, so drawing it top-to-bottom
-put a stub above the dot — the line looked like it started out of nowhere. The fix is
-Git Graph's model: `const before = lanes.slice()` first, then per `before[j]` decide —
-arriving at this commit (draw `0 → mid`), or merely passing (draw `0 → ROW`). A lane this
-row invented is in neither, because it is not in `before`.
+**Samples are spaced by arc length, not by `t`.** With the bend at 0.8 the curve moves
+**2.4x** faster at its ends than in the middle, so even `t` steps leave a gap exactly where
+the line has to look vertical. `curvePoints()` measures a 64-chord table and lays the
+samples at equal distances along it.
 
-**Segments overlap at their joins.** An `arrive` segment ends at `mid` and the `down`
-segment starts there, each with its own 4px halo; the lower halo cut a **1px background
-line** across the upper one, visible as a break under every node. `seg()` pads by
-`PAD_JOIN = 0.5` at both ends so consecutive segments overlap instead of abutting.
+**Fractional positions snap to the device pixel.** Measured on one theme: 2px bars at
+`top(1)`, `top(1.25)` and `top(1.5)` render on the same device row, with the same hard edge;
+only `rounded()` antialiases. A denser disc chain therefore cannot buy a finer staircase —
+the shape is the only lever, and at 1x a diagonal is always a pixel staircase.
+(`paint_path` is not reachable and the kit has no rotation, so an SVG-quality stroke is off
+the table.)
 
-**A loop needs an edge, not just a freed lane.** A branch rejoining at a commit was handled
-by setting `lanes[j] = null` and nothing else, so its line **stopped dead at the row** — the
-loop Git Graph draws was missing entirely. The fix records the edge:
-
-```js
-converge.push({ from: j, to: lane, kind: "converge" }); lanes[j] = null;
-```
-
-and `laneGraph()` draws it from `y = 0` (the top of the row) to `y = mid` (the dot), while
-parent edges run `mid → ROW`. Git Graph's `lanes.js` emits the same segment
-(`[j, 0, lane, 0.5, j, …]`), and the fifth element is `j`: a converge segment keeps the
-**source** lane's colour, so the branch is one colour from its tip to the join.
+**Every segment is painted twice** — a 4px background-coloured halo, then the 2px colour —
+so two crossing lines show a gap in the lower one instead of blending. A curve's discs lay
+**all** their halos down before any of their ink, or each disc's halo paints over the
+previous disc's ink and the curve reads as a dotted line.
 
 **`--remotes` is always on with `All`, and there is no `Rmt` button.** `--remotes` only adds
 commits reachable *solely* from a remote-tracking ref. Measured on all three repositories
@@ -358,8 +357,9 @@ way, so the pills never needed the flag.
 walks the commits newest-first and keeps `lanes`, an array where each slot holds the sha
 that lane is waiting for. A commit takes the lane waiting for it, or the first free lane
 for a tip; its first parent inherits that lane (the "main line"), and each other parent
-claims or reuses a lane. Per row it records `{lane, edges, through}` — where the node
-goes, the edges leaving for the next row, and which lanes pass straight through.
+claims or reuses a lane. Per row it records `{lane, edges, bands}` — where the node goes,
+the edges leaving for the next row, and the 26px band that comes into it from the dot above
+(see "A band belongs to the row below it").
 `laneColor()` cycles a six-colour palette by lane index, so a lane keeps its colour down
 the page and two neighbours never match. A commit with two parents draws as a ring
 (`bg` = background, `border_1` = its lane colour) rather than a filled dot.
@@ -369,15 +369,10 @@ the page and two neighbours never match. A commit with two parents draws as a ri
 parent leave that parent in two slots — `[d85612b, d85612b]` — and the second is never
 cleared, so its line draws to the bottom of the list. On `agent_cli_settings` that was a
 second vertical from the merge down to the last row, seven rows past where the branch
-ended. The fix is one loop before the parents are assigned:
-
-```js
-for (let j = 0; j < lanes.length; j++) if (j !== lane && lanes[j] === c.sha) lanes[j] = null;
-```
-
-It must run **before** `through` is read, so the line stops on the commit's own row.
-Trailing `null` slots are not popped (upstream does); a stale index costs one slot and
-keeps the lane's colour, since `laneColor()` cycles by index.
+ended. The fix is the pass over `before`: every slot still waiting for `c.sha` that is not
+the commit's own lane is released (`if (j !== lane) release(j, row)`). Trailing `null` slots
+are not popped (upstream does); a stale index costs one slot and keeps the lane's colour,
+since `laneColor()` cycles by index.
 
 **Gotcha.** `paint_path` (the `PathBuilder` API) is **not legal inside a virtual list's
 renderer**. That renderer is called twice per frame — once to measure a representative
@@ -388,15 +383,17 @@ union of discs whose centre follows `t²(3-2t)` (see the next note). Re-tried `p
 here in 0.1.18 and it still blanks the whole list — the note above is current, not
 historical.
 
-- **A stack of columns is a staircase, however many steps it has.** 24 steps over a 13px
-  fall fixed the *breaks* between segments but not the shape: each box is 2px wide and
-  the union's outline steps by up to a pixel per box, which at 3x reads as jagged blocks.
-  What reads as a stroke is a **union of 2px discs** sampled along the path: `rounded()`
-  is antialiased (the nodes prove it), and the envelope between samples dips `s²/(8r)` —
-  0.03px at 0.5px spacing with a 1px radius, below a device pixel. `curvePoints()` samples
-  by path length, so a three-lane merge gets three times the samples instead of a
-  stretched one. A repaint costs ~40–110 discs per curve and the 437-commit History still
-  scrolls without a blank row.
+- **A stack of columns is a staircase, however many steps it has.** 24 vertical steps fixed
+  the *breaks* between segments but not the shape: each box is 2px wide and the union's
+  outline steps by up to a pixel per box, which at 3x reads as jagged blocks. What reads as
+  a stroke is a **union of 2px discs** sampled along the path: `rounded()` is antialiased
+  (the nodes prove it), and the envelope between samples dips `s²/(8r)` — 0.03px at 0.5px
+  spacing with a 1px radius, under a device pixel. Denser sampling cannot fix the *steps*
+  themselves (see "Fractional positions snap to the device pixel"), only the breaks.
+- **Half a row is not enough for a bend.** The discs were right, the span was wrong: a
+  `merge`/`arrive` inside its own row has 13px to cross one lane, and 13px makes a bent
+  wire. Spec 0083 draws a full 26px band and the shape is Git Graph's own — see "A band
+  belongs to the row below it".
 
 **Gotcha.** A lane graph is the one place the row's height matters to more than layout:
 `logRow` must be `h(ROW)` with an `h(ROW)` graph column, not `h_full()`. A `h_full()`

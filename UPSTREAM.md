@@ -67,18 +67,22 @@ three-way merge has something to work with:
     `gwOf()` / `laneColor()`, `parentsOf()`, and `laneGraph()`; `readLog()` asks for
     `%p` and stores `chg.graph`. `buildGraph()` frees every other lane still waiting
     for the commit it just drew (two branches converging on one parent leave that
-    parent in two slots, and `at()` only finds the first), and `laneGraph()` draws a
-    merge curve as a **union of 2px discs** sampled by `curvePoints()` one per
-    `CURVE_STEP` (spec 0082) instead of as a stack of vertical boxes — a stack is a
-    staircase however many steps it has. `LANE_W` 12 → 16,
+    parent in two slots, and `at()` only finds the first). A bend is a **union of 2px
+    discs** along `curvePoints()` (spec 0082) rather than a stack of vertical boxes — a
+    stack is a staircase however many steps it has — and it spans a **full row**: each row
+    carries `bands` from the previous dot to its own and draws them overflowing upward, so
+    `through` is gone and a bend is not squeezed into 13px (spec 0083). The bend is Git
+    Graph's `0.8 × the fall`, and samples are spaced by arc length, not by `t`. `LANE_W`
+    12 → 16,
     `NODE_R` 3.4 → 4, a new `LINE_W` / `HALO_W`, `LANE_TONES` is Git Graph's twelve hex
     values instead of six theme keys, `laneX()` leads in a whole lane, `laneGraph()`
     takes `here` and rings HEAD rather than a merge, and every segment is painted twice
-    (halo, then colour). `buildGraph()` reads `through` from a `before` snapshot and
-    emits an `arrive` edge per waiting lane (drawn `y 0 → mid`, in the source lane's
-    colour, which is the loop's upper half when the lane differs), `laneGraph()` pads
-    each segment by `PAD_JOIN`, and `readLog()` always passes `--remotes` with `All` —
-    there is no `Rmt` button and no `logScope.remotes`
+    (halo, then colour; a curve lays all its halos down before any of its ink, and the
+    vertical a curve branches from is painted around it so its halo cannot notch the
+    lane). `buildGraph()` reads `bands` from a `before` snapshot and resolves each one's
+    source lane — the merge that claimed the lane, the lane arriving at this row's dot,
+    or the lane itself — and `readLog()` always passes `--remotes` with `All` — there is
+    no `Rmt` button and no `logScope.remotes`
 12. the graph's scope and labels — `LOG_PAGE` / `REF_MAX`, `parseRefs()`, `refPills()`,
     `refPill()`, `moreRow()`, `scopeBtn()`, `setLogScope()`, `loadMoreLog()`, the
     `logScope` / `logLimit` / `moreAsked` fields, the `--branches --tags [--remotes]

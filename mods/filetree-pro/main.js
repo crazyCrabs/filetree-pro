@@ -2132,6 +2132,11 @@ function buildGraph(commits) {
   const freedAt = [];      // colour index -> row where its branch ended
   const inUse = [];        // colour index -> is a live branch wearing it
   const rows = [];
+      // What the previous row's merges put into this row's band (the 26px between the two dots):
+      // a lane they claimed, which *replaces* the straight run there, and lanes they joined that
+      // were already waiting, which keep theirs and gain a curve crossing it.
+  let claimed = {};         // lane -> {from, colour}
+  let joined = [];          // [{from, to, colour}]
   const at = (sha) => lanes.indexOf(sha);
     // The lowest colour whose last branch ended strictly above this row. `>` not `>=` (Git
     // Graph's `getAvailableColour()`): a colour freed on a row is not handed to a branch
@@ -2191,24 +2196,39 @@ function buildGraph(commits) {
       edges.push({ from: lane, to: lane, kind: "down", colour: colours[lane] });
       for (let i = 1; i < parents.length; i++) {
         const p = parents[i];
-        let to = at(p);
-        if (to < 0) to = claim(p, row);
-        edges.push({ from: lane, to, kind: "merge", colour: colours[to] });
+        let to = at(p), fresh = false;
+        if (to < 0) { to = claim(p, row); fresh = true; }
+        edges.push({ from: lane, to, kind: "merge", colour: colours[to], fresh });
       }
     } else {
       // A root: nothing below it, so the lane and its colour free after this row.
       release(lane, row);
     }
-    // Which lanes are drawn top to bottom: the ones that were already waiting and are not
-    // arriving here. Read from `before`, so a lane this row invented is not included.
-    const through = [];
+        // Bands: one per lane that was already waiting above this row, spanning the 26px from
+        // the previous row's dot to this one's. A lane the previous row's merge claimed is that
+        // merge's curve — the lane starts there, so no straight run belongs in that band. A lane
+        // arriving here is its arrive curve. Everything else runs straight. Read from `before`,
+        // so a lane this row invented has nothing above its dot.
+    const bands = [];
     for (let i = 0; i < before.length; i++) {
       const waiting = before[i];
-      if (waiting !== null && waiting !== undefined && waiting !== c.sha) {
-        through.push({ lane: i, colour: coloursBefore[i] });
-      }
+      if (waiting === null || waiting === undefined) continue;
+      const made = claimed[i];
+      if (made) { bands.push({ from: made.from, to: i, colour: made.colour }); continue; }
+      const arrive = edges.find((e) => e.kind === "arrive" && e.from === i);
+      bands.push(arrive ? { from: arrive.from, to: arrive.to, colour: arrive.colour }
+                        : { from: i, to: i, colour: coloursBefore[i] });
     }
-    rows.push({ lane, colour: coloursBefore[lane] ?? colours[lane], edges, through });
+    bands.push(...joined);
+        // Hand the next row what this row's merges draw into its band.
+    claimed = {};
+    joined = [];
+    for (const e of edges) {
+      if (e.kind !== "merge") continue;
+      if (e.fresh) claimed[e.to] = { from: e.from, colour: e.colour };
+      else joined.push({ from: e.from, to: e.to, colour: e.colour });
+    }
+    rows.push({ lane, colour: coloursBefore[lane] ?? colours[lane], edges, bands });
   }
   return { rows, width: lanes.length };
 }
@@ -2295,22 +2315,42 @@ function initials(name) {
 // The lane a row sits on, in pixels from the graph's left edge. The first lane is a full
 // pitch in, matching Git Graph's `offsetX: 16`, which is why its graph clears the edge.
 const laneX = (lane) => lane * LANE_W + LANE_W;
-// The points one curve is drawn from (spec 0082): `smoothstep` in x, linear in y, sampled by
-// **path length** rather than by the fall — a three-lane merge and a one-lane one get the same
-// average spacing, so both read as strokes instead of staircases. `CURVE_STEP` is a
-// length in px: at 0.5 with a 1px radius the union's outline dips `s²/(8r)` ≈ 0.03px between
-// samples, below a device pixel, and smoothstep's 1.5x speed peaks still leave a 0.75px gap
-// against a 2px disc. Top-level and pure so `test-graph.cjs` can check the geometry
-// without a panel.
+// The points one curve is drawn from: a cubic with a vertical tangent at both ends, its
+// controls `CURVE_BEND` of the fall below the start and above the end. `1/3` puts x on the
+// smoothstep and y on a straight line; `0.8` is Git Graph's own ratio (`d = grid.y * 0.8`) and
+// what the panel draws: the line hugs the lane it leaves and the one it joins, and the sideways
+// move happens in the middle. That is also the shape that rasterises best — a bend spread evenly
+// spends most of its length at a shallow angle, and a shallow angle is where a stroke on a
+// device-pixel grid shows the widest steps.
+//
+// The points are spaced **by arc length**, `CURVE_STEP` apart, not by `t`: a cubic with a large
+// bend moves 2.4x faster at its ends than in the middle, so uniform `t` would leave the ends
+// sparse exactly where the line has to stay vertical. `CURVE_STEP` is a length in px: at 0.5
+// with a 1px radius the union's outline dips `s²/(8r)` ≈ 0.03px between samples, under a device
+// pixel. Top-level and pure so `test-graph.cjs` can check the geometry without a panel.
 const CURVE_STEP = 0.5;
-const curvePoints = (x1, y1, x2, y2, step = CURVE_STEP) => {
-  const ease = (u) => u * u * (3 - 2 * u);
-  const len = Math.hypot(x2 - x1, y2 - y1) || 1;
+const CURVE_BEND = 0.8;
+const curvePoints = (x1, y1, x2, y2, step = CURVE_STEP, bend = CURVE_BEND) => {
+  const dx = x2 - x1, dy = y2 - y1, d = dy * bend;
+  const at = (t) => {
+    const u = 1 - t;
+    return {
+      x: x1 + dx * (3 * t * t - 2 * t * t * t),
+      y: u * u * u * y1 + 3 * u * u * t * (y1 + d) + 3 * u * t * t * (y2 - d) + t * t * t * y2,
+    };
+  };
+  // A chord table to measure arc length with, then the samples placed at even distances along it.
+  const SEG = 64, dense = [], cum = [0];
+  for (let i = 0; i <= SEG; i++) dense.push(at(i / SEG));
+  for (let i = 1; i <= SEG; i++) cum.push(cum[i - 1] + Math.hypot(dense[i].x - dense[i - 1].x, dense[i].y - dense[i - 1].y));
+  const len = cum[SEG];
   const n = Math.max(8, Math.ceil(len / step));
   const out = [];
-  for (let i = 0; i <= n; i++) {
-    const a = i / n;
-    out.push({ x: x1 + (x2 - x1) * ease(a), y: y1 + (y2 - y1) * a });
+  for (let i = 0, j = 0; i <= n; i++) {
+    const want = (len * i) / n;
+    while (j < SEG - 1 && cum[j + 1] < want) j++;
+    const span = cum[j + 1] - cum[j], k = span > 0 ? (want - cum[j]) / span : 0;
+    out.push({ x: dense[j].x + (dense[j + 1].x - dense[j].x) * k, y: dense[j].y + (dense[j + 1].y - dense[j].y) * k });
   }
   return out;
 };
@@ -6278,7 +6318,7 @@ export default class FileTree extends View {
       // The selection wins over the tint: the cursor is what the keys act on.
       .when(here && !selected && !marked, (el) => el.bg(alpha(lane, 0.10)))
       .when(selected, (el) => el.bg(t.selected)).when(!selected && !marked, (el) => el.hover((s) => s.bg(t.hover)))
-      .child(div().w(gw).flex_none().h(ROW).relative().when(Boolean(row), (el) => el.child(this.laneGraph(row, g, t, here))))
+      .child(div().w(gw).flex_none().h(ROW).relative().when(Boolean(row), (el) => el.child(this.laneGraph(row, g, t, here, r.at))))
       // Who wrote it, not its sha (spec 0032). The sha is in the tooltip and in the commit's
       // own header, which is where someone who wants it looks.
       .when(!c.uncommitted, (el) => el.child(this.authorChip(c.author, t)))
@@ -6301,61 +6341,93 @@ export default class FileTree extends View {
     //
     // Every segment is painted twice, as Git Graph does: a background-coloured halo 4px wide,
     // then the 2px colour. Where lines cross the halo cuts a gap, so the upper one reads as
-    // passing over. A merge's curve follows `t²(3-2t)` and is drawn as discs (spec 0082).
+    // passing over. A bend is drawn as a union of 2px discs along `curvePoints()` (spec 0082).
+    //
+    // A band runs from the **previous** row's dot to this one's, and is drawn here rather than
+    // by the row above: this row paints last, and a row cannot paint below its own dot without
+    // the next row's background covering it (spec 0083). That is what gives a bend a full row
+    // instead of half of one.
     //
     // `here` is HEAD, not "is a merge": Git Graph rings `isCurrent` and fills everything else,
     // so a merge is read from its curve rather than its dot.
-  laneGraph(row, g, t, here) {
+  laneGraph(row, g, t, here, idx) {
     const out = [], mid = ROW / 2;
-    // A segment is a halo box and a colour box, both centred on `x`. The height is padded
-    // by one pixel at each join (`PAD_JOIN`): two segments meeting at `mid` each stop
-    // exactly there, and the halo of the lower one cuts a 1px background line across the
-    // upper one — visible as a break in the line under a node. Overlapping them hides it.
-    const PAD_JOIN = 0.5;
-    const haloBox = (x, y, h) => div().absolute().top(y - PAD_JOIN).left(x - HALO_W / 2).w(HALO_W).h(h + PAD_JOIN * 2).bg(t.background);
-    const inkBox = (x, y, h, color) => div().absolute().top(y - PAD_JOIN).left(x - LINE_W / 2).w(LINE_W).h(h + PAD_JOIN * 2).bg(color);
-    // A straight run has no self-overlap, so halo-then-ink is correct for it. A curve's discs
-    // do overlap, and a halo pushed before its own ink let the *next* halo paint over the
-    // previous ink — every segment survived as a sliver, a dotted staircase. A curve therefore
-    // pushes all its halos before any of its ink. Order *between* edges is untouched, which is
-    // the gap that makes a crossing readable.
-    const seg = (x, y, h, color) => { out.push(haloBox(x, y, h)); out.push(inkBox(x, y, h, color)); };
-    // A curve is a **union of discs**, not a stack of columns (spec 0082). 24 vertical boxes
-    // are a staircase no matter how many steps they have: the outline steps by up to a pixel
-    // per box. A `paint_path` bezier is not reachable from a virtual list's renderer and the
-    // kit has no rotation (RECIPE), so the stroke is described as overlapping 2px circles;
-    // `rounded()` is antialiased (the nodes prove it), and at `CURVE_STEP` spacing the
-    // envelope's ripple is well under a device pixel.
-    const curve = (x1, y1, x2, y2, color) => {
-      const halos = [], inks = [];
-      for (const p of curvePoints(x1, y1, x2, y2)) {
-        halos.push(div().absolute().top(p.y - HALO_W / 2).left(p.x - HALO_W / 2).w(HALO_W).h(HALO_W).rounded(HALO_W / 2).bg(t.background));
-        inks.push(div().absolute().top(p.y - LINE_W / 2).left(p.x - LINE_W / 2).w(LINE_W).h(LINE_W).rounded(LINE_W / 2).bg(color));
-      }
-      out.push(...halos, ...inks);
-    };
-    // Lines through the row: each lane still waiting for something, in its branch's colour.
-    for (const p of row.through) seg(laneX(p.lane), 0, ROW, toneOf(p.colour));
-        // Edges leaving this row, and the half-lines arriving at it:
-        //
-        //   arrive  0 → mid   top of its lane into the dot (same lane: straight; different lane:
-        //                     the loop's upper half, a branch bending into the commit it joins)
-        //   down    mid → ROW  the first parent continuing on this lane
-        //   merge   mid → ROW  another parent taking a lane of its own
-        //
-        // Each edge carries its branch's colour — the ending branch for an arrive, the starting
-        // one for a merge — so a branch is one colour from tip to join.
-    for (const e of row.edges) {
-      const x1 = laneX(e.from), x2 = laneX(e.to);
-      const color = toneOf(e.colour);
-      const y0 = e.kind === "arrive" ? 0 : mid, y1 = e.kind === "arrive" ? mid : ROW;
-      if (e.from === e.to) {
-        seg(x1, y0, y1 - y0, color);
+    const prev = idx > 0 ? g.rows[idx - 1] : null;
+    const last = !g.rows[idx + 1];
+    const PAD = LINE_W / 2;
+    const halo = (x, y) => div().absolute().top(y - HALO_W / 2).left(x - HALO_W / 2).w(HALO_W).h(HALO_W).rounded(HALO_W / 2).bg(t.background);
+    const ink = (x, y, colour) => div().absolute().top(y - LINE_W / 2).left(x - LINE_W / 2).w(LINE_W).h(LINE_W).rounded(LINE_W / 2).bg(colour);
+    // One band, from the previous row's dot (y = -mid) to this row's (y = mid). The dot at the
+    // top belongs to the row above, which is already painted, so the band starts one radius
+    // past it — otherwise its halo eats the dot's edge. The dot at the bottom is this row's and
+    // is painted after, so it covers whatever the band leaves there.
+    // `phase`: "both" (a whole band), or "halo" / "ink" for a straight painted in two passes.
+    const band = (b, phase = "both") => {
+      const x1 = laneX(b.from), x2 = laneX(b.to), colour = toneOf(b.colour);
+      const atDot = Boolean(prev && prev.lane === b.from);
+      const y0 = atDot ? -mid + NODE_R : -mid, y1 = mid;
+      if (b.from === b.to) {
+        // A straight run has no self-overlap, so a box each for halo and ink. The ink reaches a
+        // pixel past the band so the next band's halo cannot draw a background line across it.
+        if (phase !== "ink") out.push(div().absolute().top(y0).left(x1 - HALO_W / 2).w(HALO_W).h(y1 - y0).bg(t.background));
+        if (phase !== "halo") out.push(div().absolute().top(y0 - PAD).left(x1 - LINE_W / 2).w(LINE_W).h(y1 - y0 + PAD * 2).bg(colour));
       } else {
-        // 24 steps over the fall, each taller than its step by 1.2px so consecutive boxes
-        // overlap. At 10 steps with a 0.6px overlap the boxes were separated by
-        // anti-aliasing and the diagonal read as a dotted staircase.
-        curve(x1, y0, x2, y1, color);
+        // A curve is a **union of discs**, not a stack of columns: axis-aligned boxes are a
+        // staircase however many there are. `rounded()` is antialiased (the nodes prove it) and
+        // `CURVE_STEP` keeps the envelope's ripple under a device pixel. All halos go down
+        // before any ink, or the next disc's halo paints over the previous disc.
+        // The curve starts at `y0`, not above it, so it leaves the dot on its vertical
+        // tangent rather than clipped through the middle of the bend.
+        const pts = curvePoints(x1, y0, x2, y1);
+        const halos = [], inks = [];
+        // A halo is 4px wide, so its first disc reaches 2px past the band's start: over the
+        // dot above, which the previous row already painted and nothing here can repair. The
+        // lone exception — no dot — does not need one: this band's own ink covers the cut.
+        const haloTop = atDot ? y0 + HALO_W / 2 : y0;
+        for (const p of pts) {
+          if (p.y >= haloTop) halos.push(halo(p.x, p.y));
+          inks.push(ink(p.x, p.y, colour));
+        }
+        out.push(...halos, ...inks);
+      }
+    };
+        // Order matters twice over.
+        //
+        // A curve leaves its lane tangentially, so for its first few pixels it is *inside* the
+        // 4px halo of the vertical it branches from — that halo would cut a notch out of the
+        // lane right under the dot, and the dot belongs to the row above, so nothing here can
+        // cover it. The vertical a curve branches off therefore lays its halo down **before** the
+        // curves and only its ink after them: the lane stays whole and the curve starts behind
+        // its 2px ink instead of 4px of background.
+        //
+        // Every other straight is painted last, so a curve crossing a lane is the one cut — that
+        // is the gap that makes a crossing readable, and it belongs on the line passing over
+        // rather than on the lane passing under.
+    const forks = new Set(row.bands.filter((b) => b.from !== b.to).map((b) => b.from));
+    for (const b of row.bands) if (b.from === b.to && forks.has(b.from)) band(b, "halo");
+    for (const b of row.bands) if (b.from !== b.to) band(b);
+    for (const b of row.bands) if (b.from === b.to) band(b, forks.has(b.from) ? "ink" : "both");
+    if (last) {
+      // Nothing below this row to draw its lanes. A paginated log keeps the lines running to
+      // the row's edge instead of ending every branch at its last loaded dot.
+      for (const b of row.bands) if (b.from === b.to) {
+        out.push(div().absolute().top(mid).left(laneX(b.from) - HALO_W / 2).w(HALO_W).h(mid).bg(t.background));
+        out.push(div().absolute().top(mid - PAD).left(laneX(b.from) - LINE_W / 2).w(LINE_W).h(mid + PAD * 2).bg(toneOf(b.colour)));
+      }
+      for (const e of row.edges) {
+        if (e.kind === "arrive") continue;
+        const x1 = laneX(e.from), x2 = laneX(e.to), colour = toneOf(e.colour);
+        if (e.from === e.to) {
+          out.push(div().absolute().top(mid).left(x1 - HALO_W / 2).w(HALO_W).h(mid).bg(t.background));
+          out.push(div().absolute().top(mid - PAD).left(x1 - LINE_W / 2).w(LINE_W).h(mid + PAD * 2).bg(colour));
+        } else {
+          const pts = curvePoints(x1, mid, x2, ROW), halos = [], inks = [];
+          for (const p of pts) {
+            halos.push(div().absolute().top(p.y - HALO_W / 2).left(p.x - HALO_W / 2).w(HALO_W).h(HALO_W).rounded(HALO_W / 2).bg(t.background));
+            inks.push(div().absolute().top(p.y - LINE_W / 2).left(p.x - LINE_W / 2).w(LINE_W).h(LINE_W).rounded(LINE_W / 2).bg(colour));
+          }
+          out.push(...halos, ...inks);
+        }
       }
     }
     // The node. A ring for HEAD with a 2px stroke and the panel showing through; otherwise

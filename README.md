@@ -469,7 +469,8 @@ pressing it opens the Working tree fold rather than a second copy of the same fi
 sits on a lane and lanes keep their colour down the page so a branch is one line to
 follow. The checked-out commit is a **ring**; a merge is read from its curve, which
 crosses to the lane its other parent took. The geometry — lane pitch, node size, line
-width, and the twelve colours starting at blue — is VS Code Git Graph's own. A branch that
+width, the twelve colours starting at blue, and the shape of the bend (vertical where it
+leaves a lane and where it joins one, a whole row to cross) — is VS Code Git Graph's own. A branch that
 merges back closes a **loop**: its line bends into the commit it joins, in the branch's own
 colour, instead of stopping at the row. Picking a
 commit shows its files inside the fold, with the working tree still listed below it;
