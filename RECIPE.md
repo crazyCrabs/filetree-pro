@@ -394,6 +394,17 @@ historical.
   `merge`/`arrive` inside its own row has 13px to cross one lane, and 13px makes a bent
   wire. Spec 0083 draws a full 26px band and the shape is Git Graph's own — see "A band
   belongs to the row below it".
+- **A 1px-tall element is painted two times out of three.** A ladder of identical `5×1`
+  white bars at `top(-13…12)`, one per integer row, inside a graph column came out **2 on,
+  1 off, period 3**; `rounded(0.5)` changed nothing, and the same ladder at `5×2` lit every
+  row. So 2px is the **coarsest vertical unit this renderer draws reliably**, and the
+  subpixel rasteriser a stroke would want — one row per device pixel, the edge as alpha —
+  cannot exist here. `alpha` itself is fine (a disc at `alpha(colour, 0.5)` blends to
+  (80,18,63) on the panel background); it just has nowhere to go: at 2px rows the step is
+  2px tall, which is *coarser* than the disc chain, where `rounded()` antialiases in both
+  axes and the envelope moves a fraction of a pixel per sample. Measured and rejected in
+  spec 0084; `ribbonRows()` in that spec is the ready next step if the host ever fixes 1px
+  elements.
 
 **Gotcha.** A lane graph is the one place the row's height matters to more than layout:
 `logRow` must be `h(ROW)` with an `h(ROW)` graph column, not `h_full()`. A `h_full()`
