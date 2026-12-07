@@ -15,7 +15,7 @@
   Without it, an unrelated folder of the same name is left untouched.
 
 .EXAMPLE
-  pwsh -File scripts/install.ps1
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1
 #>
 [CmdletBinding()]
 param(
@@ -30,6 +30,18 @@ $name = 'filetree-pro'
 
 if (-not (Test-Path (Join-Path $src 'main.js'))) {
   throw "No mod at $src"
+}
+
+# herdr.dev/mods skips a repo whose RECIPE.md reaches 64 KB (ADR 0087). This script is the
+# one command every change runs, so the limit is checked here rather than remembered.
+$recipe = Join-Path $root 'RECIPE.md'
+if (-not (Test-Path $recipe)) {
+  throw "No RECIPE.md at $recipe; herdr.dev/mods reads that file."
+}
+$recipeSize = (Get-Item $recipe).Length
+$recipeLimit = 64000
+if ($recipeSize -ge $recipeLimit) {
+  throw "RECIPE.md is $recipeSize bytes; herdr.dev/mods skips a recipe at 64 KB ($recipeLimit bytes here). Move long traps to docs/GOTCHAS.md."
 }
 
 $appHome = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME '.config/herdr-app' }

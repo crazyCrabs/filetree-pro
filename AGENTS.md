@@ -31,7 +31,7 @@ Order of work:
 A change is done when all of these hold:
 
 - `node --check mods/filetree-pro/main.js` passes.
-- `pwsh -File scripts/install.ps1` reports `check passed`.
+- `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1` reports `check passed`.
 - The repo copy and `~/.config/herdr-app/mods/filetree-pro/main.js` are byte-identical.
 - No `TEMP-TEST` block is left in either copy.
 - Anything visual was confirmed on a screenshot, and any number quoted in a comment or
