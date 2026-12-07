@@ -417,7 +417,10 @@ which message you meant, so it hands the decision back rather than guessing.
 **When git fails, the panel says why**, in its own bar above the list — one line, git's own
 `fatal:` sentence, without the `hint:` tutorial around it. That bar used to be drawn only
 when the list was empty, which is exactly when nothing had failed yet. It stays until the
-next write: a refresh does not wipe it, so a failure is still there when you look back.
+next write: a refresh does not wipe it, so a failure is still there when you look back. A
+failed *history* read is separate: it clears on the next successful read, and a repository
+with no commit yet is not a failure — it shows an empty History, not `fatal: your current
+branch … does not have any commits yet`.
 
 **The list is a snapshot, and a write checks it is still current.** The panel re-reads every
 10 seconds. In between, a `git checkout`, `reset` or rebase in a terminal makes the rows

@@ -2370,7 +2370,10 @@ const toneOf = (colour) => LANE_TONES[(colour ?? 0) % LANE_TONES.length];
 // What the Changes view keeps: the diff of the row it is showing, the commit message
 // being typed, the log (or one commit's files), and any error. Kept apart from `git`,
 // which is the tree's own cheap status read.
-const emptyChg = () => ({ diff: [], diffOf: null, diffNote: null, busy: null, error: null, msg: "", log: null, graph: null, commit: null });
+// `error` is the last *write* failure and stays until the next write (spec 0078). `logError`
+// is the log read's own failure: a read must not clear someone else's error, but it does own
+// this one, so a successful read clears it (issue #3, spec 0085).
+const emptyChg = () => ({ diff: [], diffOf: null, diffNote: null, busy: null, error: null, logError: null, msg: "", log: null, graph: null, commit: null });
 
 // Which sections a file belongs to, in the order they are shown. A file can be in two:
 // "MM" is both staged and changed, and shows under each, the way git status does.
@@ -3259,7 +3262,16 @@ export default class FileTree extends View {
     // `keepDocs` there is no editor to drop, and this would be the one line that undid it.
     if (!keepDocs) this.closePreview();
   }
-  current(ctx) { return this.ctx === ctx; }
+  // Whether an async task's answer still belongs on this copy of the panel. Two ways it does
+  // not: the folder changed underneath it, or **the mount that started it is gone**. The host
+  // mounts a new view before it tears the old one down, so a task that outlives its mount can
+  // still pass the folder test — and a build it does then writes into the shared documents a
+  // state the host releases with that mount, which the next frame hands to `Editor.new`
+  // ("this editor state has been released", issue #2). The build is finished before the
+  // callback's first `cx` use, so the host's own "stop at the next cx" cannot catch it.
+  current(ctx) {
+    return this.ctx === ctx && this.mountId === globalThis.__filetreeMount;
+  }
   // Which folder the panel shows, and when a change of folder throws the documents away
   // (spec 0035).
   //
@@ -4254,6 +4266,12 @@ export default class FileTree extends View {
           // `--remotes` always rides with `--branches --tags`: it is additive, so it costs
           // nothing on a synced repository and reveals commits on an unsynced one.
           ...(scope.all ? ["--branches", "--tags", "--remotes"] : []),
+          // A repository with no commit yet is not a failure (issue #3, spec 0085). `HEAD` is
+          // the revision the plain form defaults to, and `--ignore-missing` turns its absence
+          // into an empty answer with exit 0; without it git exits 128 and prints
+          // "fatal: your current branch 'master' does not have any commits yet", which the
+          // error bar then showed as a permanent failure.
+          "--ignore-missing", "HEAD",
           "--pretty=%h%x1f%p%x1f%an%x1f%ar%x1f%s%x1f%D", "-n", String(limit + 1)];
         const r = await exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on });
         if (!this.current(ctx)) return;
@@ -4265,15 +4283,15 @@ export default class FileTree extends View {
         const hasMore = rows.length > limit;
         const commits = hasMore ? rows.slice(0, limit) : rows;
         // The log is a **read**, so it may report its own failure but must not clear someone
-        // else's (spec 0078). It used to answer `error: null` on success, which wiped a refused
-        // commit or a rejected push on the next refresh — the log is re-read every time the
-        // Changes view renders, so that was every 10 seconds at most.
+        // else's (spec 0078). `logError` is that own failure: success clears it, and `error`
+        // — the last write's — is left alone. They shared one field before, which is why an
+        // empty repository's `fatal:` outlived the first commit (issue #3).
         this.chg = {
           ...this.chg, log: commits, hasMore,
           graph: commits.length ? buildGraph(commits) : null, logAt: Date.now(),
-          error: r.code === 0 ? this.chg.error : (r.stderr || "").trim(),
+          logError: r.code === 0 ? null : (r.stderr || "").trim(),
         };
-      } catch (e) { if (this.current(ctx)) this.chg = { ...this.chg, error: String(e?.message ?? e) }; }
+      } catch (e) { if (this.current(ctx)) this.chg = { ...this.chg, logError: String(e?.message ?? e) }; }
       finally { if (this.current(ctx)) cx.notify(); }
     });
   }
@@ -5855,31 +5873,48 @@ export default class FileTree extends View {
   revealCreated(rel, kind, cx) {
     this.setView("tree", cx);
     this.cursor = rel;
-    // `acx` is the task's own context, handed over by `open()`; `cx` above is the caller's
-    // and is dead by the time this runs. Everything that schedules work from here on uses
-    // `acx` — see the note in `open()`.
-    this.open(ancestors(rel), cx, (acx) => {
-      this.scrollTo = rel;
-      if (kind !== "file") return;
-            // A file this code just created is empty: build the editor around that empty text and
-            // focus it. `show()` read it asynchronously and, for a `.md`, rendered Markdown — so an
-            // empty file had neither a body nor a code pane and the panel fell through to "Loading
-            // file…" (issue #1). `base: ""` makes it immediately editable and savable.
+    // A file this code just created is empty: build its editor **in this frame**, around that
+    // empty text. `show()` read it asynchronously and, for a `.md`, rendered Markdown — so an
+    // empty file had neither a body nor a code pane and the panel fell through to "Loading
+    // file…" (issue #1). `base: ""` makes it immediately editable and savable.
+    //
+    // The build used to sit in `open()`'s callback below, after the folder read. That callback
+    // can land after a re-mount — closing the dialog that created the file is exactly when a
+    // re-mount arrives — and a build from the old mount stamps the shared document with an id
+    // whose states the host has freed, so the next mount's `Editor.new` throws (issue #2).
+    // Nothing here awaits and `EditorState.new` does not touch the host, so the tab is built
+    // before the boundary can move; it also appears without waiting for the folder read.
+    if (kind === "file") {
       const id = FileTree.idOf(this.on, rel);
-      const old = this.docs.find((d) => d.id === id);
-      if (old) this.closeDoc(old, false);
-      const doc = { id, rel, fileRev: null, code: null, md: null, img: null, error: null,
-        base: "", text: null, editor: 0, dirty: false, warned: false, pinned: false, temporary: false };
-      this.docs.push(doc);
+      let doc = this.docs.find((d) => d.id === id);
+      if (doc) {
+        // Already open: reuse the object instead of `closeDoc()`. Closing releases its state,
+        // and the host refuses release (like notify) while a frame is being drawn (spec 0060);
+        // the old code could close here because it ran after the folder read. A file just
+        // created on disk is empty, so the stale text goes with the new editor below.
+        doc.base = ""; doc.text = null; doc.md = null; doc.img = null; doc.error = null;
+        doc.fileRev = null; doc.dirty = false; doc.temporary = false; doc.warned = false; doc.editor = 0;
+      } else {
+        doc = { id, rel, fileRev: null, code: null, md: null, img: null, error: null,
+          base: "", text: null, editor: 0, dirty: false, warned: false, pinned: false, temporary: false };
+        this.docs.push(doc);
+      }
       this.active = id;
       // A file that was just created is empty, so any draft under its path is from a file
       // that used to be there and is not this one. Dropping it keeps a new file from
       // opening with a stranger's text in it.
       draftDrop(this.root, this.on, rel);
       this.buildEditor(doc, "");
+    }
+    // `acx` is the task's own context, handed over by `open()`; `cx` above is the caller's
+    // and is dead by the time this runs. Everything that schedules work from here on uses
+    // `acx` — see the note in `open()`. `open` only expands the folder and scrolls now: the
+    // tab is already in `docs`, so a stale mount losing this callback costs a scroll, not a
+    // tab.
+    this.open(ancestors(rel), cx, (acx) => {
+      this.scrollTo = rel;
       // Taking the keyboard needs a retry, not one call — see `focusEditorSoon`.
-      acx.notify();
-      this.focusEditorSoon(acx);
+      if (kind === "file") this.focusEditorSoon(acx);
     });
   }
 
@@ -8618,7 +8653,10 @@ export default class FileTree extends View {
     // gated on `rows.length ? null`, so **any change at all hid every error** — which is
     // exactly when someone presses stage or commit. The error now has its own bar, drawn
     // above the list whether or not there are rows.
-    const err = chg ? this.chg.error : this.error;
+    //
+    // The log read reports into `logError` (spec 0085), so a successful read can clear its own
+    // failure without touching a write's — 0078's rule, applied to the right field.
+    const err = chg ? this.chg.error ?? this.chg.logError : this.error;
     const errTone = tones(t).red;
     const note = (!this.root ? "No folder"
       : chg ? (rows.length ? null : q ? "No matches" : (this.loading ? "Reading the working tree…" : "Clean · nothing to commit"))

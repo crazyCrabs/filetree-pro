@@ -727,6 +727,15 @@ its own `config.json`. No network.
   rebuild every document whose stamp is not this mount's, unconditionally. This cost a whole
   wrong fix: the liveness version passed a layout-switch probe and still failed on a hot
   reload (spec 0040).
+- **Async work belongs to a mount, not only to a folder.** `current(ctx)` compared only
+  `this.ctx`, so a task that started before a re-mount still passed it, built an editor into
+  the shared documents *after* the new mount had rehydrated, and stamped it with the dead
+  mount's id. The host releases that state with the old mount and the next frame throws
+  `this editor state has been released` (issue #2). `current()` now also requires
+  `this.mountId === globalThis.__filetreeMount`. The same rule for `revealCreated`: build the
+  tab in the frame that saw the message, not in `open`'s callback after the folder read.
+  The host stops an old task at its next `cx` use, but such a build happens *before* the
+  first `cx` use in the callback, so that stop cannot catch it. Test `this`, not `cx`.
 - **The text has to live on the document.** `doc.text`, updated in the `change` handler, in
   `afterProgrammaticEdit` and after a save. `doc.base` cannot stand in: it is the *disk*
   snapshot, and a dirty document is precisely one where the two differ.
@@ -1266,9 +1275,17 @@ its own `config.json`. No network.
   event loop, so the server never accepts the connection and the command waits for the
   full timeout — which looks exactly like the product hanging. Use `spawn` and await
   `close`.
-- **A read must not clear a write's error.** `applyChanges` and `readLog` both used to
-  answer `error: null`, and the Changes view re-reads both on every refresh, so a
-  failure lived at most 10 seconds. Only a write clears it now.
+- **A read must not clear a write's error — but it owns its own.** `applyChanges` and
+  `readLog` both used to answer `error: null`, and the Changes view re-reads both on every
+  refresh, so a failure lived at most 10 seconds. `applyChanges` no longer touches `error`;
+  `readLog` reports into `logError`, and a successful read clears that. One shared field also
+  made an empty repository's `fatal:` permanent: the log read wrote it into `error`, and
+  success was forbidden to clear it (spec 0085).
+- **`git log` on a repository with no commit is a failure unless `--ignore-missing HEAD`.**
+  The plain command exits 128 with `fatal: your current branch 'master' does not have any
+  commits yet`; `--ignore-missing HEAD` answers **exit 0 with no output**, which is an empty
+  history. The flag was in 0001's spec and missing from the implementation, so a freshly
+  `git init`'d folder showed a permanent fatal in the Changes view.
 - **`git pull --ff-only` says the reason in a `hint:` line**, which `gitWords` drops:
   git's own `fatal:` is `Not possible to fast-forward, aborting.` The file names for a
   dirty worktree are the tab-indented lines under the `error:` line.

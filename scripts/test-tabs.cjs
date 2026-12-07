@@ -225,6 +225,57 @@ const check = (name, cond, extra) => {
   }
 }
 
+// ── 8b. A task from an older mount is stale, and a created file is built now (0086) ────
+// The host mounts the new view *before* tearing the old one down, so a task that outlives its
+// mount still finds the same folder — and used to build an editor after the new mount had
+// already rehydrated, which the host then released (issue #2). The mount id is the second half
+// of "is this still current".
+{
+  const ctx = { key: "k", root: "/r", on: null };
+  const v = Object.create(FileTree.prototype);
+  Object.assign(v, { ctx, mountId: 2 });
+  sandbox.__filetreeMount = 2;
+  check("the live mount is current", v.current(ctx) === true);
+  sandbox.__filetreeMount = 3;
+  check("a newer mount makes the old one stale", v.current(ctx) === false);
+  check("another folder is stale for the same mount", v.current({ key: "other" }) === false);
+
+  // `revealCreated` used to build the tab inside `open`'s callback. If that callback never
+  // arrives (the mount moved), the file existed on disk and in no tab. It is built in the
+  // frame now; the folder read only reveals it.
+  const made = Object.create(FileTree.prototype);
+  Object.assign(made, {
+    on: null, root: "/r", mountId: 3, docs: [], active: null,
+    setView() {}, // the real one writes prefs and notifies
+    open(paths, _cx, then) { this.opened = { paths, then }; }, // deliberately never calls then
+    built: [],
+    buildEditor(doc, text) {
+      this.built.push({ rel: doc.rel, text });
+      doc.text = text; doc.editor = this.mountId; doc.code = { value: () => text };
+    },
+  });
+  made.revealCreated("new.txt", "file", { notify() {} });
+  check("the created tab exists before the folder read", made.docs.length === 1 && made.docs[0].rel === "new.txt", JSON.stringify(made.docs.map((d) => d.rel)));
+  check("the created tab is active", made.active === FileTree.idOf(null, "new.txt"), String(made.active));
+  check("it is built around the empty text", made.built.length === 1 && made.built[0].text === "", JSON.stringify(made.built));
+  check("it is stamped with the current mount", made.docs[0].editor === 3, String(made.docs[0].editor));
+  check("the folder read is still asked for", Boolean(made.opened), JSON.stringify(made.opened));
+
+  // A folder is revealed, not opened: no tab, no editor.
+  made.revealCreated("sub", "folder", { notify() {} });
+  check("a created folder makes no tab", made.docs.length === 1, JSON.stringify(made.docs.map((d) => d.rel)));
+  check("a created folder is still revealed", Boolean(made.opened?.paths), JSON.stringify(made.opened));
+
+  // The same path again (a file already open): reuse the document rather than close and
+  // release it — release is refused during a draw (spec 0060).
+  const same = made.docs[0];
+  made.revealCreated("new.txt", "file", { notify() {} });
+  check("an already-open created path keeps one tab", made.docs.length === 1, String(made.docs.length));
+  check("it reuses the document object", made.docs[0] === same);
+  check("it rebuilds the editor", made.built.length === 2, JSON.stringify(made.built));
+  sandbox.__filetreeMount = 2;
+}
+
 // ── 9. The editor is built with the settings and the file's own indentation (spec 0041) ────
 // `buildEditor` is the only place an `EditorState` is made, so what it passes *is* how every
 // file looks. These call the real method with the host stubbed.

@@ -288,25 +288,49 @@ const CONFLICT_STDERR = [
     check("no repository still reports itself", v.chg.error === "Not a git repository", String(v.chg.error));
   }
 
-  console.log("── the log read does not clear it either (spec 0078) ──");
+  console.log("── the log read has its own error, and an empty repository is not one (0085) ──");
   {
-    // The second clearer: `readLog` answered `error: null` on success, and the Changes view
-    // re-reads the log on every refresh — so the strip was wiped within 10 seconds anyway.
+    // 0078: a read must not clear a write's error, so `readLog` success left `error` alone.
+    // But it also wrote its *own* failure into `error` — which made an empty repository's
+    // `fatal:` permanent, even after the first commit (issue #3, spec 0085).
     const v = view();
     v.git = { top: "/repo", prefix: "", branch: null };
-    v.chg = { msg: "", busy: null, error: "Push rejected · fetch first", log: null };
+    v.chg = { msg: "", busy: null, error: "Push rejected · fetch first", logError: null, log: null };
     v.logScope = { all: false }; v.logLimit = 50;
-    sandbox.exec = () => Promise.resolve({ code: 0, stdout: "abc\x1f\x1fme\x1fnow\x1fsubject\x1f\n", stderr: "" });
+    const calls = [];
+    sandbox.exec = (cmd, args) => { calls.push(args); return Promise.resolve({ code: 0, stdout: "abc\x1f\x1fme\x1fnow\x1fsubject\x1f\n", stderr: "" }); };
     v.readLog(cx());
     await new Promise((r) => setImmediate(r));
-    check("a successful log read keeps the error", v.chg.error === "Push rejected · fetch first", String(v.chg.error));
+    check("a successful log read keeps the write's error", v.chg.error === "Push rejected · fetch first", String(v.chg.error));
     check("the log itself was read", Array.isArray(v.chg.log) && v.chg.log.length === 1, JSON.stringify(v.chg.log));
-    // A failing log read still reports itself — that is its own news, not someone else's.
-    v.chg = { ...v.chg, error: null };
+    check("the log read tolerates an unborn HEAD", calls[0].includes("--ignore-missing") && calls[0].includes("HEAD"), calls[0].join(" "));
+    check("a success clears its own error", v.chg.logError === null, String(v.chg.logError));
+
+    // The shape of an empty repository: exit 0, no output. It has to be an empty history, not
+    // a failure — and the working-tree/write channel must not be touched.
+    v.chg = { msg: "", busy: null, error: null, logError: null, log: null };
+    v.logScope = { all: true };
+    sandbox.exec = (cmd, args) => { calls.push(args); return Promise.resolve({ code: 0, stdout: "", stderr: "" }); };
+    v.readLog(cx());
+    await new Promise((r) => setImmediate(r));
+    check("an empty repository is not an error", v.chg.logError === null && v.chg.error === null, `${v.chg.logError} / ${v.chg.error}`);
+    check("its log is empty, not null", Array.isArray(v.chg.log) && v.chg.log.length === 0, JSON.stringify(v.chg.log));
+    check("the all-branches form carries the flag too", calls[1].includes("--ignore-missing") && calls[1].includes("HEAD") && calls[1].includes("--branches"), calls[1].join(" "));
+
+    // A failing log read still reports itself — into its own slot, and only there.
+    v.chg = { ...v.chg, error: null, logError: null };
     sandbox.exec = () => Promise.resolve({ code: 128, stdout: "", stderr: "fatal: bad revision\n" });
     v.readLog(cx());
     await new Promise((r) => setImmediate(r));
-    check("a failing log read says so", /bad revision/.test(String(v.chg.error)), String(v.chg.error));
+    check("a failing log read says so", /bad revision/.test(String(v.chg.logError)), String(v.chg.logError));
+    check("it does not borrow the write's slot", v.chg.error === null, String(v.chg.error));
+
+    // The success after it clears the log's own error — the thing the shared field could
+    // never do.
+    sandbox.exec = () => Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    v.readLog(cx());
+    await new Promise((r) => setImmediate(r));
+    check("the next success clears it", v.chg.logError === null, String(v.chg.logError));
   }
 
   console.log(`\n${pass} passed, ${fail} failed`);
