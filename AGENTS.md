@@ -20,7 +20,8 @@ Order of work:
 | File | Holds |
 |---|---|
 | `README.md` | what the mod does, its keys, its limits — for users |
-| `RECIPE.md` | how it is built, and the gotchas that cost time |
+| `RECIPE.md` | how it is built, and the traps a rebuild must know — kept under 64 KB for the gallery |
+| `docs/GOTCHAS.md` | the long trap record, moved out of `RECIPE.md` |
 | `UPSTREAM.md` | the base commit and every divergence, for merges |
 | `docs/specs/` | what the next change is meant to do, before it is built |
 | `docs/adr/` | why a decision was made, once it is built |
