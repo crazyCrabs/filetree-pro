@@ -649,6 +649,13 @@ its own `config.json`. No network.
   because releasing is what the frame cannot survive. A single "Close" never showed it —
   `closeTab` runs from a click, not from a frame.
 
+- **`EditorState.new` is refused during `render`, like `notify` and `release`.** Creating an
+  editor in the frame fails the whole draw with `EditorState.new() cannot run during render;
+  create state in init() or in an event`, and the panel shows "This view could not be
+  re-rendered" while the file is already on disk (issue #4). Build state in `init`, or defer
+  the action with `cx.timer.after(0, …)`; a `0` delay is the next frame, not an `await`, so the
+  mount id you checked before scheduling is still the one to check again in the callback.
+
 - **`git restore --staged` does not work before the first commit.** It answers
   `fatal: could not resolve 'HEAD'` and exits 128, so Unstage was dead in every brand-new
   project. `git reset -q -- <path>` does the same job, works in both states, and on an `MM`

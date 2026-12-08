@@ -276,6 +276,55 @@ const check = (name, cond, extra) => {
   sandbox.__filetreeMount = 2;
 }
 
+// ── 8c. A created event is read on this frame, revealed on the next (issue #4) ──────────
+// `EditorState.new` is refused while a frame is being drawn, and `revealCreated` builds one.
+// The key is read in render; `timer.after(0)` does the reveal, with 0086's mount check.
+{
+  sandbox.__filetreeMount = 4;
+  sandbox.shared = () => ({ root: "/r", rel: "new.txt", kind: "file", n: 11 });
+  const timers = [];
+  const cx = { timer: { after(ms, fn) { timers.push({ ms, fn }); } } };
+  const v = Object.create(FileTree.prototype);
+  Object.assign(v, { root: "/r", mountId: 4, seenCreated: 0, revealed: [] });
+  v.revealCreated = (...args) => v.revealed.push(args);
+  v.readCreated(cx);
+  check("a created event schedules a one-frame reveal", timers.length === 1 && timers[0].ms === 0, JSON.stringify(timers));
+  check("the reveal does not run in the render frame", v.revealed.length === 0);
+  timers[0].fn({});
+  check("the timer reveals the created file", v.revealed.length === 1 && v.revealed[0][0] === "new.txt", JSON.stringify(v.revealed));
+  v.readCreated(cx);
+  check("the same created event is not scheduled twice", timers.length === 1);
+
+  // A newer mount must not be written by the copy that is going away (0086).
+  const w = Object.create(FileTree.prototype);
+  Object.assign(w, { root: "/r", mountId: 5, seenCreated: 0, revealed: [] });
+  w.revealCreated = (...args) => w.revealed.push(args);
+  w.readCreated(cx);
+  sandbox.__filetreeMount = 6;
+  timers[1].fn({});
+  check("a dead mount does not reveal", w.revealed.length === 0);
+
+  // The folder can change in the same window.
+  const x = Object.create(FileTree.prototype);
+  Object.assign(x, { root: "/r", mountId: 6, seenCreated: 0, revealed: [] });
+  x.revealCreated = (...args) => x.revealed.push(args);
+  x.readCreated(cx);
+  x.root = "/other";
+  timers[2].fn({});
+  check("a changed folder does not reveal", x.revealed.length === 0);
+
+  // No folder yet: keep the event for the frame that has one.
+  const y = Object.create(FileTree.prototype);
+  Object.assign(y, { root: null, mountId: 6, seenCreated: 0, revealed: [] });
+  y.revealCreated = (...args) => y.revealed.push(args);
+  y.readCreated(cx);
+  check("a created event waits for the folder", timers.length === 3 && y.seenCreated === 0, JSON.stringify({ timers: timers.length, seen: y.seenCreated }));
+  y.root = "/r";
+  y.readCreated(cx);
+  check("it is scheduled once the folder is known", timers.length === 4 && y.seenCreated === 11, JSON.stringify({ timers: timers.length, seen: y.seenCreated }));
+  sandbox.__filetreeMount = 2;
+}
+
 // ── 9. The editor is built with the settings and the file's own indentation (spec 0041) ────
 // `buildEditor` is the only place an `EditorState` is made, so what it passes *is* how every
 // file looks. These call the real method with the host stubbed.

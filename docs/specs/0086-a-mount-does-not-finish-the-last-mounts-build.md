@@ -84,3 +84,10 @@ this editor state has been released and can no longer be rendered
 它需要一次构建正好跨过挂载边界：文件夹读得快时回调先到，什么都不会发生；读得慢、又碰上
 dialog 关闭触发的重挂载时，构建就落在新挂载后面。报告里「观察过一次，不能按需复现」正是
 这个形状——所以这一轮用单元测试固定时间线，而不是靠手动复现。
+
+## 后记（issue #4）
+
+0.1.20 的宿主比这里假设的更严：在 render 里调用 `EditorState.new` 会让整帧失败
+（`EditorState.new() cannot run during render`），所以「在当前帧把编辑器建好」这一步本身
+就是错的。0089 把 `revealCreated` 推迟到 `timer.after(0)` 的下一帧，并在回调里保留本 spec
+的挂载判断；标签晚一帧出现，但不会再整帧失败。

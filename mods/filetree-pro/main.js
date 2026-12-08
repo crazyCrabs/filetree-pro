@@ -5870,20 +5870,41 @@ export default class FileTree extends View {
     this.refresh(cx);
   }
 
+  // A dialog copy made something (spec 0086). The key is read on this frame — `setShared`
+  // re-renders every copy — but the reveal waits one frame: `EditorState.new` is refused
+  // while a frame is being drawn (issue #4), and the text menu's `timer.after(0)` is the
+  // measured one-frame deferral (spec 0072). The mount check is 0086's: a re-mount must not
+  // be written by the copy that is going away.
+  readCreated(cx) {
+    const made = shared(`${NAME}.created`);
+    if (!made || made.n === this.seenCreated) return;
+    // No folder yet: keep the event for the frame that has one, rather than consuming it
+    // against `null` and losing the tab.
+    if (!this.root) return;
+    this.seenCreated = made.n;
+    if (made.root !== this.root) return;
+    cx.timer.after(0, (acx) => {
+      if (this.mountId !== globalThis.__filetreeMount) return;
+      if (made.root !== this.root) return;
+      this.revealCreated(made.rel, made.kind, acx);
+    });
+  }
+
   revealCreated(rel, kind, cx) {
     this.setView("tree", cx);
     this.cursor = rel;
-    // A file this code just created is empty: build its editor **in this frame**, around that
-    // empty text. `show()` read it asynchronously and, for a `.md`, rendered Markdown — so an
-    // empty file had neither a body nor a code pane and the panel fell through to "Loading
-    // file…" (issue #1). `base: ""` makes it immediately editable and savable.
+    // A file this code just created is empty: build its editor around that empty text.
+    // `show()` read it asynchronously and, for a `.md`, rendered Markdown — so an empty file
+    // had neither a body nor a code pane and the panel fell through to "Loading file…"
+    // (issue #1). `base: ""` makes it immediately editable and savable.
     //
     // The build used to sit in `open()`'s callback below, after the folder read. That callback
     // can land after a re-mount — closing the dialog that created the file is exactly when a
     // re-mount arrives — and a build from the old mount stamps the shared document with an id
     // whose states the host has freed, so the next mount's `Editor.new` throws (issue #2).
-    // Nothing here awaits and `EditorState.new` does not touch the host, so the tab is built
-    // before the boundary can move; it also appears without waiting for the folder read.
+    // `readCreated` calls this one frame after render because `EditorState.new` is refused
+    // during a draw (issue #4); it checks the mount before calling, so the build still cannot
+    // land on a mount that is gone.
     if (kind === "file") {
       const id = FileTree.idOf(this.on, rel);
       let doc = this.docs.find((d) => d.id === id);
@@ -5906,11 +5927,11 @@ export default class FileTree extends View {
       draftDrop(this.root, this.on, rel);
       this.buildEditor(doc, "");
     }
-    // `acx` is the task's own context, handed over by `open()`; `cx` above is the caller's
-    // and is dead by the time this runs. Everything that schedules work from here on uses
-    // `acx` — see the note in `open()`. `open` only expands the folder and scrolls now: the
-    // tab is already in `docs`, so a stale mount losing this callback costs a scroll, not a
-    // tab.
+    // `acx` is the task's own context, handed over by `open()`; the `cx` passed to `open()` is
+    // the timer's context and is valid for that call. Everything that schedules work from here
+    // on uses `acx` — see the note in `open()`. `open` only expands the folder and scrolls now:
+    // the tab is already in `docs`, so a stale mount losing this callback costs a scroll, not
+    // a tab.
     this.open(ancestors(rel), cx, (acx) => {
       this.scrollTo = rel;
       // Taking the keyboard needs a retry, not one call — see `focusEditorSoon`.
@@ -8293,12 +8314,8 @@ export default class FileTree extends View {
       this.seenView = want.n;
       if (VIEWS.some(([v]) => v === want.view) && want.view !== this.view) { this.view = want.view; this.hits = null; this.closePreview(); this.savePrefs(); }
     }
-    // A dialog copy made something: reveal it here and open a new file straight away.
-    const made = shared(`${NAME}.created`);
-    if (made && made.n !== this.seenCreated) {
-      this.seenCreated = made.n;
-      if (made.root === this.root) this.revealCreated(made.rel, made.kind, cx);
-    }
+    // A dialog copy made something: read the key here, reveal it on the next frame (issue #4).
+    this.readCreated(cx);
     // An answer from the ask dialog (spec 0027): the close guard, or a draft conflict.
     // It arrives as data because the dialog is a second copy of this mod.
     const ans = shared(`${NAME}.answer`);
