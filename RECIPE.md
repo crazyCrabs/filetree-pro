@@ -656,6 +656,16 @@ its own `config.json`. No network.
   the action with `cx.timer.after(0, …)`; a `0` delay is the next frame, not an `await`, so the
   mount id you checked before scheduling is still the one to check again in the callback.
 
+- **One `exec` is a process start, and on a Defender-scanned machine that is 1–4 seconds.**
+  Measured on issue #5's machine with two agents near 100% CPU: `cmd /c exit` 13.3 s,
+  `git --version` 2.2 s, `git log -n 301` 2.3 s — the 301 commits cost ~80 ms over starting
+  git, so the wait is the launch, not the read. The 10-second refresh must not start a process
+  for something nobody can see: the History fold's `git log` runs beside the git read when the
+  fold is open, and while folded only when `git.head` (or the scope) differs from what filled
+  the count. Start it **before** `await readGit`, not after it; that is one serial launch
+  removed from every refresh. The larger half is machine-side: Defender exclusions for Git,
+  the repository and `~/.config/herdr-app` take a start from seconds to 0.2–0.5 s.
+
 - **`git restore --staged` does not work before the first commit.** It answers
   `fatal: could not resolve 'HEAD'` and exits 128, so Unstage was dead in every brand-new
   project. `git reset -q -- <path>` does the same job, works in both states, and on an `MM`

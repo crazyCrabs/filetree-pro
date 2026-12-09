@@ -333,6 +333,99 @@ const CONFLICT_STDERR = [
     check("the next success clears it", v.chg.logError === null, String(v.chg.logError));
   }
 
+  console.log("── a log read records what it describes, and only a success does (issue #5) ──");
+  {
+    const v = view();
+    v.git = { top: "/repo", prefix: "", head: "aaa", branch: null };
+    v.chg = { msg: "", busy: null, error: null, logError: null, log: null };
+    v.logScope = { all: false }; v.logLimit = 50;
+    sandbox.exec = () => Promise.resolve({ code: 0, stdout: "abc\x1f\x1fme\x1fnow\x1fsubject\x1f\n", stderr: "" });
+    v.readLog(cx());
+    await new Promise((r) => setImmediate(r));
+    check("a success records the HEAD it started from", v.chg.logHead === "aaa", String(v.chg.logHead));
+    check("it records the scope", v.chg.logScopeAll === false, String(v.chg.logScopeAll));
+
+    v.logScope = { all: true };
+    v.readLog(cx());
+    await new Promise((r) => setImmediate(r));
+    check("`all` is recorded too", v.chg.logScopeAll === true, String(v.chg.logScopeAll));
+
+    // A failure must not look like a read history: `null` matches no HEAD, so the next
+    // refresh tries again instead of skipping a list it never got.
+    sandbox.exec = () => Promise.resolve({ code: 128, stdout: "", stderr: "fatal: bad revision\n" });
+    v.readLog(cx());
+    await new Promise((r) => setImmediate(r));
+    check("a failure records no HEAD", v.chg.logHead === null, String(v.chg.logHead));
+  }
+
+  console.log("── `logIsStale` is the folded History's reason to read (issue #5) ──");
+  {
+    const v = view();
+    v.git = { top: "/repo", prefix: "", head: "aaa", branch: null };
+    v.logScope = { all: false };
+    v.chg = { log: [{ sha: "a" }], logHead: "aaa", logScopeAll: false };
+    check("a log read at this HEAD and scope is fresh", v.logIsStale() === false);
+    check("a different HEAD is stale", (v.chg = { ...v.chg, logHead: "bbb" }, v.logIsStale()) === true);
+    check("a different scope is stale", (v.chg = { ...v.chg, logHead: "aaa", logScopeAll: true }, v.logIsStale()) === true);
+    check("no log at all is stale", (v.chg = { ...v.chg, log: null }, v.logIsStale()) === true);
+  }
+
+  console.log("── opening the History fold reads; closing it does not (issue #5) ──");
+  {
+    const v = view();
+    const reads = [];
+    v.readLog = () => reads.push("log");
+    v.folded = { history: true, work: false, diff: false };
+    v.toggleFold("history", cx());
+    check("unfolding the History reads it", reads.length === 1 && v.folded.history === false, JSON.stringify({ reads: reads.length, folded: v.folded.history }));
+    v.toggleFold("history", cx());
+    check("folding it back reads nothing", reads.length === 1 && v.folded.history === true, String(reads.length));
+    v.toggleFold("work", cx());
+    check("another fold is not a log read", reads.length === 1, String(reads.length));
+  }
+
+  console.log("── a refresh starts the log beside git, and skips a folded one (issue #5) ──");
+  {
+    // `loadFolder`/`readGit`/`watch` are stubbed; the question is *when* `readLog` is
+    // started and whether it is started at all. The spawn helper runs the body once.
+    const runRefresh = async ({ folded = false, headAfter = null, chg = null, scopeAll = false } = {}) => {
+      const order = [];
+      const v = Object.create(FileTree.prototype);
+      Object.assign(v, {
+        root: "/repo", on: null, ctx: { root: "/repo", on: null, key: "k" }, mountId: 1,
+        folders: new Set(), entries: new Map(), loading: false, limited: false, again: false,
+        view: "changes", folded: { history: folded, work: false, diff: false },
+        git: { top: "/repo", prefix: "", head: "aaa" },
+        chg: chg ?? { log: [{ sha: "a" }], logHead: "aaa", logScopeAll: false },
+        logScope: { all: scopeAll },
+        loadFolder: async () => {},
+        readGit: async () => { order.push("git"); if (headAfter) v.git = { ...v.git, head: headAfter }; },
+        watch() {}, applyChanges() {}, current: () => true,
+        readLog: () => { order.push("log"); },
+      });
+      let body;
+      v.refresh({ notify() {}, spawn: (fn) => (body = fn({ notify() {} })) });
+      await body;
+      return { v, order };
+    };
+
+    const open = await runRefresh();
+    check("an open History starts the log before the git read", open.order[0] === "log" && open.order.includes("git"), open.order.join(","));
+    check("it is started once", open.order.filter((x) => x === "log").length === 1, open.order.join(","));
+
+    const folded = await runRefresh({ folded: true });
+    check("a folded History at the same HEAD is not read", !folded.order.includes("log"), folded.order.join(","));
+
+    const moved = await runRefresh({ folded: true, headAfter: "bbb" });
+    check("a folded History reads after git when HEAD moved", moved.order.join(",") === "git,log", moved.order.join(","));
+
+    const never = await runRefresh({ folded: true, chg: { log: null } });
+    check("a folded History with no log is read once", never.order.join(",") === "git,log", never.order.join(","));
+
+    const scoped = await runRefresh({ folded: true, scopeAll: true });
+    check("a scope change makes a folded History stale", scoped.order.join(",") === "git,log", scoped.order.join(","));
+  }
+
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();

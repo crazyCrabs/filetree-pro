@@ -481,7 +481,9 @@ commit shows its files inside the fold, with the working tree still listed below
 no stage or commit buttons there.
 
 The log loads when the tab does, so the history is there without a key. `l` folds it
-away when the changes need the room.
+away when the changes need the room. A folded History is not re-read on the ten-second
+refresh — only when `HEAD` moves — so a fold left closed costs no git process; unfolding
+reads it again.
 
 **Folds.** History and Working tree each fold to their title bar — click the title, or
 put the cursor on it and press `Enter` or `Space`. Folding is how a narrow panel gets

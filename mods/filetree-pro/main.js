@@ -3103,9 +3103,12 @@ export default class FileTree extends View {
     this.cursor = ""; this.marks = new Set();
     if (view === "tree" && this.query.trim()) this.search(this.query, cx);
     // The Changes view draws from its own read; ask for it the first time it is shown.
-    // The log comes with it, unconditionally: entering the view should show the history as
-    // it is now, not as it was when the log happened to be read last.
-    if (view === "changes" && this.root) { this.readChanges(cx); this.readLog(cx); }
+    // The log comes with it only when its fold is open: while folded, the open will read it
+    // (issue #5), and a `git log` nobody can see is a process launch with no reader.
+    if (view === "changes" && this.root) {
+      this.readChanges(cx);
+      if (!this.folded.history) this.readLog(cx);
+    }
     this.scrollTo = this.cursor || null;
     cx.notify();
   }
@@ -3319,6 +3322,13 @@ export default class FileTree extends View {
     this.loading = true; this.limited = false;
     cx.spawn(async (cx) => {
       try {
+        // The History fold is a process of its own (`git log`) and it needs nothing the
+        // folder pass or `status` produce. Started here, beside them, it is no longer the
+        // third serial process start a refresh pays — on a Defender-scanned machine each one
+        // is 1–4 s (issue #5). A folded History is not started at all: only its count is on
+        // screen, and that is kept current below, when HEAD moves.
+        const logEarly = this.view === "changes" && !this.folded.history;
+        if (logEarly) this.readLog(cx);
         const wanted = dirs ? [...dirs] : ["", ...this.folders];
         await Promise.all(wanted.map(async (path) => {
           if (!this.current(ctx)) return;
@@ -3335,11 +3345,14 @@ export default class FileTree extends View {
         this.watch(cx);
         // The Changes view reads the `git` this pass just produced (spec 0070) — it used to
         // run its own second `status` here, which is the whole reason a refresh in that view
-        // cost seven processes. Only the log is a read of its own, and it is re-read every
-        // time: guarding on `!chg.log` read it once per session, so a commit made in a
-        // terminal never reached the History fold while the Working tree fold beside it kept
-        // updating. One `git log -n 201` costs what the `status` next to it does.
-        if (this.view === "changes") { this.applyChanges(); this.readLog(cx); }
+        // cost seven processes. The log is the one read that is not started with the others
+        // here: when the History fold is closed, nothing of it is on screen but its count, so
+        // it is read only when HEAD (or the scope) says the count can have changed (issue #5).
+        // Reading it every 10 s was a process launch for rows nobody could see.
+        if (this.view === "changes") {
+          this.applyChanges();
+          if (!logEarly && this.logIsStale()) this.readLog(cx);
+        }
       } catch (e) { if (this.current(ctx)) this.error = String(e?.message ?? e); }
       finally {
         if (this.current(ctx)) {
@@ -4260,6 +4273,10 @@ export default class FileTree extends View {
   readLog(cx) {
     if (!this.root) return;
     const ctx = this.ctx, limit = this.logLimit ?? LOG_PAGE, scope = this.logScope ?? { all: false };
+    // The HEAD this process is about to read. Recorded *now*, not when the answer lands: a
+    // commit arriving during the read is exactly the case the next refresh must see as
+    // changed, or the new row would never appear (issue #5).
+    const headAtRead = this.git?.head ?? "";
     cx.spawn(async (cx) => {
       try {
         const args = ["log", "--date-order", "--decorate=full",
@@ -4289,11 +4306,27 @@ export default class FileTree extends View {
         this.chg = {
           ...this.chg, log: commits, hasMore,
           graph: commits.length ? buildGraph(commits) : null, logAt: Date.now(),
+          // What this list describes (issue #5). Only a success records the HEAD: a failure
+          // leaves `null`, which matches no head, so the next refresh retries instead of
+          // treating an empty list as a read history.
+          logHead: r.code === 0 ? headAtRead : null, logScopeAll: Boolean(scope.all),
           logError: r.code === 0 ? null : (r.stderr || "").trim(),
         };
-      } catch (e) { if (this.current(ctx)) this.chg = { ...this.chg, logError: String(e?.message ?? e) }; }
+      } catch (e) { if (this.current(ctx)) this.chg = { ...this.chg, logError: String(e?.message ?? e), logHead: null }; }
       finally { if (this.current(ctx)) cx.notify(); }
     });
+  }
+
+  // Does the cached log still describe `this.git`? (issue #5)
+  //
+  // A folded History shows only its count, and a count can change only when HEAD or the scope
+  // did. The refresh uses this to skip the `git log` it used to pay every 10 seconds for rows
+  // nobody could see. The read records the HEAD it started from, so a commit landing during
+  // the read reads as a change next time rather than as fresh.
+  logIsStale() {
+    if (!this.chg.log) return true;
+    if (this.chg.logScopeAll !== Boolean(this.logScope?.all)) return true;
+    return this.chg.logHead !== (this.git?.head ?? "");
   }
 
   // The next page: the limit grows and the log is read again. `moreAsked` is set before the
@@ -5402,6 +5435,16 @@ export default class FileTree extends View {
     });
   }
 
+  // Every fold header goes through here: the mouse, Enter, Space and `l`. The History fold is
+  // the one whose contents are a process (issue #5). It is not read while closed, so opening
+  // it asks for the log rather than trusting whatever was on screen before it was folded.
+  toggleFold(fold, cx) {
+    const wasFolded = this.folded[fold];
+    this.folded = { ...this.folded, [fold]: !wasFolded };
+    if (fold === "history" && wasFolded) this.readLog(cx);
+    cx.notify();
+  }
+
     // A virtual list's rows cannot hold handlers, so the list reports the row and a second
     // press on the same row within 450 ms is the double-click.
     //
@@ -5413,7 +5456,7 @@ export default class FileTree extends View {
     const r = rows.find((x) => keyOf(x) === key);
     // A fold's header is a control: pressing it folds or unfolds its rows and leaves the
     // selection alone, so the file under the cursor stays the file the keys act on.
-    if (r?.fold) { this.folded = { ...this.folded, [r.fold]: !this.folded[r.fold] }; cx.notify(); return; }
+    if (r?.fold) { this.toggleFold(r.fold, cx); return; }
     // A folder of the working tree's file tree is a control too: it folds, and it leaves
     // the selection alone so the file under the cursor stays the one the keys act on.
     if (r?.folder) {
@@ -6135,7 +6178,7 @@ export default class FileTree extends View {
       // view, not a mode to enter and leave, so the changes stay visible beside it.
       if (this.chg.commit) this.chg = { ...this.chg, commit: null };
       else if (!this.chg.log) this.readLog(cx);
-      else this.folded = { ...this.folded, history: !this.folded.history };
+      else this.toggleFold("history", cx);
       cx.stop_propagation(); return;
     }
     else if (this.view === "changes" && k === "r") { this.readChanges(cx); cx.stop_propagation(); return; }
@@ -6152,12 +6195,12 @@ export default class FileTree extends View {
     else if ((k === "right" || k === "l") && cur.e.dir && !cur.open) this.toggle(cur.rel, cx);
     else if (k === "left" || k === "h") { if (cur.e.dir && cur.open && !this.hits) this.toggle(cur.rel, cx); else if (dirOf(cur.rel) || cur.depth) { this.cursor = dirOf(cur.rel); this.scrollTo = this.cursor; } }
     else if (k === "enter") {
-      if (cur.fold) this.folded = { ...this.folded, [cur.fold]: !this.folded[cur.fold] };
+      if (cur.fold) this.toggleFold(cur.fold, cx);
       else if (cur.folder) this.press(cur.key, cx);
       else if (this.hits) this.jump(cx); else if (cur.e.dir) this.toggle(cur.rel, cx); else this.openFile(cur.rel, cx);
     }
     else if (k === "space") {
-      if (cur.fold) this.folded = { ...this.folded, [cur.fold]: !this.folded[cur.fold] };
+      if (cur.fold) this.toggleFold(cur.fold, cx);
       else if (cur.folder) this.press(cur.key, cx);
       else if (cur.e.dir) this.toggle(cur.rel, cx); else this.show(cur.rel, cx);
     }
